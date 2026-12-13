@@ -27,6 +27,15 @@ jobs:
     - run: cargo build --lib --no-default-features
     - run: cargo build --lib --all-features
 
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: wasm32-unknown-unknown
+    - run: cargo check --lib --all-features --target wasm32-unknown-unknown
+
   clippy:
     runs-on: ubuntu-latest
     steps:

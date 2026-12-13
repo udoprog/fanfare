@@ -1,0 +1,129 @@
+//! fanfare's site: what fanfare is for, and its manual rendered from
+//! `manual/` by the trug-manual module and compiled in.
+
+mod code;
+mod home;
+mod manual;
+mod route;
+
+/// The site's own classes (`style/`), which `trug build` writes.
+#[path = "style.rs"]
+mod class;
+
+pub const GITHUB: &str = "https://github.com/udoprog/fanfare";
+
+const ICON: &str = include_str!("../art/icon.svg");
+
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
+use yew::prelude::*;
+
+use sockel::{Cluster, Gap, Justify};
+
+use route::Route;
+
+fn current_route() -> Route {
+    let hash = web_sys::window()
+        .and_then(|w| w.location().hash().ok())
+        .unwrap_or_default();
+    Route::parse(&hash)
+}
+
+/// Names the page in the window's title and shows its anchor, else its top.
+fn show(route: &Route) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+
+    let document = window.document();
+
+    if let Some(document) = &document {
+        document.set_title(&route.title());
+    }
+
+    let target = route
+        .anchor()
+        .and_then(|id| document?.get_element_by_id(id));
+
+    match target {
+        Some(target) => target.scroll_into_view(),
+        None => window.scroll_to_with_x_and_y(0.0, 0.0),
+    }
+}
+
+#[function_component]
+fn App() -> Html {
+    let route = use_state(current_route);
+
+    {
+        let route = route.clone();
+
+        use_effect_with((), move |()| {
+            let listener = Closure::<dyn Fn()>::new(move || route.set(current_route()));
+            let window = web_sys::window();
+
+            if let Some(window) = &window {
+                let _ = window.add_event_listener_with_callback(
+                    "hashchange",
+                    listener.as_ref().unchecked_ref(),
+                );
+            }
+
+            move || {
+                if let Some(window) = window {
+                    let _ = window.remove_event_listener_with_callback(
+                        "hashchange",
+                        listener.as_ref().unchecked_ref(),
+                    );
+                }
+            }
+        });
+    }
+
+    use_effect_with((*route).clone(), show);
+
+    let page = match &*route {
+        Route::Home { .. } => html! { <home::Home /> },
+        Route::Manual { page, .. } => html! {
+            <sockel::Manual manual={manual::get()} route={AttrValue::from(page.clone())}
+                class={classes!(class::PAGE, class::MANUAL)} />
+        },
+    };
+
+    let in_manual = matches!(&*route, Route::Manual { .. });
+
+    html! {
+        <>
+            <header class={class::BAR}>
+                <Cluster justify={Justify::Between} class={class::PAGE}>
+                    <a href="#/" class={class::BRAND}>
+                        { Html::from_html_unchecked(AttrValue::Static(ICON)) }
+                        { "fanfare" }
+                    </a>
+                    <Cluster tag="nav" gap={Gap::Loose}>
+                        <a href="#/manual/" class={class::LINK}
+                            aria-current={in_manual.then_some("page")}>{ "Manual" }</a>
+                        <a href="#start" class={class::LINK}>{ "Start" }</a>
+                        <a href={GITHUB} class={class::LINK}>{ "GitHub" }</a>
+                    </Cluster>
+                </Cluster>
+            </header>
+            { page }
+            <footer class={class::SECTION}>
+                <Cluster gap={Gap::Loose} justify={Justify::Center} class={class::PAGE}>
+                    <a href="#/manual/" class={class::LINK}>{ "Manual" }</a>
+                    <a href={GITHUB} class={class::LINK}>{ "GitHub" }</a>
+                    <span class={class::QUIET}>{ "MIT or Apache-2.0" }</span>
+                </Cluster>
+            </footer>
+        </>
+    }
+}
+
+fn main() {
+    // Built before the first render, which then fits in one of yew's frames: past its 16 ms
+    // deadline yew paints before running effects, and a deep link would show the page's top
+    // before scrolling to its heading.
+    let _ = manual::get();
+    yew::Renderer::<App>::new().render();
+}

@@ -1,0 +1,238 @@
+// The site's own styles, after sockel's (`_sockel.scss`): the colours sockel
+// reads (light and dark), and the few components it has none for. Every class
+// starts `site-`.
+//
+// - `.site-page`: the width and gutters of a page. Everything else goes in one.
+// - `.site-bar`, `.site-brand`, `.site-link`: the bar at the top, the name in
+//   it, and a quiet link.
+// - `.site-band`: a part of the page with a ground of its own, `.site-lead` for
+//   the one which opens it and `.site-strong` for the one which closes it.
+// - `.site-section`: the space around a part of the page.
+// - `.site-split`: two columns, which are stacked when there is no room.
+//   `.site-middle` centres them on each other.
+// - `.site-title`, `.site-heading`, `.site-subheading`, `.site-pitch`,
+//   `.site-quiet`: text.
+// - `.site-terms`, `.site-term`, `.site-meaning`: names and what they mean.
+// - `.site-code`: a block of code, `.site-command` for one to copy.
+
+@use "sockel" as p;
+
+@mixin light {
+    --bg: #fdfbfa;
+    --surface: #ffffff;
+    --text: #2a1a20;
+    --muted: #6d5760;
+    --border: #e7dade;
+    --accent: #b01e4f;
+    --on-accent: #ffffff;
+    --shadow-1: 0 1px 2px rgb(42 26 32 / 0.08);
+    --site-lead-top: #fdeef1;
+    --site-lead-low: #fdf6ea;
+    --site-strong-bg: #7d1439;
+    --site-strong-text: #fff5f2;
+    --brand-bg: #b01e4f;
+    --brand-horn: #fff4e6;
+    --brand-sound: #f6bd4b;
+    color-scheme: light;
+}
+
+@mixin dark {
+    --bg: #1a1216;
+    --surface: #241a1f;
+    --text: #f6ebee;
+    --muted: #bfa8b0;
+    --border: #40303a;
+    --accent: #f58aa8;
+    --on-accent: #2b0a16;
+    --shadow-1: 0 1px 2px rgb(0 0 0 / 0.5);
+    --site-lead-top: #2d1620;
+    --site-lead-low: #241b18;
+    --site-strong-bg: #561229;
+    --site-strong-text: #fff0ee;
+    --brand-bg: #c32a5d;
+    --brand-horn: #fff4e6;
+    --brand-sound: #f6bd4b;
+    color-scheme: dark;
+}
+
+:root {
+    @include light;
+    --site-width: 72rem;
+    --site-pitch-width: 34rem;
+    --site-space: clamp(2.25rem, 1.5rem + 2.5vw, 3.5rem);
+    --site-title-size: clamp(2.25rem, 1.5rem + 3vw, 3.5rem);
+    --site-heading-size: clamp(1.625rem, 1.25rem + 1.5vw, 2.25rem);
+    --site-pitch-size: 1.1875rem;
+    --site-subheading-size: 1.125rem;
+    --site-mark-size: 1.75rem;
+    // What an anchored heading keeps clear of the sticky bar.
+    --site-anchor-room: 4.5rem;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        @include dark;
+    }
+}
+
+*,
+*::before,
+*::after {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 1.0625rem / 1.6 system-ui, sans-serif;
+}
+
+a {
+    color: var(--accent);
+    text-underline-offset: 0.2em;
+}
+
+.site-page {
+    width: 100%;
+    max-width: var(--site-width);
+    margin-inline: auto;
+    padding-inline: var(--space-5);
+}
+
+.site-bar {
+    position: sticky;
+    top: 0;
+    z-index: var(--layer-sticky);
+    padding-block: var(--space-3);
+    background: var(--bg);
+    border-bottom: var(--space-px) solid var(--border);
+}
+
+.site-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    color: var(--text);
+    font-size: var(--text-xl);
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    text-decoration: none;
+
+    svg {
+        width: var(--site-mark-size);
+        height: var(--site-mark-size);
+    }
+}
+
+.site-link {
+    color: var(--muted);
+    text-decoration: none;
+
+    &:hover,
+    &[aria-current] {
+        color: var(--accent);
+    }
+}
+
+.site-band {
+    &.site-lead {
+        background: linear-gradient(var(--site-lead-top), var(--site-lead-low));
+        border-bottom: var(--space-1) solid var(--accent);
+    }
+
+    // Quiet text and links are as readable on it as the rest.
+    &.site-strong {
+        --muted: var(--site-strong-text);
+        --accent: var(--site-strong-text);
+        background: var(--site-strong-bg);
+        color: var(--site-strong-text);
+    }
+}
+
+.site-section {
+    padding-block: var(--site-space);
+    scroll-margin-top: calc(var(--site-anchor-room) - var(--space-5));
+}
+
+.site-split {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-8);
+    align-items: start;
+
+    &.site-middle {
+        align-items: center;
+    }
+
+    @include p.below("large") {
+        grid-template-columns: minmax(0, 1fr);
+        gap: var(--space-6);
+    }
+}
+
+.site-title {
+    margin: 0;
+    font-size: var(--site-title-size);
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.06;
+    text-wrap: balance;
+}
+
+.site-heading {
+    margin: 0;
+    font-size: var(--site-heading-size);
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    line-height: 1.15;
+    text-wrap: balance;
+}
+
+.site-subheading {
+    margin: 0;
+    font-size: var(--site-subheading-size);
+    line-height: 1.3;
+}
+
+.site-pitch {
+    margin: 0;
+    max-width: var(--site-pitch-width);
+    font-size: var(--site-pitch-size);
+}
+
+.site-quiet {
+    margin: 0;
+    color: var(--muted);
+}
+
+.site-terms {
+    margin: 0;
+}
+
+.site-term {
+    padding-top: var(--space-3);
+    border-top: var(--space-px) solid var(--border);
+    font-weight: 650;
+}
+
+.site-meaning {
+    margin: 0;
+    padding-bottom: var(--space-3);
+    color: var(--muted);
+}
+
+.site-code {
+    padding: var(--space-4) var(--space-5);
+
+    &.site-command {
+        flex: 1;
+        min-width: 0;
+        padding: var(--space-2) var(--space-3);
+    }
+}
+
+.site-manual {
+    --manual-anchor-room: var(--site-anchor-room);
+    padding-block: var(--space-7) var(--space-9);
+}

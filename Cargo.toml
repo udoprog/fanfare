@@ -7,6 +7,7 @@ rust-version = "1.100"
 description = "An opinionated framework for command-line applications that show what they are doing."
 documentation = "https://docs.rs/fanfare"
 readme = "README.md"
+homepage = "https://udoprog.github.io/fanfare/"
 repository = "https://github.com/udoprog/fanfare"
 license = "MIT OR Apache-2.0"
 keywords = ["cli", "progress", "terminal", "tracing"]

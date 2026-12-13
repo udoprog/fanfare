@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" aria-hidden="true">
+<rect x="2" y="2" width="28" height="28" rx="7" fill="var(--brand-bg, #b01e4f)"/>
+<path d="M6 14.5h6.5c3.2 0 5.4-2 7-6v15c-1.6-4-3.8-6-7-6H6z" fill="var(--brand-horn, #fff4e6)"/>
+<path d="M22.5 11.5l3.200-2.700M23 16h3.8M22.5 20.5l3.200 2.700" stroke="var(--brand-sound, #f6bd4b)" stroke-width="2" stroke-linecap="round"/>
+</svg>

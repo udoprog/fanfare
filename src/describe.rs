@@ -1035,8 +1035,9 @@ fn count(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
 }
 
-/// Unlike `to_string`, this doesn't panic if `value` fails to be displayed.
-fn text(value: impl fmt::Display) -> String {
+/// Unlike `to_string` and `format!`, this doesn't panic if `value` fails to be
+/// displayed.
+pub(crate) fn text(value: impl fmt::Display) -> String {
     let mut text = String::new();
     _ = write!(text, "{value}");
     text

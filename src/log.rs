@@ -13,6 +13,7 @@ use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use tracing_subscriber::registry::{LookupSpan, Registry};
 
+use crate::describe::text;
 use crate::error::{Error, Message};
 use crate::model::{Current, Field, Level, LogEvent, Span};
 
@@ -212,7 +213,7 @@ impl FieldVisitor {
 
 impl Visit for FieldVisitor {
     fn record_debug(&mut self, field: &tracing_core::Field, value: &dyn fmt::Debug) {
-        self.push(field, format!("{value:?}"));
+        self.push(field, text(format_args!("{value:?}")));
     }
 
     fn record_str(&mut self, field: &tracing_core::Field, value: &str) {
@@ -220,16 +221,16 @@ impl Visit for FieldVisitor {
     }
 
     fn record_error(&mut self, field: &tracing_core::Field, value: &(dyn StdError + 'static)) {
-        let mut text = value.to_string();
+        let mut out = text(value);
         let mut source = value.source();
 
         while let Some(error) = source {
-            text.push_str(": ");
-            text.push_str(&error.to_string());
+            out.push_str(": ");
+            out.push_str(&text(error));
             source = error.source();
         }
 
-        self.push(field, text);
+        self.push(field, out);
     }
 }
 
@@ -526,6 +527,22 @@ mod tests {
 
         let expected = field("error", "reading config: disk on fire");
         assert_eq!(events[0].fields, [expected]);
+    }
+
+    #[test]
+    fn failing_to_format_is_not_a_panic() {
+        struct Broken;
+
+        impl fmt::Debug for Broken {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("half")?;
+                Err(fmt::Error)
+            }
+        }
+
+        let events = events(|| info!(value = ?Broken, "kept"));
+        assert_eq!(events[0].message, "kept");
+        assert_eq!(events[0].fields, [field("value", "half")]);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::ops::Deref;
 
+use crate::describe::text;
 use crate::model::{Failure, Feedback, Outcome};
 
 /// What an application knows about its errors, which is used to give hints.
@@ -150,7 +151,7 @@ impl Errors {
         let mut next = Some(error.as_error());
 
         while let Some(error) = next {
-            report.push(error.to_string());
+            report.push(&text(error));
 
             for f in &self.functions {
                 f(error, &mut report);
@@ -288,7 +289,7 @@ impl Report {
         self.shown
     }
 
-    fn push(&mut self, message: String) {
+    fn push(&mut self, message: &str) {
         let message = message.trim();
         let Failure {
             message: first,
@@ -553,6 +554,23 @@ mod tests {
         // These only look alike.
         check(&["no entry", "entry"], "no entry", &["entry"]);
         check(&["a", "b", "a"], "a", &["b", "a"]);
+    }
+
+    #[test]
+    fn failing_to_display_is_not_a_panic() {
+        #[derive(Debug)]
+        struct Broken;
+
+        impl fmt::Display for Broken {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("half")?;
+                Err(fmt::Error)
+            }
+        }
+
+        impl Error for Broken {}
+
+        assert_eq!(Errors::new().report(&Broken).message(), "half");
     }
 
     #[test]

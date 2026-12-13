@@ -1,0 +1,790 @@
+//! What is running.
+
+use std::time::Duration;
+
+use super::{Change, Feedback, GroupId, NodeId, Outcome, Progress};
+
+/// How many tasks of a group, or steps of a task or step, there have been.
+///
+/// Only the steps right below a task or step are counted, and not those nested
+/// in them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Tally {
+    pub(crate) started: u64,
+    pub(crate) ok: u64,
+    pub(crate) failed: u64,
+    pub(crate) skipped: u64,
+    pub(crate) cancelled: u64,
+}
+
+impl Tally {
+    pub(crate) fn ended(&self) -> u64 {
+        self.ok
+            .saturating_add(self.failed)
+            .saturating_add(self.skipped)
+            .saturating_add(self.cancelled)
+    }
+
+    pub(crate) fn running(&self) -> u64 {
+        self.started.saturating_sub(self.ended())
+    }
+
+    fn start(&mut self) {
+        self.started = self.started.saturating_add(1);
+    }
+
+    fn end(&mut self, outcome: &Outcome) {
+        let count = match outcome {
+            Outcome::Ok => &mut self.ok,
+            Outcome::Failed(..) => &mut self.failed,
+            Outcome::Skipped { .. } => &mut self.skipped,
+            Outcome::Cancelled => &mut self.cancelled,
+        };
+
+        *count = count.saturating_add(1);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Group {
+    pub(crate) id: GroupId,
+    pub(crate) name: String,
+    /// As it was told, so there can be more tasks than this.
+    pub(crate) total: Option<u64>,
+    /// Since the start of the run, as is every point in time.
+    pub(crate) started: Duration,
+    pub(crate) tasks: Tally,
+}
+
+impl Group {
+    /// How many tasks have not started, if the total is known. Once the group
+    /// is over they never will.
+    pub(crate) fn waiting(&self) -> Option<u64> {
+        Some(self.total?.saturating_sub(self.tasks.started))
+    }
+}
+
+/// A task or step.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Node {
+    pub(crate) id: NodeId,
+    pub(crate) group: GroupId,
+    /// What it is a step of, or `None` for a task.
+    pub(crate) parent: Option<NodeId>,
+    pub(crate) task: String,
+    /// The names of the steps leading to it, ending with its own. Empty for a
+    /// task.
+    pub(crate) path: Vec<String>,
+    pub(crate) started: Duration,
+    pub(crate) activity: Option<String>,
+    pub(crate) progress: Option<Progress>,
+    /// Everything printed so far.
+    pub(crate) output: Vec<u8>,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) hints: Vec<String>,
+    pub(crate) result: Option<String>,
+    pub(crate) steps: Tally,
+    /// Whether a step did something, rather than being skipped or only having
+    /// steps which were.
+    ran: bool,
+}
+
+impl Node {
+    fn new(id: NodeId, group: GroupId, task: String, started: Duration) -> Self {
+        Self {
+            id,
+            group,
+            parent: None,
+            task,
+            path: Vec::new(),
+            started,
+            activity: None,
+            progress: None,
+            output: Vec::new(),
+            warnings: Vec::new(),
+            hints: Vec::new(),
+            result: None,
+            steps: Tally::default(),
+            ran: false,
+        }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        self.path.last().unwrap_or(&self.task)
+    }
+
+    /// Whether it had steps and all of them were skipped, nested ones included.
+    /// It can still have ended with [`Outcome::Ok`], while nothing was done.
+    pub(crate) fn only_skipped(&self) -> bool {
+        self.steps.ended() > 0 && !self.ran && self.result.is_none()
+    }
+
+    fn feedback(&mut self, feedback: Feedback) {
+        match feedback {
+            Feedback::Activity(activity) => self.activity = Some(activity),
+            Feedback::Progress(progress) => self.progress = Some(progress),
+            Feedback::Output(output) => self.output.extend(output),
+            Feedback::Warning(warning) => self.warnings.push(warning),
+            Feedback::Hint(hint) => self.hints.push(hint),
+            Feedback::Result(result) => self.result = Some(result),
+        }
+    }
+}
+
+/// Something which is over, and no longer part of the state.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Ended {
+    Node(Box<EndedNode>),
+    Group(EndedGroup),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EndedNode {
+    pub(crate) node: Node,
+    /// The group as it was right after this ended.
+    pub(crate) group: Group,
+    pub(crate) outcome: Outcome,
+    pub(crate) took: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EndedGroup {
+    pub(crate) group: Group,
+    pub(crate) took: Duration,
+}
+
+/// The groups, tasks and steps which are running.
+///
+/// What is over is handed out by [`State::apply`] and then forgotten, so this
+/// doesn't grow with how much has been done.
+#[derive(Debug, Default)]
+pub(crate) struct State {
+    /// In the order they were started, as are the nodes. A step therefore
+    /// always comes after what it is a part of.
+    groups: Vec<Group>,
+    nodes: Vec<Node>,
+}
+
+impl State {
+    /// Take in a change which arrived `now` after the start of the run, returning
+    /// what is over because of it. What was cancelled along with something comes
+    /// before it.
+    ///
+    /// Changes about something which isn't running are ignored. Log events, and
+    /// feedback outside of a task, are not part of the state.
+    pub(crate) fn apply(&mut self, change: Change, now: Duration) -> Vec<Ended> {
+        let mut ended = Vec::new();
+
+        match change {
+            Change::GroupStarted { id, name, total } => {
+                if self.group(id).is_none() {
+                    self.groups.push(Group {
+                        id,
+                        name,
+                        total,
+                        started: now,
+                        tasks: Tally::default(),
+                    });
+                }
+            }
+            Change::GroupTotal { id, total } => {
+                if let Some(group) = self.group_mut(id) {
+                    group.total = Some(total);
+                }
+            }
+            Change::GroupEnded { id } => self.end_group(id, now, &mut ended),
+            Change::TaskStarted { id, group, name } => self.start_task(id, group, name, now),
+            Change::StepStarted { id, parent, name } => self.start_step(id, parent, name, now),
+            Change::Ended { id, outcome, took } => {
+                self.end_node(id, outcome, took, now, &mut ended);
+            }
+            Change::Feedback { node, feedback } => {
+                if let Some(node) = node.and_then(|id| self.node_mut(id)) {
+                    node.feedback(feedback);
+                }
+            }
+            Change::Log { .. } => {}
+        }
+
+        ended
+    }
+
+    /// End every group which is still running.
+    pub(crate) fn end_all(&mut self, now: Duration) -> Vec<Ended> {
+        let mut ended = Vec::new();
+
+        for id in self.groups.iter().map(|g| g.id).collect::<Vec<_>>() {
+            self.end_group(id, now, &mut ended);
+        }
+
+        ended
+    }
+
+    /// The groups which are running, in the order they were started.
+    pub(crate) fn groups(&self) -> impl Iterator<Item = &Group> {
+        self.groups.iter()
+    }
+
+    /// The tasks and steps running in a group, in the order they were started.
+    pub(crate) fn nodes(&self, group: GroupId) -> impl Iterator<Item = &Node> {
+        self.nodes.iter().filter(move |n| n.group == group)
+    }
+
+    /// Those of [`State::nodes`] with no step running in them, which is where
+    /// things are going on.
+    pub(crate) fn active(&self, group: GroupId) -> impl Iterator<Item = &Node> {
+        self.nodes(group).filter(|n| n.steps.running() == 0)
+    }
+
+    pub(crate) fn group(&self, id: GroupId) -> Option<&Group> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    pub(crate) fn node(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    fn group_mut(&mut self, id: GroupId) -> Option<&mut Group> {
+        self.groups.iter_mut().find(|g| g.id == id)
+    }
+
+    fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
+        self.nodes.iter_mut().find(|n| n.id == id)
+    }
+
+    fn start_task(&mut self, id: NodeId, group: GroupId, name: String, now: Duration) {
+        if self.node(id).is_some() {
+            return;
+        }
+
+        if let Some(group) = self.group_mut(group) {
+            group.tasks.start();
+            let node = Node::new(id, group.id, name, now);
+            self.nodes.push(node);
+        }
+    }
+
+    fn start_step(&mut self, id: NodeId, parent: NodeId, name: String, now: Duration) {
+        if self.node(id).is_some() {
+            return;
+        }
+
+        if let Some(parent) = self.node_mut(parent) {
+            parent.steps.start();
+            let mut node = Node::new(id, parent.group, parent.task.clone(), now);
+            node.parent = Some(parent.id);
+            node.path.clone_from(&parent.path);
+            node.path.push(name);
+            self.nodes.push(node);
+        }
+    }
+
+    fn end_group(&mut self, id: GroupId, now: Duration, ended: &mut Vec<Ended>) {
+        let tasks = self
+            .nodes(id)
+            .filter(|n| n.parent.is_none())
+            .map(|n| n.id)
+            .collect::<Vec<_>>();
+
+        for task in tasks {
+            self.end_node(task, Outcome::Cancelled, None, now, ended);
+        }
+
+        if let Some(index) = self.groups.iter().position(|g| g.id == id) {
+            let group = self.groups.remove(index);
+            let took = now.saturating_sub(group.started);
+            ended.push(Ended::Group(EndedGroup { group, took }));
+        }
+    }
+
+    /// End a task or step, after cancelling the steps still running in it.
+    fn end_node(
+        &mut self,
+        id: NodeId,
+        outcome: Outcome,
+        took: Option<Duration>,
+        now: Duration,
+        ended: &mut Vec<Ended>,
+    ) {
+        let mut inside = vec![id];
+
+        for node in &self.nodes {
+            if node.parent.is_some_and(|parent| inside.contains(&parent)) {
+                inside.push(node.id);
+            }
+        }
+
+        // Backwards, so that each ends before what it is a part of.
+        for step in inside.into_iter().skip(1).rev() {
+            ended.extend(self.take_node(step, Outcome::Cancelled, None, now));
+        }
+
+        ended.extend(self.take_node(id, outcome, took, now));
+    }
+
+    /// Take out a task or step which has nothing running in it.
+    fn take_node(
+        &mut self,
+        id: NodeId,
+        outcome: Outcome,
+        took: Option<Duration>,
+        now: Duration,
+    ) -> Option<Ended> {
+        let index = self.nodes.iter().position(|n| n.id == id)?;
+        let node = self.nodes.remove(index);
+
+        if let Some(parent) = node.parent.and_then(|id| self.node_mut(id)) {
+            parent.steps.end(&outcome);
+
+            parent.ran |= match &outcome {
+                Outcome::Ok => !node.only_skipped(),
+                Outcome::Skipped { .. } => false,
+                Outcome::Failed(..) | Outcome::Cancelled => true,
+            };
+        }
+
+        let group = self.group_mut(node.group)?;
+
+        if node.parent.is_none() {
+            group.tasks.end(&outcome);
+        }
+
+        let group = group.clone();
+        let took = took.unwrap_or_else(|| now.saturating_sub(node.started));
+
+        Some(Ended::Node(Box::new(EndedNode {
+            node,
+            group,
+            outcome,
+            took,
+        })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Failure, Level, LogEvent, Unit};
+    use super::*;
+
+    /// A state where time only passes when told to.
+    struct Run {
+        state: State,
+        now: Duration,
+    }
+
+    impl Run {
+        fn new() -> Self {
+            Self {
+                state: State::default(),
+                now: Duration::ZERO,
+            }
+        }
+
+        fn wait(&mut self, millis: u64) {
+            self.now = self.now.checked_add(Duration::from_millis(millis)).unwrap();
+        }
+
+        fn apply(&mut self, change: Change) -> Vec<Ended> {
+            self.state.apply(change, self.now)
+        }
+
+        fn group(&mut self, name: &str, total: Option<u64>) -> GroupId {
+            let id = GroupId::next();
+            let name = name.to_owned();
+            assert_eq!(self.apply(Change::GroupStarted { id, name, total }), []);
+            id
+        }
+
+        fn task(&mut self, group: GroupId, name: &str) -> NodeId {
+            let id = NodeId::next();
+            let name = name.to_owned();
+            assert_eq!(self.apply(Change::TaskStarted { id, group, name }), []);
+            id
+        }
+
+        fn step(&mut self, parent: NodeId, name: &str) -> NodeId {
+            let id = NodeId::next();
+            let name = name.to_owned();
+            assert_eq!(self.apply(Change::StepStarted { id, parent, name }), []);
+            id
+        }
+
+        fn tell(&mut self, node: NodeId, feedback: Feedback) {
+            let node = Some(node);
+            assert_eq!(self.apply(Change::Feedback { node, feedback }), []);
+        }
+
+        fn end(&mut self, id: NodeId, outcome: Outcome) -> Vec<Ended> {
+            self.apply(Change::Ended {
+                id,
+                outcome,
+                took: None,
+            })
+        }
+
+        /// End something which has nothing running in it.
+        fn end_one(&mut self, id: NodeId, outcome: Outcome) -> EndedNode {
+            let mut ended = self.end(id, outcome);
+            assert_eq!(ended.len(), 1);
+
+            match ended.remove(0) {
+                Ended::Node(node) => *node,
+                Ended::Group(group) => panic!("{group:?}"),
+            }
+        }
+
+        fn active(&self, group: GroupId) -> Vec<&str> {
+            self.state.active(group).map(Node::name).collect()
+        }
+    }
+
+    fn skipped() -> Outcome {
+        Outcome::Skipped {
+            reason: String::from("not needed"),
+        }
+    }
+
+    /// What ended, how, and after how many milliseconds.
+    fn told(ended: &[Ended]) -> Vec<(&str, Option<&Outcome>, u128)> {
+        ended
+            .iter()
+            .map(|ended| match ended {
+                Ended::Node(n) => (n.node.name(), Some(&n.outcome), n.took.as_millis()),
+                Ended::Group(g) => (g.group.name.as_str(), None, g.took.as_millis()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn several_groups() {
+        let mut run = Run::new();
+        let a = run.group("a", Some(3));
+        let b = run.group("b", None);
+        let one = run.task(a, "one");
+        run.task(b, "two");
+        run.task(a, "three");
+
+        let names = |run: &Run| {
+            let groups = run.state.groups();
+            groups.map(|g| g.name.clone()).collect::<Vec<_>>()
+        };
+
+        assert_eq!(names(&run), ["a", "b"]);
+        assert_eq!(run.active(a), ["one", "three"]);
+        assert_eq!(run.active(b), ["two"]);
+
+        let ended = run.end_one(one, Outcome::Ok);
+        assert_eq!(ended.group.tasks.ended(), 1);
+        assert_eq!(ended.group.tasks.running(), 1);
+        assert_eq!(ended.group.waiting(), Some(1));
+
+        run.apply(Change::GroupEnded { id: a });
+        assert_eq!(names(&run), ["b"]);
+        assert_eq!(run.active(a), [""; 0]);
+        assert_eq!(run.active(b), ["two"]);
+    }
+
+    #[test]
+    fn totals_can_be_wrong_or_unknown() {
+        let mut run = Run::new();
+        let id = run.group("group", None);
+        run.task(id, "one");
+        run.task(id, "two");
+        assert_eq!(run.state.group(id).unwrap().waiting(), None);
+
+        run.apply(Change::GroupTotal { id, total: 5 });
+        assert_eq!(run.state.group(id).unwrap().waiting(), Some(3));
+
+        run.apply(Change::GroupTotal { id, total: 1 });
+        assert_eq!(run.state.group(id).unwrap().waiting(), Some(0));
+    }
+
+    #[test]
+    fn steps_nest() {
+        let mut run = Run::new();
+        let group = run.group("group", None);
+        let task = run.task(group, "task");
+        assert_eq!(run.active(group), ["task"]);
+
+        let outer = run.step(task, "outer");
+        let inner = run.step(outer, "inner");
+        assert_eq!(run.active(group), ["inner"]);
+        assert_eq!(run.state.nodes(group).count(), 3);
+
+        let node = run.state.node(inner).unwrap();
+        assert_eq!(node.task, "task");
+        assert_eq!(node.path, ["outer", "inner"]);
+
+        let ended = run.end_one(inner, Outcome::Ok);
+        // Only tasks are counted by the group.
+        assert_eq!(ended.group.tasks.ended(), 0);
+        assert_eq!(run.active(group), ["outer"]);
+
+        let ended = run.end_one(outer, Outcome::Ok);
+        assert_eq!(ended.node.steps.ok, 1);
+        assert_eq!(run.active(group), ["task"]);
+    }
+
+    #[test]
+    fn feedback_is_kept_until_the_end() {
+        let mut run = Run::new();
+        let group = run.group("group", None);
+        let task = run.task(group, "task");
+
+        let progress = |done| Progress {
+            unit: Unit::Bytes,
+            done,
+            total: Some(10),
+        };
+
+        for feedback in [
+            Feedback::Activity(String::from("first")),
+            Feedback::Activity(String::from("second")),
+            Feedback::Progress(progress(1)),
+            Feedback::Progress(progress(12)),
+            Feedback::Output(b"half a ".to_vec()),
+            Feedback::Output(b"line\n".to_vec()),
+            Feedback::Warning(String::from("w1")),
+            Feedback::Warning(String::from("w2")),
+            Feedback::Hint(String::from("h1")),
+            Feedback::Hint(String::from("h2")),
+            Feedback::Result(String::from("1 file")),
+            Feedback::Result(String::from("2 files")),
+        ] {
+            run.tell(task, feedback);
+        }
+
+        let node = run.state.node(task).unwrap().clone();
+        assert_eq!(node.activity.as_deref(), Some("second"));
+        assert_eq!(node.progress, Some(progress(12)));
+        assert_eq!(node.output, b"half a line\n");
+        assert_eq!(node.warnings, ["w1", "w2"]);
+        assert_eq!(node.hints, ["h1", "h2"]);
+        assert_eq!(node.result.as_deref(), Some("2 files"));
+
+        assert_eq!(run.end_one(task, Outcome::Ok).node, node);
+    }
+
+    #[test]
+    fn outcomes_are_counted() {
+        let mut run = Run::new();
+        let group = run.group("group", Some(5));
+
+        let outcomes = [
+            Outcome::Ok,
+            Outcome::Ok,
+            Outcome::Failed(Some(Failure::default())),
+            skipped(),
+            Outcome::Cancelled,
+        ];
+
+        for outcome in outcomes {
+            let task = run.task(group, "task");
+            assert_eq!(run.end_one(task, outcome.clone()).outcome, outcome);
+        }
+
+        let expected = Tally {
+            started: 5,
+            ok: 2,
+            failed: 1,
+            skipped: 1,
+            cancelled: 1,
+        };
+
+        assert_eq!(run.state.group(group).unwrap().tasks, expected);
+    }
+
+    #[test]
+    fn time_is_from_start_to_end_unless_told() {
+        let mut run = Run::new();
+        let group = run.group("group", None);
+        run.wait(100);
+        let task = run.task(group, "task");
+        let step = run.step(task, "step");
+        run.wait(20);
+
+        let ended = run.apply(Change::Ended {
+            id: step,
+            outcome: Outcome::Ok,
+            took: Some(Duration::from_millis(7)),
+        });
+
+        assert_eq!(told(&ended), [("step", Some(&Outcome::Ok), 7)]);
+
+        let ended = run.end(task, Outcome::Ok);
+        assert_eq!(told(&ended), [("task", Some(&Outcome::Ok), 20)]);
+
+        let ended = run.apply(Change::GroupEnded { id: group });
+        assert_eq!(told(&ended), [("group", None, 120)]);
+    }
+
+    #[test]
+    fn time_can_go_backwards() {
+        let mut run = Run::new();
+        let before = run.now;
+        run.wait(10);
+        let group = run.group("group", None);
+        let task = run.task(group, "task");
+        run.now = before;
+        assert_eq!(run.end_one(task, Outcome::Ok).took, Duration::ZERO);
+    }
+
+    #[test]
+    fn steps_left_running_are_cancelled() {
+        let mut run = Run::new();
+        let group = run.group("group", None);
+        let task = run.task(group, "task");
+        let other = run.task(group, "other");
+        let outer = run.step(task, "outer");
+        run.step(other, "kept");
+        run.step(outer, "inner");
+        run.step(task, "beside");
+
+        let ended = run.end(task, Outcome::Ok);
+
+        let expected = [
+            ("beside", Some(&Outcome::Cancelled), 0),
+            ("inner", Some(&Outcome::Cancelled), 0),
+            ("outer", Some(&Outcome::Cancelled), 0),
+            ("task", Some(&Outcome::Ok), 0),
+        ];
+
+        assert_eq!(told(&ended), expected);
+
+        let Some(Ended::Node(task)) = ended.last() else {
+            panic!("{ended:?}");
+        };
+
+        assert_eq!(task.node.steps.cancelled, 2);
+        assert_eq!(task.group.tasks.running(), 1);
+        assert_eq!(run.active(group), ["kept"]);
+    }
+
+    #[test]
+    fn tasks_left_running_are_cancelled() {
+        let mut run = Run::new();
+        let id = run.group("group", Some(4));
+        let one = run.task(id, "one");
+        run.task(id, "two");
+        run.step(one, "step");
+        run.wait(5);
+
+        let ended = run.apply(Change::GroupEnded { id });
+
+        let expected = [
+            ("step", Some(&Outcome::Cancelled), 5),
+            ("one", Some(&Outcome::Cancelled), 5),
+            ("two", Some(&Outcome::Cancelled), 5),
+            ("group", None, 5),
+        ];
+
+        assert_eq!(told(&ended), expected);
+
+        let Some(Ended::Group(group)) = ended.last() else {
+            panic!("{ended:?}");
+        };
+
+        assert_eq!(group.group.tasks.cancelled, 2);
+        assert_eq!(group.group.waiting(), Some(2));
+        assert_eq!(run.state.groups().count(), 0);
+        assert!(run.state.nodes.is_empty());
+    }
+
+    #[test]
+    fn only_skipped_is_seen_through_nesting() {
+        let mut run = Run::new();
+        let group = run.group("group", None);
+
+        let task = run.task(group, "skipped");
+        let outer = run.step(task, "outer");
+        let inner = run.step(outer, "inner");
+        run.end(inner, skipped());
+        assert!(run.end_one(outer, Outcome::Ok).node.only_skipped());
+        assert!(run.end_one(task, Outcome::Ok).node.only_skipped());
+
+        for outcome in [Outcome::Ok, Outcome::Failed(None), Outcome::Cancelled] {
+            let task = run.task(group, "ran");
+            let step = run.step(task, "a");
+            run.end(step, skipped());
+            let step = run.step(task, "b");
+            run.end(step, outcome);
+            assert!(!run.end_one(task, Outcome::Ok).node.only_skipped());
+        }
+
+        let task = run.task(group, "with a result");
+        let step = run.step(task, "a");
+        run.end(step, skipped());
+        run.tell(task, Feedback::Result(String::from("2 files")));
+        assert!(!run.end_one(task, Outcome::Ok).node.only_skipped());
+
+        let task = run.task(group, "without steps");
+        assert!(!run.end_one(task, Outcome::Ok).node.only_skipped());
+    }
+
+    #[test]
+    fn what_is_not_running_is_ignored() {
+        let mut run = Run::new();
+        let group = run.group("group", Some(1));
+        let over = run.group("over", None);
+        run.apply(Change::GroupEnded { id: over });
+        let task = run.task(group, "task");
+        let ended = run.step(task, "ended");
+        run.end(ended, Outcome::Ok);
+
+        let groups = run.state.groups.clone();
+        let nodes = run.state.nodes.clone();
+        let name = || String::from("ignored");
+
+        let event = LogEvent {
+            level: Level::Error,
+            target: name(),
+            message: name(),
+            fields: Vec::new(),
+            spans: Vec::new(),
+        };
+
+        for id in [ended, NodeId::next()] {
+            run.step(id, "ignored");
+            run.tell(id, Feedback::Result(name()));
+            assert_eq!(run.end(id, Outcome::Ok), []);
+        }
+
+        for id in [over, GroupId::next()] {
+            run.task(id, "ignored");
+            assert_eq!(run.apply(Change::GroupTotal { id, total: 9 }), []);
+            assert_eq!(run.apply(Change::GroupEnded { id }), []);
+        }
+
+        for change in [
+            // These are running already.
+            Change::GroupStarted {
+                id: group,
+                name: name(),
+                total: None,
+            },
+            Change::TaskStarted {
+                id: task,
+                group,
+                name: name(),
+            },
+            Change::StepStarted {
+                id: task,
+                parent: task,
+                name: name(),
+            },
+            Change::Feedback {
+                node: None,
+                feedback: Feedback::Result(name()),
+            },
+            Change::Log {
+                node: Some(task),
+                event,
+            },
+        ] {
+            assert_eq!(run.apply(change), []);
+        }
+
+        assert_eq!(run.state.groups, groups);
+        assert_eq!(run.state.nodes, nodes);
+    }
+}

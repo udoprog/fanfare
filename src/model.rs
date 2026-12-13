@@ -15,6 +15,12 @@
 //!     current.feedback(Feedback::Activity(String::from("updating index")));
 //! }
 //! ```
+//!
+//! A sink which has to know what is running keeps a [`State`](state::State),
+//! and one for tests a [`Record`](record::Record) of everything.
+
+pub(crate) mod record;
+pub(crate) mod state;
 
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -50,8 +56,12 @@ fn next_id() -> u64 {
 /// Receives what happens.
 ///
 /// Changes arrive from any thread. Those about a group, task or step which isn't
-/// running, since it ended or never started, are ignored. What the time is when
-/// one arrives is up to the sink.
+/// running, since it ended or never started, are ignored. Only log events are
+/// not: one which arrives too late is outside of any task.
+///
+/// What the time is when one arrives is up to the sink, as a duration since the
+/// start of the run. There is no clock which works everywhere: that of the
+/// standard library panics in a browser.
 ///
 /// A sink which logs while it handles a change is called again by the same
 /// thread, so it must not hold a lock while it does.

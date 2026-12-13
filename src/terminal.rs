@@ -35,22 +35,20 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::error::{Error, Message};
 use crate::line::Line;
+use crate::settings::Accent;
 
 /// What changes all the time is drawn no more often than this.
 const REDRAW_INTERVAL: Duration = Duration::from_millis(50);
-
-/// Longer lines printed by a program are cut off, such as a whole JSON document.
-const MAX_OUTPUT_CHARS: usize = 2000;
 
 /// How lines are written.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Options {
     /// Whether anything is redrawn. Otherwise only lines which stay are written.
     pub(crate) live: bool,
-    /// Whether what goes to stderr is coloured.
-    pub(crate) stderr_coloured: bool,
-    /// Whether what goes to stdout is coloured.
-    pub(crate) stdout_coloured: bool,
+    /// The accent of what goes to stderr, or `None` to not colour it.
+    pub(crate) stderr_accent: Option<Accent>,
+    /// The same for what goes to stdout.
+    pub(crate) stdout_accent: Option<Accent>,
 }
 
 /// How large a terminal is.
@@ -70,47 +68,26 @@ impl Size {
 
 /// A line which stays.
 #[derive(Clone, Debug)]
-pub(crate) struct Kept {
-    start: Line,
-    output: Option<Vec<u8>>,
+pub(crate) enum Kept {
+    Line(Line),
+    /// What a program printed, as it was printed.
+    ///
+    /// It keeps its colours, and nothing else which could affect the terminal.
+    Output(Vec<u8>),
 }
 
 impl Kept {
-    /// A line of what a program printed, with something in front of it.
-    ///
-    /// It keeps its colours, and nothing else which could affect the terminal.
-    pub(crate) fn output(start: Line, output: impl Into<Vec<u8>>) -> Self {
-        Self {
-            start,
-            output: Some(output.into()),
-        }
-    }
-
-    fn render(&self, coloured: bool, out: &mut String) {
-        out.push_str(&self.start.render(coloured));
-
-        let output = match &self.output {
-            Some(output) => clean_output(output, coloured),
-            None => return,
-        };
-
-        if !output.is_empty() {
-            // NB: A line is rendered without the spaces at its end, which here
-            // are what separates it from the output.
-            let written = self.start.render(false).width();
-            let spaces = self.start.width().saturating_sub(written);
-            out.extend(std::iter::repeat_n(' ', spaces));
-            out.push_str(&output);
+    fn render(&self, accent: Option<Accent>) -> String {
+        match self {
+            Kept::Line(line) => line.render(accent),
+            Kept::Output(output) => clean_output(output, accent.is_some()),
         }
     }
 }
 
 impl From<Line> for Kept {
-    fn from(start: Line) -> Self {
-        Self {
-            start,
-            output: None,
-        }
+    fn from(line: Line) -> Self {
+        Self::Line(line)
     }
 }
 
@@ -212,8 +189,8 @@ impl Terminal {
             screen: Mutex::new(Screen {
                 stderr: Box::new(stderr),
                 stdout: Some(Box::new(stdout)),
-                stderr_coloured: options.stderr_coloured,
-                stdout_coloured: options.stdout_coloured,
+                stderr_accent: options.stderr_accent,
+                stdout_accent: options.stdout_accent,
                 drawn: Vec::new(),
                 columns: 0,
             }),
@@ -441,8 +418,8 @@ struct Screen {
     stderr: Box<dyn Write + Send>,
     /// `None` once it could not be written to, so that nothing follows a gap.
     stdout: Option<Box<dyn Write + Send>>,
-    stderr_coloured: bool,
-    stdout_coloured: bool,
+    stderr_accent: Option<Accent>,
+    stdout_accent: Option<Accent>,
     /// The lines right above the cursor, which is at the start of a line.
     drawn: Vec<Drawn>,
     /// How many columns there were when they were drawn.
@@ -478,7 +455,7 @@ impl Screen {
         for item in work.items {
             match item {
                 Item::Kept(kept) => {
-                    kept.render(self.stderr_coloured, &mut buf);
+                    buf.push_str(&kept.render(self.stderr_accent));
                     buf.push('\n');
                 }
                 Item::Results(lines) => {
@@ -490,7 +467,7 @@ impl Screen {
         }
 
         for aside in work.asides {
-            buf.push_str(&aside.line.render(self.stderr_coloured));
+            buf.push_str(&aside.line.render(self.stderr_accent));
             buf.push_str(aside.end);
         }
 
@@ -517,8 +494,8 @@ impl Screen {
                 line.truncate(columns);
 
                 Drawn {
-                    text: line.render(self.stderr_coloured),
-                    width: line.render(false).width(),
+                    text: line.render(self.stderr_accent),
+                    width: line.render(None).width(),
                 }
             })
             .collect()
@@ -557,7 +534,7 @@ impl Screen {
         let mut text = String::new();
 
         for line in lines {
-            text.push_str(&line.render(self.stdout_coloured));
+            text.push_str(&line.render(self.stdout_accent));
             text.push('\n');
         }
 
@@ -621,7 +598,6 @@ impl OutputLines {
 
 /// Clean up a line printed by a program, so that it can't affect anything but
 /// itself. Of its escape sequences only colours are kept, if `coloured` is set.
-/// A line which is too long is cut off.
 pub(crate) fn clean_output(line: &[u8], coloured: bool) -> String {
     let text = String::from_utf8_lossy(line);
     let text = text.trim_end_matches(['\r', '\n']);
@@ -630,7 +606,6 @@ pub(crate) fn clean_output(line: &[u8], coloured: bool) -> String {
 
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
-    let mut count = 0usize;
     // Whether a colour is set which has not been reset.
     let mut is_set = false;
 
@@ -679,18 +654,7 @@ pub(crate) fn clean_output(line: &[u8], coloured: bool) -> String {
             }
             Some(_) => {}
             None if c.is_control() && c != '\t' => {}
-            None if count == MAX_OUTPUT_CHARS => {
-                if mem::take(&mut is_set) {
-                    out.push_str("\x1b[0m");
-                }
-
-                _ = write!(out, "… ({} bytes)", line.len());
-                break;
-            }
-            None => {
-                out.push(c);
-                count = count.saturating_add(1);
-            }
+            None => out.push(c),
         }
     }
 
@@ -828,8 +792,8 @@ mod tests {
 
     const PLAIN: Options = Options {
         live: false,
-        stderr_coloured: false,
-        stdout_coloured: false,
+        stderr_accent: None,
+        stdout_accent: None,
     };
 
     const LIVE: Options = Options {
@@ -999,7 +963,7 @@ mod tests {
     fn results_go_to_stdout() {
         let (stderr, stdout) = (Buf::default(), Buf::default());
         let options = Options {
-            stderr_coloured: true,
+            stderr_accent: Some(Accent::Cyan),
             ..LIVE
         };
         let terminal = Terminal::new(options, size(10, 10), stderr.clone(), stdout.clone());
@@ -1246,28 +1210,20 @@ mod tests {
 
     #[test]
     fn output_of_programs() {
-        let mut start = Line::default();
-        start.push(Role::Task, "a ");
-
-        for (stderr_coloured, expected) in [
-            (false, "a red\na\n"),
-            (
-                true,
-                "\x1b[36ma\x1b[0m \x1b[31mred\x1b[0m\n\x1b[36ma\x1b[0m\n",
-            ),
+        for (stderr_accent, expected) in [
+            (None, " red\n\n"),
+            (Some(Accent::Cyan), " \x1b[31mred\x1b[0m\n\n"),
         ] {
-            let (terminal, buf) = terminal(
-                Options {
-                    stderr_coloured,
-                    ..LIVE
-                },
-                20,
-                10,
-            );
+            let options = Options {
+                stderr_accent,
+                ..LIVE
+            };
+
+            let (terminal, buf) = terminal(options, 20, 10);
 
             terminal.keep([
-                Kept::output(start.clone(), "\x1b[31mred\x1b[2J"),
-                Kept::output(start.clone(), "\x1b[2J"),
+                Kept::Output(b" \x1b[31mred\x1b[2J".to_vec()),
+                Kept::Output(b"\x1b[2J".to_vec()),
             ]);
 
             assert_eq!(buf.text(), expected);
@@ -1323,13 +1279,9 @@ mod tests {
     }
 
     #[test]
-    fn long_output_is_cut_off() {
-        let fits = "日".repeat(MAX_OUTPUT_CHARS);
-        assert_eq!(clean_output(fits.as_bytes(), true), fits);
-
-        let long = format!("\x1b[31m{fits}x");
-        let expected = format!("\x1b[31m{fits}\x1b[0m… (6006 bytes)");
-        assert_eq!(clean_output(long.as_bytes(), true), expected);
+    fn output_is_never_cut_off() {
+        let long = format!("  {}  ", "日".repeat(100_000));
+        assert_eq!(clean_output(long.as_bytes(), true), long);
     }
 
     #[test]

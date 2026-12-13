@@ -4,8 +4,8 @@ use std::ffi::OsString;
 
 /// The colour which sets an application apart from others.
 ///
-/// These are colours every terminal has, so the exact shade is up to the theme
-/// of the terminal. The default is cyan.
+/// The exact shade is up to the theme of the terminal. Other colours already
+/// mean something, such as red for what failed. The default is cyan.
 ///
 /// # Examples
 ///
@@ -17,9 +17,6 @@ use std::ffi::OsString;
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Accent {
-    Red,
-    Green,
-    Yellow,
     Blue,
     Magenta,
     #[default]

@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::settings::Accent;
+
 /// What a piece of text is, which its colour is picked by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
@@ -14,28 +16,39 @@ pub(crate) enum Role {
     Dim,
     /// The name of the task something belongs to.
     Task,
-    /// Is going on right now.
+    /// Is going on right now. This has the accent colour.
     Active,
     Success,
     Failure,
     Skipped,
+    Cancelled,
     Hint,
     Warning,
     Error,
+    /// A line of a diff.
+    Added,
+    Removed,
 }
 
 impl Role {
-    fn code(self) -> &'static str {
+    fn code(self, accent: Accent) -> &'static str {
         match self {
             Role::Plain => "",
             Role::Strong => "\x1b[1m",
             Role::Dim | Role::Skipped => "\x1b[90m",
             Role::Task => "\x1b[36m",
-            Role::Active => "\x1b[1;36m",
+            Role::Active => match accent {
+                Accent::Blue => "\x1b[1;34m",
+                Accent::Magenta => "\x1b[1;35m",
+                Accent::Cyan => "\x1b[1;36m",
+            },
             Role::Success => "\x1b[1;32m",
             Role::Failure | Role::Error => "\x1b[1;31m",
             Role::Hint => "\x1b[1;34m",
             Role::Warning => "\x1b[1;33m",
+            Role::Cancelled => "\x1b[33m",
+            Role::Added => "\x1b[32m",
+            Role::Removed => "\x1b[31m",
         }
     }
 }
@@ -115,14 +128,15 @@ impl Line {
         self.parts = parts;
     }
 
-    /// The line without its line break, and without spaces at its end.
-    pub(crate) fn render(&self, coloured: bool) -> String {
+    /// The line without its line break, and without spaces at its end. It has no
+    /// colours without an accent.
+    pub(crate) fn render(&self, accent: Option<Accent>) -> String {
         let mut out = String::new();
         // Where the line ends if what is left of it is only spaces.
         let mut end = 0;
 
         for (role, text) in &self.parts {
-            let code = if coloured { role.code() } else { "" };
+            let code = accent.map_or("", |accent| role.code(accent));
             let trimmed = text.trim_end_matches(' ');
 
             if trimmed.is_empty() {
@@ -213,6 +227,8 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::*;
 
+    const CYAN: Option<Accent> = Some(Accent::Cyan);
+
     fn line(parts: &[(Role, &str)]) -> Line {
         let mut line = Line::default();
 
@@ -226,8 +242,15 @@ mod tests {
     #[test]
     fn colours_only_if_asked_to() {
         let line = line(&[(Role::Success, "✓"), (Role::Plain, " done")]);
-        assert_eq!(line.render(false), "✓ done");
-        assert_eq!(line.render(true), "\x1b[1;32m✓\x1b[0m done");
+        assert_eq!(line.render(None), "✓ done");
+        assert_eq!(line.render(CYAN), "\x1b[1;32m✓\x1b[0m done");
+    }
+
+    #[test]
+    fn only_what_is_active_has_the_accent() {
+        let line = line(&[(Role::Active, "▸"), (Role::Task, "a")]);
+        let rendered = line.render(Some(Accent::Magenta));
+        assert_eq!(rendered, "\x1b[1;35m▸\x1b[0m\x1b[36ma\x1b[0m");
     }
 
     #[test]
@@ -235,15 +258,15 @@ mod tests {
         let mut line = line(&[(Role::Task, "a "), (Role::Plain, "b"), (Role::Dim, " ")]);
         line.pad_to(10);
         assert_eq!(line.width(), 10);
-        assert_eq!(line.render(false), "a b");
-        assert_eq!(line.render(true), "\x1b[36ma\x1b[0m b");
-        assert_eq!(Line::default().pad_to(3).render(true), "");
+        assert_eq!(line.render(None), "a b");
+        assert_eq!(line.render(CYAN), "\x1b[36ma\x1b[0m b");
+        assert_eq!(Line::default().pad_to(3).render(CYAN), "");
     }
 
     #[test]
     fn control_characters_are_replaced() {
         let line = line(&[(Role::Plain, "a\x1b[2Jb\r\nc\td")]);
-        assert_eq!(line.render(true), "a [2Jb  c d");
+        assert_eq!(line.render(CYAN), "a [2Jb  c d");
     }
 
     #[test]
@@ -262,7 +285,7 @@ mod tests {
         ] {
             let mut line = full.clone();
             line.truncate(max);
-            assert_eq!(line.render(false), expected);
+            assert_eq!(line.render(None), expected);
             assert!(line.width() <= max);
         }
     }

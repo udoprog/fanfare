@@ -23,6 +23,7 @@ mod render;
 mod report;
 #[allow(dead_code)]
 mod settings;
+#[allow(dead_code)]
 mod terminal;
 mod testing;
 mod watch;

@@ -1,5 +1,7 @@
 //! The error type of fanfare itself.
 
+use std::io;
+
 use tracing_core::dispatcher::SetGlobalDefaultError;
 use tracing_log::log_tracer::SetLoggerError;
 
@@ -26,10 +28,13 @@ pub(crate) enum Message {
     InstallSubscriber,
     #[message("Installing the logger of the log crate")]
     InstallLogger,
+    #[message("Writing to stdout")]
+    WritingStdout,
 }
 
 #[derive(Debug, because::Source)]
 enum Source {
     SetSubscriber(SetGlobalDefaultError),
     SetLogger(SetLoggerError),
+    Io(io::Error),
 }

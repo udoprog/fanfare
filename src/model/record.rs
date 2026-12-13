@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use super::state::{Ended, EndedGroup, EndedNode, State};
 use super::{Change, Feedback, GroupId, LogEvent, NodeId};
+use crate::output::Printed;
 
 /// Remembers everything which happens, for tests.
 #[derive(Debug, Default)]
@@ -16,6 +17,7 @@ pub(crate) struct Record {
     ended: Vec<Ended>,
     outside: Vec<Feedback>,
     logs: Vec<(Option<NodeId>, LogEvent)>,
+    printed: Vec<Printed>,
 }
 
 /// What was described from beginning to end.
@@ -31,6 +33,8 @@ pub(crate) struct Described {
     /// Log events in the order they arrived, with the task or step they
     /// happened in.
     pub(crate) logs: Vec<(Option<NodeId>, LogEvent)>,
+    /// What the command was run for, in the order it was printed.
+    pub(crate) printed: Vec<Printed>,
 }
 
 impl Record {
@@ -51,6 +55,7 @@ impl Record {
                 let node = node.filter(|node| self.state.node(*node).is_some());
                 self.logs.push((node, event.clone()));
             }
+            Change::Printed(printed) => self.printed.push(printed.clone()),
             _ => {}
         }
 
@@ -75,6 +80,7 @@ impl Record {
         let mut described = Described {
             outside: self.outside,
             logs: self.logs,
+            printed: self.printed,
             ..Described::default()
         };
 

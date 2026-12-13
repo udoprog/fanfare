@@ -170,8 +170,8 @@ impl State {
     /// what is over because of it. What was cancelled along with something comes
     /// before it.
     ///
-    /// Changes about something which isn't running are ignored. Log events, and
-    /// feedback outside of a task, are not part of the state.
+    /// Changes about something which isn't running are ignored. Log events,
+    /// feedback outside of a task, and what was printed are not part of the state.
     pub(crate) fn apply(&mut self, change: Change, now: Duration) -> Vec<Ended> {
         let mut ended = Vec::new();
 
@@ -203,7 +203,7 @@ impl State {
                     node.feedback(feedback);
                 }
             }
-            Change::Log { .. } => {}
+            Change::Log { .. } | Change::Printed(..) => {}
         }
 
         ended

@@ -56,13 +56,27 @@ impl Role {
 /// A line of text in parts, each with a role.
 ///
 /// It never holds anything which moves the cursor or changes colours, whatever
-/// is added to it.
+/// is added to it. The exception is [`Line::exact`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Line {
     parts: Vec<(Role, String)>,
+    is_exact: bool,
 }
 
 impl Line {
+    /// A line which is written byte for byte, with only its colour added if
+    /// there is an accent.
+    ///
+    /// It stays that way: it is never cut off or padded, and neither is a line
+    /// it is appended to. Since it can hold anything it must not be written to a
+    /// terminal.
+    pub(crate) fn exact(role: Role, text: impl Into<String>) -> Self {
+        Self {
+            parts: vec![(role, text.into())],
+            is_exact: true,
+        }
+    }
+
     /// Add text, in which control characters are replaced by spaces.
     pub(crate) fn push(&mut self, role: Role, text: impl AsRef<str>) -> &mut Self {
         let text = text
@@ -80,6 +94,7 @@ impl Line {
 
     pub(crate) fn append(&mut self, line: Line) -> &mut Self {
         self.parts.extend(line.parts);
+        self.is_exact |= line.is_exact;
         self
     }
 
@@ -87,7 +102,7 @@ impl Line {
     pub(crate) fn pad_to(&mut self, width: usize) -> &mut Self {
         let missing = width.saturating_sub(self.width());
 
-        if missing > 0 {
+        if missing > 0 && !self.is_exact {
             self.parts.push((Role::Plain, " ".repeat(missing)));
         }
 
@@ -101,7 +116,7 @@ impl Line {
 
     /// Cut the line off so that it fits in `max` columns.
     pub(crate) fn truncate(&mut self, max: usize) {
-        if self.width() <= max {
+        if self.is_exact || self.width() <= max {
             return;
         }
 
@@ -128,8 +143,8 @@ impl Line {
         self.parts = parts;
     }
 
-    /// The line without its line break, and without spaces at its end. It has no
-    /// colours without an accent.
+    /// The line without its line break, and without spaces at its end unless it
+    /// is exact. It has no colours without an accent.
     pub(crate) fn render(&self, accent: Option<Accent>) -> String {
         let mut out = String::new();
         // Where the line ends if what is left of it is only spaces.
@@ -156,7 +171,10 @@ impl Line {
             out.extend(std::iter::repeat_n(' ', spaces));
         }
 
-        out.truncate(end);
+        if !self.is_exact {
+            out.truncate(end);
+        }
+
         out
     }
 }
@@ -267,6 +285,21 @@ mod tests {
     fn control_characters_are_replaced() {
         let line = line(&[(Role::Plain, "a\x1b[2Jb\r\nc\td")]);
         assert_eq!(line.render(CYAN), "a [2Jb  c d");
+    }
+
+    #[test]
+    fn exact_lines_stay_exact() {
+        let text = "+\ta \x1b[1m\r  ";
+        let mut exact = Line::exact(Role::Added, text);
+        exact.truncate(3);
+        exact.pad_to(80);
+        assert_eq!(exact.render(None), text);
+        assert_eq!(exact.render(CYAN), "\x1b[32m+\ta \x1b[1m\r\x1b[0m  ");
+
+        let mut line = line(&[(Role::Plain, "a")]);
+        line.append(exact);
+        line.truncate(1);
+        assert_eq!(line.render(None), format!("a{text}"));
     }
 
     #[test]

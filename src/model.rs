@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use crate::output::Printed;
 use crate::report::Errors;
 
 /// Identifies a group. No two in a process are the same.
@@ -120,6 +121,9 @@ pub(crate) enum Change {
         node: Option<NodeId>,
         event: LogEvent,
     },
+    /// What the command was run for, or a part of it. It is not about a task or
+    /// step, even if one was running.
+    Printed(Printed),
 }
 
 /// What is known of a task or step while it runs.

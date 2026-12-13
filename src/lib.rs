@@ -17,6 +17,7 @@ mod log;
 mod model;
 #[allow(dead_code)]
 mod output;
+#[allow(dead_code)]
 mod parallel;
 mod prompt;
 mod render;
@@ -35,5 +36,6 @@ pub use self::describe::{
 pub use self::error::Error;
 pub use self::log::LogLayer;
 pub use self::output::{Cell, Diff, List, Table};
+pub use self::parallel::{Interrupt, Outcome, Outcomes, Parallel};
 pub use self::report::{AnyError, Errors, Report};
 pub use self::settings::{Accent, ColorChoice, Flags};

@@ -30,6 +30,13 @@ pub(crate) enum Message {
     InstallLogger,
     #[message("Writing to stdout")]
     WritingStdout,
+    #[cfg(not(target_family = "wasm"))]
+    #[message("Handling Ctrl-C")]
+    HandleCtrlC,
+    #[message("{tasks} failed")]
+    TasksFailed { tasks: String },
+    #[message("Interrupted")]
+    Interrupted,
 }
 
 #[derive(Debug, because::Source)]
@@ -37,4 +44,6 @@ enum Source {
     SetSubscriber(SetGlobalDefaultError),
     SetLogger(SetLoggerError),
     Io(io::Error),
+    #[cfg(not(target_family = "wasm"))]
+    CtrlC(ctrlc::Error),
 }

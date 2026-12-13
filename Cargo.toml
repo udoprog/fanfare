@@ -27,6 +27,7 @@ unimplemented = "deny"
 [dependencies]
 because = "0.2.1"
 clap = { version = "4.6.10", default-features = false, features = ["std", "derive"], optional = true }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 similar = { version = "3.3.0", default-features = false }
 tracing-core = "0.1.37"
 tracing-log = { version = "0.2.0", default-features = false, features = ["std", "log-tracer"] }
@@ -40,6 +41,9 @@ clap = ["dep:clap"]
 anyhow = "1.0.105"
 log = "0.4.35"
 tracing = "0.1.44"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+ctrlc = "3.5.4"
 
 [package.metadata.docs.rs]
 all-features = true

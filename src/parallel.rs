@@ -1,1 +1,1074 @@
 //! Running many tasks at once.
+
+use std::fmt;
+use std::iter::Enumerate;
+use std::num::NonZero;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread;
+use std::vec;
+
+use futures_util::stream::{FuturesUnordered, StreamExt};
+
+use crate::describe::{Group, Task, text};
+use crate::error::{Error, Message};
+use crate::report::AnyError;
+
+/// Run the same thing for many items, each as a task of one group.
+///
+/// Each item comes with the name of its task. A task ends with what its body
+/// returns, as a [`step()`] does, and an error is told by the task it failed.
+///
+/// Once the user presses Ctrl-C nothing new is started, and what runs is left to
+/// end. See [`Group`] to start and end tasks by hand instead.
+///
+/// # Examples
+///
+/// ```
+/// use std::io;
+///
+/// use fanfare::Parallel;
+///
+/// let repos = [("kick", 3), ("trug", 4)];
+///
+/// let changed = Parallel::new("upgrade")
+///     .at_once(8)
+///     .run(repos, |files| {
+///         fanfare::result(format_args!("{files} files changed"));
+///         io::Result::Ok(files)
+///     })
+///     .into_result()?;
+///
+/// assert_eq!(changed, [3, 4]);
+/// # Ok::<_, fanfare::Error>(())
+/// ```
+///
+/// [`step()`]: crate::step()
+#[derive(Debug)]
+#[must_use = "nothing is done until this is run"]
+pub struct Parallel {
+    name: String,
+    at_once: usize,
+    stop_on_failure: bool,
+    interrupt: Option<Interrupt>,
+}
+
+impl Parallel {
+    /// Name what is done, such as `upgrade`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Parallel;
+    ///
+    /// let upgrade = Parallel::new("upgrade");
+    /// ```
+    pub fn new(name: impl fmt::Display) -> Self {
+        Self {
+            name: text(name),
+            at_once: thread::available_parallelism().map_or(4, NonZero::get),
+            stop_on_failure: false,
+            interrupt: DEFAULT.get().cloned(),
+        }
+    }
+
+    /// Run up to this many tasks at once, and always at least one.
+    ///
+    /// This is the number of CPUs unless it is set, or 4 where that isn't known.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Parallel;
+    ///
+    /// let fetch = Parallel::new("fetch").at_once(32);
+    /// ```
+    pub fn at_once(mut self, tasks: usize) -> Self {
+        self.at_once = tasks.max(1);
+        self
+    }
+
+    /// Start nothing new once a task has failed. What runs is left to end.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use fanfare::{Outcome, Parallel};
+    ///
+    /// let outcomes = Parallel::new("publish")
+    ///     .at_once(1)
+    ///     .stop_on_failure()
+    ///     .run([("core", 1), ("cli", 2)], |_| {
+    ///         Err::<(), _>(io::Error::other("not logged in"))
+    ///     });
+    ///
+    /// let mut outcomes = outcomes.into_iter();
+    /// assert!(matches!(outcomes.next(), Some(Outcome::Failed(..))));
+    /// assert!(matches!(outcomes.next(), Some(Outcome::NotStarted)));
+    /// ```
+    pub fn stop_on_failure(mut self) -> Self {
+        self.stop_on_failure = true;
+        self
+    }
+
+    /// Start nothing new once `interrupt` is set, instead of once the user
+    /// presses Ctrl-C.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Interrupt, Parallel};
+    ///
+    /// let interrupt = Interrupt::new();
+    /// let upgrade = Parallel::new("upgrade").interrupt(&interrupt);
+    /// ```
+    pub fn interrupt(mut self, interrupt: &Interrupt) -> Self {
+        self.interrupt = Some(interrupt.clone());
+        self
+    }
+
+    /// Run `body` for each item, on as many threads as there are tasks at once.
+    ///
+    /// The thread which calls this is one of them. If `body` panics nothing new is
+    /// started, and the panic goes on from here once what runs has ended.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::fs;
+    ///
+    /// use fanfare::Parallel;
+    ///
+    /// let paths = ["not/there", "not/there/either"];
+    ///
+    /// let error = Parallel::new("check")
+    ///     .run(paths.map(|path| (path, path)), |path| fs::read(path))
+    ///     .into_result()
+    ///     .unwrap_err();
+    ///
+    /// assert_eq!(error.to_string(), "`not/there` and `not/there/either` failed");
+    /// ```
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    pub fn run<N, I, T, E, M>(
+        self,
+        items: impl IntoIterator<Item = (N, I)>,
+        body: impl Fn(I) -> Result<T, E> + Sync,
+    ) -> Outcomes<T, E>
+    where
+        N: fmt::Display,
+        I: Send,
+        T: Send,
+        E: AnyError<M> + Send,
+    {
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+        let at_once = self.at_once;
+        let (run, total) = self.start(items);
+
+        let work = || {
+            let mut ended = Vec::new();
+
+            while let Some(Next { at, task, item }) = run.next() {
+                let result = catch_unwind(AssertUnwindSafe(|| task.scope(|| body(item))));
+
+                let result = result.unwrap_or_else(|panic| {
+                    run.stop();
+                    resume_unwind(panic)
+                });
+
+                ended.push((at, run.end(task, result)));
+            }
+
+            ended
+        };
+
+        let ended = thread::scope(|scope| {
+            // The tasks are left to fewer threads if there can't be as many.
+            let threads = (1..at_once.min(total))
+                .map_while(|_| thread::Builder::new().spawn_scoped(scope, work).ok())
+                .collect::<Vec<_>>();
+
+            let mut ended = work();
+
+            for thread in threads {
+                ended.extend(thread.join().unwrap_or_else(|panic| resume_unwind(panic)));
+            }
+
+            ended
+        });
+
+        run.finish(ended)
+    }
+
+    /// Run the future `body` returns for each item.
+    ///
+    /// They are all polled as a part of this one, so any async runtime will do.
+    /// Nothing is started before this is first polled, and the tasks which run
+    /// are cancelled if it is dropped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use fanfare::Parallel;
+    ///
+    /// async fn fetch(url: &str) -> io::Result<usize> {
+    ///     fanfare::activity(url);
+    ///     Ok(url.len())
+    /// }
+    ///
+    /// async fn fetch_all(urls: &[String]) -> Result<Vec<usize>, fanfare::Error> {
+    ///     Parallel::new("fetch")
+    ///         .run_async(urls.iter().map(|url| (url, url)), async |url| fetch(url).await)
+    ///         .await
+    ///         .into_result()
+    /// }
+    /// ```
+    pub async fn run_async<N, I, T, E, M>(
+        self,
+        items: impl IntoIterator<Item = (N, I)>,
+        body: impl AsyncFn(I) -> Result<T, E>,
+    ) -> Outcomes<T, E>
+    where
+        N: fmt::Display,
+        E: AnyError<M>,
+    {
+        let at_once = self.at_once;
+        let (run, _) = self.start(items);
+        let mut ended = Vec::new();
+
+        {
+            let (run, body) = (&run, &body);
+            let mut running = FuturesUnordered::new();
+
+            loop {
+                while running.len() < at_once {
+                    let Some(Next { at, task, item }) = run.next() else {
+                        break;
+                    };
+
+                    running.push(async move {
+                        let result = task.scope_async(body(item)).await;
+                        (at, run.end(task, result))
+                    });
+                }
+
+                let Some(outcome) = running.next().await else {
+                    break;
+                };
+
+                ended.push(outcome);
+            }
+        }
+
+        run.finish(ended)
+    }
+
+    fn start<N, I>(self, items: impl IntoIterator<Item = (N, I)>) -> (Run<I>, usize)
+    where
+        N: fmt::Display,
+    {
+        let items = items.into_iter().map(|(name, item)| (text(name), item));
+        let items = items.collect::<Vec<_>>();
+        let total = items.len();
+
+        let run = Run {
+            group: Group::start(self.name, total),
+            waiting: Mutex::new(items.into_iter().enumerate()),
+            interrupt: self.interrupt.unwrap_or_default(),
+            stop_on_failure: self.stop_on_failure,
+            stopped: AtomicBool::new(false),
+        };
+
+        (run, total)
+    }
+}
+
+/// Tasks which are being run.
+struct Run<I> {
+    group: Group,
+    waiting: Mutex<Enumerate<vec::IntoIter<(String, I)>>>,
+    interrupt: Interrupt,
+    stop_on_failure: bool,
+    stopped: AtomicBool,
+}
+
+/// A task which was started.
+struct Next<I> {
+    at: At,
+    task: Task,
+    item: I,
+}
+
+/// Which of the items it is, and the name of its task.
+type At = (usize, String);
+
+impl<I> Run<I> {
+    fn next(&self) -> Option<Next<I>> {
+        if self.interrupt.is_set() || self.stopped.load(Ordering::Relaxed) {
+            return None;
+        }
+
+        // Held until the task has started, so that they do in order.
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let (index, (name, item)) = waiting.next()?;
+
+        Some(Next {
+            task: self.group.task(&name),
+            at: (index, name),
+            item,
+        })
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+
+    fn end<T, E, M>(&self, task: Task, result: Result<T, E>) -> Outcome<T, E>
+    where
+        E: AnyError<M>,
+    {
+        match result {
+            Ok(value) => {
+                task.ok();
+                Outcome::Ok(value)
+            }
+            // A terminal interrupts the programs run by a task as well, so this
+            // is most likely why it failed.
+            Err(error) if self.interrupt.is_set() => {
+                drop(task);
+                Outcome::Cancelled(error)
+            }
+            Err(error) => {
+                if self.stop_on_failure {
+                    self.stop();
+                }
+
+                task.fail_with(&error);
+                Outcome::Failed(error)
+            }
+        }
+    }
+
+    fn finish<T, E>(self, mut ended: Vec<(At, Outcome<T, E>)>) -> Outcomes<T, E> {
+        let waiting = self.waiting.into_inner();
+        let waiting = waiting.unwrap_or_else(PoisonError::into_inner);
+        ended.extend(waiting.map(|(index, (name, _))| ((index, name), Outcome::NotStarted)));
+        ended.sort_by_key(|((index, _), _)| *index);
+
+        let (names, outcomes) = ended.into_iter().map(|((_, name), o)| (name, o)).unzip();
+        Outcomes { names, outcomes }
+    }
+}
+
+/// How a task run by [`Parallel`] ended.
+///
+/// # Examples
+///
+/// ```
+/// use std::io;
+///
+/// use fanfare::{Outcome, Parallel};
+///
+/// let outcomes = Parallel::new("check").run([("kick", 1)], |n| io::Result::Ok(n));
+///
+/// for outcome in outcomes {
+///     match outcome {
+///         Outcome::Ok(value) => assert_eq!(value, 1),
+///         Outcome::Failed(error) | Outcome::Cancelled(error) => return Err(error),
+///         Outcome::NotStarted => {}
+///     }
+/// }
+/// # Ok(())
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome<T, E> {
+    /// It went well.
+    Ok(T),
+    /// It failed, which the user was told.
+    Failed(E),
+    /// It ended with an error after an interrupt, which is told as cancelled.
+    Cancelled(E),
+    /// It never ran, because of an interrupt or since another one failed.
+    NotStarted,
+}
+
+/// How each of the tasks run by [`Parallel`] ended, in the order of the items.
+///
+/// # Examples
+///
+/// ```
+/// use std::io;
+///
+/// use fanfare::{Outcome, Parallel};
+///
+/// let repos = ["kick", "trug"];
+///
+/// let outcomes = Parallel::new("check").run(repos.map(|r| (r, r)), |repo| {
+///     if repo == "trug" {
+///         return Err(io::Error::other("no license file"));
+///     }
+///
+///     Ok(())
+/// });
+///
+/// let good = repos.iter().zip(outcomes.iter());
+/// let good = good.filter(|(_, outcome)| matches!(outcome, Outcome::Ok(..)));
+/// assert_eq!(good.map(|(repo, _)| *repo).collect::<Vec<_>>(), ["kick"]);
+/// ```
+#[derive(Clone, Debug)]
+#[must_use = "some of the tasks may have failed"]
+pub struct Outcomes<T, E> {
+    names: Vec<String>,
+    outcomes: Vec<Outcome<T, E>>,
+}
+
+impl<T, E> Outcomes<T, E> {
+    /// Go through the outcomes, in the order of the items.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use fanfare::{Outcome, Parallel};
+    ///
+    /// let outcomes = Parallel::new("check").run([("kick", 1)], |n| io::Result::Ok(n));
+    /// assert!(outcomes.iter().all(|outcome| matches!(outcome, Outcome::Ok(1))));
+    /// ```
+    pub fn iter(&self) -> impl Iterator<Item = &Outcome<T, E>> {
+        self.outcomes.iter()
+    }
+
+    /// Get what every task returned, or an error unless all of them went well.
+    ///
+    /// The error says which tasks failed but not why, since the user was already
+    /// told by the tasks.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use fanfare::Parallel;
+    ///
+    /// let outcomes = Parallel::new("check").run([("kick", 1), ("trug", 2)], |n| {
+    ///     if n == 2 {
+    ///         return Err(io::Error::other("no license file"));
+    ///     }
+    ///
+    ///     Ok(n)
+    /// });
+    ///
+    /// assert_eq!(outcomes.into_result().unwrap_err().to_string(), "`trug` failed");
+    /// ```
+    pub fn into_result(self) -> Result<Vec<T>, Error> {
+        let mut values = Vec::with_capacity(self.outcomes.len());
+        let mut failed = Vec::new();
+        let mut interrupted = false;
+
+        for (name, outcome) in self.names.into_iter().zip(self.outcomes) {
+            match outcome {
+                Outcome::Ok(value) => values.push(value),
+                Outcome::Failed(..) => failed.push(format!("`{name}`")),
+                // Nothing failed if only these are left, so it was an interrupt.
+                Outcome::Cancelled(..) | Outcome::NotStarted => interrupted = true,
+            }
+        }
+
+        if let Some(last) = failed.pop() {
+            let tasks = if failed.is_empty() {
+                last
+            } else {
+                format!("{} and {last}", failed.join(", "))
+            };
+
+            return Err(Error::from(Message::TasksFailed { tasks }));
+        }
+
+        if interrupted {
+            return Err(Error::from(Message::Interrupted));
+        }
+
+        Ok(values)
+    }
+}
+
+impl<T, E> IntoIterator for Outcomes<T, E> {
+    type Item = Outcome<T, E>;
+    type IntoIter = vec::IntoIter<Outcome<T, E>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.outcomes.into_iter()
+    }
+}
+
+/// What tells [`Parallel`] to start nothing new, such as Ctrl-C.
+///
+/// Clones of this are one and the same.
+///
+/// # Examples
+///
+/// ```
+/// use std::io;
+///
+/// use fanfare::{Interrupt, Outcome, Parallel};
+///
+/// let interrupt = Interrupt::new();
+///
+/// let outcomes = Parallel::new("upgrade")
+///     .at_once(1)
+///     .interrupt(&interrupt)
+///     .run([("kick", 1), ("trug", 2)], |n| {
+///         interrupt.set();
+///         io::Result::Ok(n)
+///     });
+///
+/// let mut outcomes = outcomes.into_iter();
+/// assert!(matches!(outcomes.next(), Some(Outcome::Ok(1))));
+/// assert!(matches!(outcomes.next(), Some(Outcome::NotStarted)));
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct Interrupt(Arc<AtomicBool>);
+
+/// The one which Ctrl-C sets.
+static DEFAULT: OnceLock<Interrupt> = OnceLock::new();
+
+impl Interrupt {
+    /// Make one which isn't set.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert!(!fanfare::Interrupt::new().is_set());
+    /// ```
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set this, for good.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Interrupt;
+    ///
+    /// let interrupt = Interrupt::new();
+    /// interrupt.clone().set();
+    /// assert!(interrupt.is_set());
+    /// ```
+    pub fn set(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this was set.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Interrupt;
+    ///
+    /// fn wait_for(interrupt: &Interrupt, mut is_done: impl FnMut() -> bool) -> bool {
+    ///     while !interrupt.is_set() {
+    ///         if is_done() {
+    ///             return true;
+    ///         }
+    ///     }
+    ///
+    ///     false
+    /// }
+    ///
+    /// assert!(wait_for(&Interrupt::new(), || true));
+    /// ```
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Use this for every [`Parallel`] which isn't given another. Returns `false`
+    /// if there is a default already, which is then kept.
+    pub(crate) fn set_default(&self) -> bool {
+        DEFAULT.set(self.clone()).is_ok()
+    }
+}
+
+/// Set `interrupt` at the first Ctrl-C, and end the program at the next.
+///
+/// Before it ends `end` is called on a thread of its own, to put the terminal in
+/// order and give the exit code.
+///
+/// Nothing is done where SIGINT is ignored, as in a background job of a script,
+/// or where the application handles it already.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn on_ctrl_c(
+    interrupt: &Interrupt,
+    end: impl FnOnce() -> i32 + Send + 'static,
+) -> Result<(), Error> {
+    use because::Context;
+
+    let interrupt = interrupt.clone();
+    let mut end = Some(end);
+
+    let handler = move || {
+        if let Some(code) = pressed(&interrupt, &mut end) {
+            std::process::exit(code);
+        }
+    };
+
+    match ctrlc::try_set_handler(handler) {
+        Err(ctrlc::Error::MultipleHandlers) => Ok(()),
+        result => result.context(Message::HandleCtrlC),
+    }
+}
+
+/// Returns the exit code if the program is to end.
+#[cfg(not(target_family = "wasm"))]
+fn pressed(interrupt: &Interrupt, end: &mut Option<impl FnOnce() -> i32>) -> Option<i32> {
+    if !interrupt.is_set() {
+        interrupt.set();
+        return None;
+    }
+
+    Some(end.take()?())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future;
+    use std::io;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::pin::pin;
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::model::record::{Described, Record};
+    use crate::model::{self, Change, Current, Sink};
+
+    #[derive(Default)]
+    struct TestSink(Mutex<Record>);
+
+    impl Sink for TestSink {
+        fn send(&self, change: Change) {
+            self.0.lock().unwrap().apply(change, Duration::ZERO);
+        }
+    }
+
+    fn describe(f: impl FnOnce()) -> Described {
+        let sink = Arc::new(TestSink::default());
+
+        {
+            let _entered = Current::new(sink.clone(), None).enter();
+            f();
+        }
+
+        let record = std::mem::take(&mut *sink.0.lock().unwrap());
+        record.finish(Duration::ZERO)
+    }
+
+    fn items<const N: usize>(names: [&str; N]) -> [(&str, &str); N] {
+        names.map(|name| (name, name))
+    }
+
+    fn parallel(at_once: usize) -> Parallel {
+        Parallel::new("group").at_once(at_once)
+    }
+
+    /// Run with both threads and futures, which are to do the same.
+    fn both(
+        parallel: impl Fn() -> Parallel,
+        names: &[&'static str],
+        body: impl Fn(&str) -> io::Result<usize> + Sync,
+        check: impl Fn(Vec<Outcome<usize, String>>, Described),
+    ) {
+        fn outcomes(outcomes: Outcomes<usize, io::Error>) -> Vec<Outcome<usize, String>> {
+            let outcomes = outcomes.into_iter().map(|outcome| match outcome {
+                Outcome::Ok(value) => Outcome::Ok(value),
+                Outcome::Failed(error) => Outcome::Failed(error.to_string()),
+                Outcome::Cancelled(error) => Outcome::Cancelled(error.to_string()),
+                Outcome::NotStarted => Outcome::NotStarted,
+            });
+
+            outcomes.collect()
+        }
+
+        let items = || names.iter().map(|name| (name, *name));
+        let mut result = Vec::new();
+
+        let described = describe(|| result = outcomes(parallel().run(items(), &body)));
+        check(result, described);
+
+        let mut result = Vec::new();
+
+        let described = describe(|| {
+            let future = parallel().run_async(items(), async |name| {
+                pause().await;
+                body(name)
+            });
+
+            result = outcomes(block_on(future));
+        });
+
+        check(result, described);
+    }
+
+    fn block_on<F>(future: F) -> F::Output
+    where
+        F: Future,
+    {
+        let mut future = pin!(future);
+
+        loop {
+            if let Poll::Ready(output) = poll(future.as_mut()) {
+                return output;
+            }
+        }
+    }
+
+    fn poll<F>(future: std::pin::Pin<&mut F>) -> Poll<F::Output>
+    where
+        F: Future,
+    {
+        future.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// Is pending the first time it is polled.
+    async fn pause() {
+        let mut paused = false;
+
+        future::poll_fn(move |cx| {
+            if std::mem::replace(&mut paused, true) {
+                return Poll::Ready(());
+            }
+
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await
+    }
+
+    fn ended(described: &Described) -> Vec<(&str, &model::Outcome)> {
+        let nodes = described.nodes.iter();
+        nodes.map(|n| (n.node.name(), &n.outcome)).collect()
+    }
+
+    fn not_started(described: &Described) -> Option<u64> {
+        described.groups[0].group.waiting()
+    }
+
+    #[test]
+    fn outcomes_are_in_order() {
+        let check = |outcomes: Vec<_>, described: Described| {
+            assert_eq!(outcomes, [3, 1, 2].map(Outcome::Ok));
+            assert_eq!(described.groups.len(), 1);
+            assert_eq!(described.groups[0].group.name, "group");
+            assert_eq!(described.groups[0].group.total, Some(3));
+            assert_eq!(described.groups[0].group.tasks.ok, 3);
+        };
+
+        let names = ["ccc", "a", "bb"];
+        both(|| parallel(2), &names, |name| Ok(name.len()), check);
+    }
+
+    #[test]
+    fn nothing_to_do() {
+        let check = |outcomes: Vec<_>, described: Described| {
+            assert_eq!(outcomes, []);
+            assert_eq!(described.groups[0].group.total, Some(0));
+        };
+
+        both(|| parallel(2), &[], |_| Ok(0), check);
+    }
+
+    #[test]
+    fn goes_on_after_a_failure() {
+        let body = |name: &str| match name {
+            "b" => Err(io::Error::other("no")),
+            _ => Ok(1),
+        };
+
+        let check = |outcomes: Vec<_>, described: Described| {
+            let failed = Outcome::Failed(String::from("no"));
+            assert_eq!(outcomes, [Outcome::Ok(1), failed, Outcome::Ok(1)]);
+
+            let model::Outcome::Failed(Some(failure)) = &described.nodes[1].outcome else {
+                panic!("{described:?}");
+            };
+
+            assert_eq!(failure.message, "no");
+            assert_eq!(not_started(&described), Some(0));
+        };
+
+        both(|| parallel(1), &["a", "b", "c"], body, check);
+    }
+
+    #[test]
+    fn stops_on_failure() {
+        let check = |outcomes: Vec<_>, described: Described| {
+            let failed = Outcome::Failed(String::from("no"));
+            assert_eq!(outcomes, [failed, Outcome::NotStarted, Outcome::NotStarted]);
+            assert_eq!(described.nodes.len(), 1);
+            assert_eq!(not_started(&described), Some(2));
+        };
+
+        let parallel = || parallel(1).stop_on_failure();
+        let body = |_: &str| Err(io::Error::other("no"));
+        both(parallel, &["a", "b", "c"], body, check);
+    }
+
+    #[test]
+    fn interrupted() {
+        for fails in [false, true] {
+            let interrupt = Mutex::new(Interrupt::new());
+
+            let parallel = || {
+                let mut interrupt = interrupt.lock().unwrap();
+                *interrupt = Interrupt::new();
+                parallel(1).interrupt(&interrupt)
+            };
+
+            let body = |_: &str| {
+                interrupt.lock().unwrap().set();
+
+                if fails {
+                    return Err(io::Error::other("signal: 2"));
+                }
+
+                Ok(1)
+            };
+
+            let check = |outcomes: Vec<_>, described: Described| {
+                let (outcome, told) = if fails {
+                    let outcome = Outcome::Cancelled(String::from("signal: 2"));
+                    (outcome, model::Outcome::Cancelled)
+                } else {
+                    (Outcome::Ok(1), model::Outcome::Ok)
+                };
+
+                assert_eq!(outcomes, [outcome, Outcome::NotStarted]);
+                assert_eq!(ended(&described), [("a", &told)]);
+                assert_eq!(not_started(&described), Some(1));
+            };
+
+            both(parallel, &["a", "b"], body, check);
+        }
+    }
+
+    #[test]
+    fn what_runs_is_left_to_end() {
+        let interrupt = Interrupt::new();
+
+        let described = describe(|| {
+            let parallel = parallel(2).interrupt(&interrupt);
+
+            let future = parallel.run_async(items(["a", "b", "c"]), async |name| {
+                if name == "a" {
+                    interrupt.set();
+                } else {
+                    pause().await;
+                }
+
+                io::Result::Ok(name)
+            });
+
+            let outcomes = block_on(future).into_iter().collect::<Vec<_>>();
+            let [Outcome::Ok("a"), Outcome::Ok("b"), Outcome::NotStarted] = outcomes[..] else {
+                panic!("{outcomes:?}");
+            };
+        });
+
+        assert_eq!(not_started(&described), Some(1));
+    }
+
+    #[test]
+    fn threads_at_once() {
+        let barrier = Barrier::new(3);
+        let running = AtomicUsize::new(0);
+
+        let outcomes = parallel(3).run((0..9).map(|n| (n, n)), |_| {
+            let others = running.fetch_add(1, Ordering::SeqCst);
+            barrier.wait();
+            running.fetch_sub(1, Ordering::SeqCst);
+            barrier.wait();
+            io::Result::Ok(others < 3)
+        });
+
+        assert_eq!(outcomes.into_result().unwrap(), [true; 9]);
+    }
+
+    #[test]
+    fn futures_at_once() {
+        let running = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+
+        let future = parallel(3).run_async((0..9).map(|n| (n, n)), async |_| {
+            let others = running.fetch_add(1, Ordering::SeqCst);
+            most.fetch_max(others + 1, Ordering::SeqCst);
+            pause().await;
+            running.fetch_sub(1, Ordering::SeqCst);
+            io::Result::Ok(())
+        });
+
+        assert_eq!(block_on(future).into_result().unwrap().len(), 9);
+        assert_eq!(most.into_inner(), 3);
+    }
+
+    #[test]
+    fn at_least_one_at_once() {
+        both(
+            || parallel(0),
+            &["a"],
+            |_| Ok(1),
+            |outcomes, _| assert_eq!(outcomes, [Outcome::Ok(1)]),
+        );
+    }
+
+    #[test]
+    fn feedback_is_about_the_task() {
+        let body = |name: &str| {
+            crate::result(name);
+            crate::step("step", || io::Result::Ok(1))
+        };
+
+        let check = |_: Vec<_>, described: Described| {
+            for task in ["a", "b"] {
+                let nodes = described.nodes.iter().filter(|n| n.node.task == task);
+                let results = nodes.map(|n| n.node.result.as_deref());
+                assert_eq!(results.collect::<Vec<_>>(), [Some(task), None]);
+            }
+        };
+
+        both(|| parallel(2), &["a", "b"], body, check);
+    }
+
+    #[test]
+    fn panics_are_passed_on() {
+        // With one at once it is this thread, and else it can be another.
+        for at_once in [1, 2] {
+            let barrier = Barrier::new(at_once);
+
+            let described = describe(|| {
+                let names = items(["a", "b", "c", "d"]);
+
+                let panic = catch_unwind(AssertUnwindSafe(|| {
+                    parallel(at_once).run(names, |name| {
+                        // Both threads are busy, so any of them can get `a`.
+                        if at_once == 1 || name == "a" || name == "b" {
+                            barrier.wait();
+                        }
+
+                        if name == "a" {
+                            panic!("on purpose");
+                        }
+
+                        io::Result::Ok(())
+                    })
+                }));
+
+                let panic = panic.unwrap_err();
+                assert_eq!(panic.downcast_ref::<&str>(), Some(&"on purpose"));
+            });
+
+            assert_eq!(ended(&described)[0], ("a", &model::Outcome::Cancelled));
+            let others = ended(&described).split_off(1);
+            assert!(others.iter().all(|(_, o)| **o == model::Outcome::Ok));
+            assert_eq!(others.is_empty(), at_once == 1);
+        }
+    }
+
+    #[test]
+    fn panics_of_futures_are_passed_on() {
+        let described = describe(|| {
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                block_on(parallel(2).run_async(items(["a", "b", "c"]), async |name| {
+                    if name == "b" {
+                        panic!("on purpose");
+                    }
+
+                    future::pending::<io::Result<()>>().await
+                }))
+            }));
+
+            assert!(panic.is_err());
+            assert!(Current::get().unwrap().node().is_none());
+        });
+
+        let cancelled = &model::Outcome::Cancelled;
+        assert_eq!(ended(&described), [("a", cancelled), ("b", cancelled)]);
+    }
+
+    #[test]
+    fn dropping_the_future_cancels() {
+        let described = describe(|| {
+            let future = parallel(2).run_async(items(["a", "b", "c"]), async |_| {
+                future::pending::<io::Result<()>>().await
+            });
+
+            assert!(poll(pin!(future)).is_pending());
+        });
+
+        let cancelled = &model::Outcome::Cancelled;
+        assert_eq!(ended(&described), [("a", cancelled), ("b", cancelled)]);
+        assert_eq!(not_started(&described), Some(1));
+    }
+
+    #[test]
+    fn futures_can_be_spawned() {
+        fn check(_: impl Send + 'static) {}
+
+        check(parallel(1).run_async([("a", 1)], async |n| {
+            pause().await;
+            anyhow::Ok(n)
+        }));
+
+        let names = vec![String::from("a")];
+        let items = names.into_iter().map(|name| (name.clone(), name));
+
+        check(parallel(1).run_async(items, |name| async move {
+            pause().await;
+            io::Result::Ok(name)
+        }));
+    }
+
+    #[test]
+    fn the_error_says_which_failed() {
+        fn message<const N: usize>(outcomes: [Outcome<(), ()>; N]) -> Option<String> {
+            let names = ["a", "b", "c", "d"].map(String::from);
+
+            let outcomes = Outcomes {
+                names: names.into_iter().take(N).collect(),
+                outcomes: outcomes.into(),
+            };
+
+            Some(outcomes.into_result().err()?.to_string())
+        }
+
+        use Outcome::{Cancelled, Failed, NotStarted, Ok};
+
+        let check = |message: Option<String>, expected| assert_eq!(message.as_deref(), expected);
+        check(message([]), None);
+        check(message([Ok(())]), None);
+        check(message([Ok(()), Failed(())]), Some("`b` failed"));
+        check(
+            message([Failed(()), Failed(()), NotStarted, Failed(())]),
+            Some("`a`, `b` and `d` failed"),
+        );
+        check(message([Ok(()), Cancelled(())]), Some("Interrupted"));
+        check(message([Ok(()), NotStarted]), Some("Interrupted"));
+    }
+
+    #[test]
+    fn the_second_ctrl_c_ends() {
+        let interrupt = Interrupt::new();
+        let mut end = Some(|| 130);
+
+        assert_eq!(pressed(&interrupt, &mut end), None);
+        assert!(interrupt.is_set());
+        assert_eq!(pressed(&interrupt, &mut end), Some(130));
+        assert_eq!(pressed(&interrupt, &mut end), None);
+    }
+}

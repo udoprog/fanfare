@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use crate::diagnostic::Diagnostic;
 use crate::output::Printed;
 use crate::report::Errors;
 
@@ -59,8 +60,8 @@ fn next_id() -> u64 {
 /// Receives what happens.
 ///
 /// Changes arrive from any thread. Those about a group, task or step which isn't
-/// running, since it ended or never started, are ignored. Only log events are
-/// not: one which arrives too late is outside of any task.
+/// running, since it ended or never started, are ignored. Only log events and
+/// diagnostics are not: one which arrives too late is outside of any task.
 ///
 /// What the time is when one arrives is up to the sink, as a duration since the
 /// start of the run. There is no clock which works everywhere: that of the
@@ -120,6 +121,12 @@ pub(crate) enum Change {
         /// The task or step it happened in, or `None` outside of one.
         node: Option<NodeId>,
         event: LogEvent,
+    },
+    /// Something was found which the user can fix.
+    Diagnostic {
+        /// The task or step which found it, or `None` outside of one.
+        node: Option<NodeId>,
+        diagnostic: Diagnostic,
     },
     /// What the command was run for, or a part of it. It is not about a task or
     /// step, even if one was running.

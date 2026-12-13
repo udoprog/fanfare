@@ -18,8 +18,9 @@ use std::time::Duration;
 
 use unicode_width::UnicodeWidthStr;
 
+use crate::diagnostic::{Diagnostic, Severity};
 use crate::line::{Line, Role, format_bytes, format_duration, shorten_start};
-use crate::model::state::{Ended, EndedNode, Group, Node, State, find_told, messages};
+use crate::model::state::{Ended, EndedNode, Found, Group, Node, State, find_told, messages};
 use crate::model::{
     Change, Failure, Feedback, Field, GroupId, Level, LogEvent, NodeId, Outcome, Progress, Unit,
 };
@@ -51,6 +52,7 @@ const CANCELLED: Styled<'_> = (Role::Cancelled, "■");
 const WARNING: Styled<'_> = (Role::Warning, "!");
 
 const ERROR_WORD: Styled<'_> = (Role::Error, "error");
+const WARNING_WORD: Styled<'_> = (Role::Warning, "warn");
 const NO_TIME: Styled<'_> = (Role::Plain, "");
 
 /// What has to be known about the application and the run.
@@ -147,6 +149,13 @@ impl Renderer {
                 out.push(self.log(node, &event).into());
                 return out;
             }
+            Change::Diagnostic { node, diagnostic } => {
+                let name = node.and_then(|id| self.task_column(self.state.node(id)?));
+                diagnostic_lines(&diagnostic, name, &mut out);
+                self.state
+                    .apply(Change::Diagnostic { node, diagnostic }, now);
+                return out;
+            }
             Change::Feedback {
                 node: None,
                 feedback,
@@ -202,13 +211,34 @@ impl Renderer {
         self.stopping = true;
     }
 
-    /// End everything which is still running.
+    /// End everything which is still running, and tell how much was found outside
+    /// of it.
     pub(crate) fn finish(&mut self, now: Duration) -> Vec<Kept> {
         let mut out = self.take_last();
         let ended = self.state.end_all(now);
         self.ended(ended, &mut out);
         out.extend(self.take_last());
+        out.extend(self.found_outside(now).map(Kept::from));
         out
+    }
+
+    /// The last line for what was found while no group was running, which no
+    /// other line counts.
+    fn found_outside(&mut self, now: Duration) -> Option<Line> {
+        let found = self.state.take_found();
+
+        let symbol = if found.errors > 0 {
+            FAILED
+        } else if found.is_empty() || self.printed || self.options.verbosity == Verbosity::Quiet {
+            return None;
+        } else {
+            OK
+        };
+
+        let mut line = columns(symbol, (Role::Dim, &format_duration(now)), None);
+        line.push(Role::Active, &self.options.name);
+        line.append(counts(&found));
+        Some(line)
     }
 
     fn take_last(&mut self) -> Vec<Kept> {
@@ -496,7 +526,7 @@ impl Renderer {
         }
 
         let name = self.task_column(&ended.node);
-        let mut line = outcome_columns(ended, name);
+        let mut line = outcome_columns(ended, &ended.node.found, name);
 
         let role = match &ended.outcome {
             Outcome::Failed(..) => Role::Failure,
@@ -504,7 +534,7 @@ impl Renderer {
         };
 
         line.push(role, ended.node.path.join(" › "));
-        line.append(details(ended));
+        line.append(details(ended, &ended.node.found));
         out.push(line.into());
         self.below(ended, name, &hints, out);
     }
@@ -514,12 +544,18 @@ impl Renderer {
         let hints = self.new_hints(ended);
         self.tasks.remove(&ended.node.id);
 
-        if self.is_left_out(&ended.outcome) && hints.is_empty() {
+        // What it found was already told, and is all there is to say.
+        let is_told = ended.outcome == Outcome::Ok
+            && !ended.node.found.is_empty()
+            && ended.node.result.is_none()
+            && self.options.verbosity < Verbosity::Verbose;
+
+        if (is_told || self.is_left_out(&ended.outcome)) && hints.is_empty() {
             return;
         }
 
         let name = Some((ended.node.task.as_str(), self.names));
-        let mut line = outcome_columns(ended, name);
+        let mut line = outcome_columns(ended, &ended.node.found, name);
         line.push(Role::Strong, &ended.group.name);
 
         if ended.outcome != Outcome::Cancelled {
@@ -527,29 +563,31 @@ impl Renderer {
                 .push(Role::Dim, count(&ended.group));
         }
 
-        line.append(details(ended));
+        line.append(details(ended, &ended.node.found));
         out.push(line.into());
         self.below(ended, name, &hints, out);
     }
 
     fn group_ended(&mut self, group: &Group, took: Duration, info: GroupInfo, out: &mut Vec<Kept>) {
         let time = format_duration(took);
+        let found = &group.found;
 
         if let Some(mut ended) = info.only {
             let hints = self.new_hints(&ended);
             self.tasks.remove(&ended.node.id);
 
-            if self.is_left_out(&ended.outcome) && hints.is_empty() {
+            if self.is_left_out(&ended.outcome) && hints.is_empty() && found.errors == 0 {
                 return;
             }
 
             // NB: The task can know better how long it took.
             ended.took = ended.took.max(took);
-            let mut line = outcome_columns(&ended, None);
+            let mut line = outcome_columns(&ended, found, None);
             line.append(self.title(group, Some(&ended.node.task)));
-            line.append(details(&ended));
+            line.append(details(&ended, found));
 
-            let went_well = matches!(ended.outcome, Outcome::Ok | Outcome::Skipped { .. });
+            let went_well =
+                found.errors == 0 && matches!(ended.outcome, Outcome::Ok | Outcome::Skipped { .. });
             let verbose = self.options.verbosity >= Verbosity::Verbose;
             let has_output = verbose && has_output(&ended.node);
 
@@ -578,7 +616,7 @@ impl Renderer {
 
         let tasks = &group.tasks;
 
-        let symbol = if tasks.failed > 0 {
+        let symbol = if tasks.failed > 0 || found.errors > 0 {
             FAILED
         } else if tasks.cancelled > 0 || self.stopping {
             CANCELLED
@@ -591,8 +629,12 @@ impl Renderer {
         let mut line = columns(symbol, (Role::Dim, &time), None);
         line.append(self.title(group, None));
 
+        // NB: A task which found something went well, but saying so next to how
+        // much was found would be confusing.
+        let ok = if found.is_empty() { tasks.ok } else { 0 };
+
         for (count, role, what) in [
-            (tasks.ok, Role::Plain, "ok"),
+            (ok, Role::Plain, "ok"),
             (tasks.skipped, Role::Skipped, "skipped"),
             (tasks.failed, Role::Failure, "failed"),
             (tasks.cancelled, Role::Cancelled, "cancelled"),
@@ -607,6 +649,8 @@ impl Renderer {
                 line.push(role, format!("{count} {what}"));
             }
         }
+
+        line.append(counts(found));
 
         if symbol == OK {
             self.end_with(line);
@@ -713,7 +757,7 @@ impl Renderer {
     fn log(&self, node: Option<NodeId>, event: &LogEvent) -> Line {
         let (symbol, word) = match event.level {
             Level::Error => (FAILED, ERROR_WORD),
-            Level::Warn => (WARNING, (Role::Warning, "warn")),
+            Level::Warn => (WARNING, WARNING_WORD),
             Level::Info => (NOTHING, (Role::Dim, "info")),
             Level::Debug => (NOTHING, (Role::Dim, "debug")),
             Level::Trace => (NOTHING, (Role::Dim, "trace")),
@@ -839,8 +883,54 @@ pub(crate) fn hint_line(hint: &str) -> Line {
 }
 
 fn warning_line(task: Option<(&str, usize)>, warning: &str) -> Line {
-    let mut line = columns(WARNING, (Role::Warning, "warn"), task);
+    let mut line = columns(WARNING, WARNING_WORD, task);
     line.push(Role::Plain, warning);
+    line
+}
+
+fn diagnostic_lines(diagnostic: &Diagnostic, task: Option<(&str, usize)>, out: &mut Vec<Kept>) {
+    let mut line = match diagnostic.severity {
+        Severity::Error => columns(FAILED, ERROR_WORD, task),
+        Severity::Warning => columns(WARNING, WARNING_WORD, task),
+    };
+
+    line.push(Role::Plain, &diagnostic.message);
+
+    if let Some(rule) = &diagnostic.rule {
+        line.push(Role::Plain, " ")
+            .push(Role::Dim, format!("({rule})"));
+    }
+
+    out.push(line.into());
+
+    let location = diagnostic.location();
+    let location = location.iter().map(|location| ("at", location));
+    let notes = diagnostic.notes.iter().map(|note| ("note", note));
+
+    for (word, text) in location.chain(notes) {
+        let mut line = columns(NOTHING, (Role::Dim, word), task);
+        line.push(Role::Plain, text);
+        out.push(line.into());
+    }
+
+    out.extend(diagnostic.hints.iter().map(|h| hint_line(h).into()));
+}
+
+/// How much was found, by severity.
+fn counts(found: &Found) -> Line {
+    let mut line = Line::default();
+
+    for (count, role, what) in [
+        (found.errors, Role::Error, "error"),
+        (found.warnings, Role::Warning, "warning"),
+    ] {
+        if count > 0 {
+            let plural = if count == 1 { "" } else { "s" };
+            separate(&mut line);
+            line.push(role, format!("{count} {what}{plural}"));
+        }
+    }
+
     line
 }
 
@@ -968,11 +1058,12 @@ fn progress_bar(group: &Group) -> Line {
     line
 }
 
-fn outcome_columns(ended: &EndedNode, task: Option<(&str, usize)>) -> Line {
+fn outcome_columns(ended: &EndedNode, found: &Found, task: Option<(&str, usize)>) -> Line {
     let time = format_duration(ended.took);
     let time = (Role::Dim, time.as_str());
 
     match &ended.outcome {
+        Outcome::Ok | Outcome::Skipped { .. } if found.errors > 0 => columns(FAILED, time, task),
         Outcome::Ok => columns(OK, time, task),
         Outcome::Failed(..) => columns(FAILED, time, task),
         // Nothing ran.
@@ -981,8 +1072,8 @@ fn outcome_columns(ended: &EndedNode, task: Option<(&str, usize)>) -> Line {
     }
 }
 
-/// How something ended and what came out of it.
-fn details(ended: &EndedNode) -> Line {
+/// How something ended, what came out of it, and how much was `found`.
+fn details(ended: &EndedNode, found: &Found) -> Line {
     let mut line = Line::default();
     let result = ended.node.result.as_deref();
 
@@ -1033,6 +1124,7 @@ fn details(ended: &EndedNode) -> Line {
         }
     }
 
+    line.append(counts(found));
     line
 }
 

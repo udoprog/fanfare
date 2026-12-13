@@ -105,6 +105,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::Registry;
 
 use crate::describe::{inherit_async, text};
+use crate::diagnostic::{Diagnostic, Severity};
 use crate::log::LogLayer;
 use crate::model::record::{self, Record};
 use crate::model::{self, Change, Current, Failure, Feedback, Level, LogEvent, Progress, Sink};
@@ -350,6 +351,7 @@ pub struct Described {
     nodes: Vec<NodeData>,
     outside: Vec<Feedback>,
     logs: Vec<LogData>,
+    diagnostics: Vec<DiagnosticData>,
     printed: Vec<Printed>,
 }
 
@@ -398,6 +400,12 @@ struct LogData {
     event: LogEvent,
 }
 
+#[derive(Clone, PartialEq)]
+struct DiagnosticData {
+    node: Option<usize>,
+    diagnostic: Diagnostic,
+}
+
 impl Described {
     fn new(described: record::Described) -> Self {
         let groups = described.groups.iter().zip(0..);
@@ -443,6 +451,14 @@ impl Described {
                 .map(|(node, event)| LogData {
                     node: node.and_then(|id| nodes.get(&id).copied()),
                     event,
+                })
+                .collect(),
+            diagnostics: described
+                .diagnostics
+                .into_iter()
+                .map(|(node, diagnostic)| DiagnosticData {
+                    node: node.and_then(|id| nodes.get(&id).copied()),
+                    diagnostic,
                 })
                 .collect(),
             printed: described
@@ -548,7 +564,8 @@ impl Described {
     /// Every warning given with [`warning`](crate::warning()), no matter where.
     ///
     /// Those of tasks and steps come first, in the order these were started.
-    /// Warnings which were logged are in [`Described::logs`].
+    /// Warnings which were logged are in [`Described::logs`], and those which are
+    /// about something to fix in [`Described::diagnostics`].
     ///
     /// # Examples
     ///
@@ -573,7 +590,8 @@ impl Described {
     }
 
     /// Every hint, no matter where, in the same order as
-    /// [`Described::warnings`].
+    /// [`Described::warnings`]. Those of a diagnostic are only found there, see
+    /// [`DescribedDiagnostic::hints`].
     ///
     /// # Examples
     ///
@@ -608,6 +626,26 @@ impl Described {
     /// ```
     pub fn logs(&self) -> Vec<DescribedLog<'_>> {
         self.logs_where(|_| true)
+    }
+
+    /// Every diagnostic, no matter where, in the order they were emitted.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Diagnostic, Severity, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     Diagnostic::error("unknown key `tiemout`").emit();
+    ///     Diagnostic::warning("image has no digest").emit();
+    /// });
+    ///
+    /// let mut errors = described.diagnostics();
+    /// errors.retain(|d| d.severity() == Severity::Error);
+    /// assert_eq!(errors.len(), 1);
+    /// ```
+    pub fn diagnostics(&self) -> Vec<DescribedDiagnostic<'_>> {
+        self.diagnostics_where(|_| true)
     }
 
     /// The lists, tables and diffs which were printed, no matter where, in order.
@@ -755,6 +793,16 @@ impl Described {
         logs.map(|log| DescribedLog { event: &log.event }).collect()
     }
 
+    fn diagnostics_where(&self, f: impl Fn(Option<usize>) -> bool) -> Vec<DescribedDiagnostic<'_>> {
+        let found = self.diagnostics.iter().filter(|data| f(data.node));
+
+        found
+            .map(|data| DescribedDiagnostic {
+                diagnostic: &data.diagnostic,
+            })
+            .collect()
+    }
+
     /// The only one of `found`, which is everything that matches `what`.
     #[track_caller]
     #[allow(clippy::panic, reason = "this is how a test fails")]
@@ -774,7 +822,9 @@ impl fmt::Display for Described {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let logs = self.logs_where(|node| node.is_none());
 
-        let has_outside = !self.outside.is_empty() || !logs.is_empty();
+        let diagnostics = self.diagnostics_where(|node| node.is_none());
+
+        let has_outside = !self.outside.is_empty() || !logs.is_empty() || !diagnostics.is_empty();
 
         if self.groups.is_empty() && !has_outside && self.printed.is_empty() {
             return f.write_str("nothing\n");
@@ -801,6 +851,10 @@ impl fmt::Display for Described {
                 Feedback::Hint(hint) => entry(f, "  ", "hint", hint)?,
                 Feedback::Result(result) => entry(f, "  ", "result", result)?,
             }
+        }
+
+        for diagnostic in diagnostics {
+            diagnostic.write(f, "  ")?;
         }
 
         for log in logs {
@@ -1014,7 +1068,8 @@ impl<'a> DescribedNode<'a> {
         }
     }
 
-    /// Whether it did nothing, since it had steps and all of them were skipped.
+    /// Whether it did nothing, since it had steps and all of them were skipped. It
+    /// did something if it has a result or a diagnostic was emitted.
     ///
     /// # Examples
     ///
@@ -1141,6 +1196,30 @@ impl<'a> DescribedNode<'a> {
     /// ```
     pub fn hints(&self) -> Vec<&'a str> {
         self.data.hints().collect()
+    }
+
+    /// What was found in it, in order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use fanfare::{Diagnostic, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     fanfare::step("checking", || {
+    ///         Diagnostic::error("unknown key `tiemout`").rule("unknown-key").emit();
+    ///         io::Result::Ok(())
+    ///     })
+    /// });
+    ///
+    /// let found = described.task("checking").diagnostics();
+    /// assert_eq!(found[0].rule(), Some("unknown-key"));
+    /// ```
+    pub fn diagnostics(&self) -> Vec<DescribedDiagnostic<'a>> {
+        let index = Some(self.index);
+        self.all.diagnostics_where(|node| node == index)
     }
 
     /// What it was on the last time it was said.
@@ -1324,6 +1403,10 @@ impl<'a> DescribedNode<'a> {
             entry(f, indent, "hint", hint)?;
         }
 
+        for diagnostic in self.diagnostics() {
+            diagnostic.write(f, indent)?;
+        }
+
         if let Some(activity) = self.activity() {
             entry(f, indent, "activity", activity)?;
         }
@@ -1379,6 +1462,196 @@ pub enum Outcome<'a> {
     Skipped(&'a str),
     /// It was stopped before it was done.
     Cancelled,
+}
+
+/// A finding, see [`Described::diagnostics`].
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::{Diagnostic, Severity, testing};
+///
+/// let (_, described) = testing::record(|| {
+///     Diagnostic::error("unknown key `tiemout`")
+///         .rule("unknown-key")
+///         .file("web.toml")
+///         .line(14)
+///         .hint("did you mean `timeout`?")
+///         .emit();
+/// });
+///
+/// let found = described.diagnostics()[0];
+/// assert_eq!(found.severity(), Severity::Error);
+/// assert_eq!(found.rule(), Some("unknown-key"));
+/// assert_eq!((found.file(), found.line()), (Some("web.toml"), Some(14)));
+/// assert_eq!(found.hints(), ["did you mean `timeout`?"]);
+/// ```
+#[derive(Clone, Copy)]
+pub struct DescribedDiagnostic<'a> {
+    diagnostic: &'a Diagnostic,
+}
+
+impl<'a> DescribedDiagnostic<'a> {
+    /// How bad it is.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Diagnostic, Severity, testing};
+    ///
+    /// let (_, described) = testing::record(|| Diagnostic::warning("no digest").emit());
+    /// assert_eq!(described.diagnostics()[0].severity(), Severity::Warning);
+    /// ```
+    pub fn severity(&self) -> Severity {
+        self.diagnostic.severity
+    }
+
+    /// What was found.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Diagnostic, testing};
+    ///
+    /// let (_, described) = testing::record(|| Diagnostic::warning("no digest").emit());
+    /// assert_eq!(described.diagnostics()[0].message(), "no digest");
+    /// ```
+    pub fn message(&self) -> &'a str {
+        &self.diagnostic.message
+    }
+
+    /// The name of the rule which found it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Diagnostic, testing};
+    ///
+    /// let (_, described) = testing::record(|| Diagnostic::warning("no digest").emit());
+    /// assert_eq!(described.diagnostics()[0].rule(), None);
+    /// ```
+    pub fn rule(&self) -> Option<&'a str> {
+        self.diagnostic.rule.as_deref()
+    }
+
+    /// The file it is in.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Diagnostic, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     Diagnostic::warning("no digest").file("api.toml").emit();
+    /// });
+    ///
+    /// assert_eq!(described.diagnostics()[0].file(), Some("api.toml"));
+    /// ```
+    pub fn file(&self) -> Option<&'a str> {
+        self.diagnostic.file.as_deref()
+    }
+
+    /// The line it is on.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Diagnostic, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     Diagnostic::warning("no digest").file("api.toml").line(3).emit();
+    /// });
+    ///
+    /// assert_eq!(described.diagnostics()[0].line(), Some(3));
+    /// ```
+    pub fn line(&self) -> Option<usize> {
+        self.diagnostic.line
+    }
+
+    /// The column it starts at.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Diagnostic, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     Diagnostic::warning("no digest").file("api.toml").line(3).column(12).emit();
+    /// });
+    ///
+    /// assert_eq!(described.diagnostics()[0].column(), Some(12));
+    /// ```
+    pub fn column(&self) -> Option<usize> {
+        self.diagnostic.column
+    }
+
+    /// Its notes, in order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Diagnostic, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     Diagnostic::warning("no digest").note("it changes often").emit();
+    /// });
+    ///
+    /// assert_eq!(described.diagnostics()[0].notes(), ["it changes often"]);
+    /// ```
+    pub fn notes(&self) -> Vec<&'a str> {
+        self.diagnostic.notes.iter().map(String::as_str).collect()
+    }
+
+    /// Its hints, in order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Diagnostic, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     Diagnostic::warning("no digest").hint("run `ship pin api`").emit();
+    /// });
+    ///
+    /// assert_eq!(described.diagnostics()[0].hints(), ["run `ship pin api`"]);
+    /// ```
+    pub fn hints(&self) -> Vec<&'a str> {
+        self.diagnostic.hints.iter().map(String::as_str).collect()
+    }
+
+    fn write(&self, f: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {
+        let label = match self.severity() {
+            Severity::Error => "found error",
+            Severity::Warning => "found warning",
+        };
+
+        entry(f, indent, label, self.message())?;
+        let indent = &format!("{indent}  ");
+
+        if let Some(rule) = self.rule() {
+            entry(f, indent, "rule", rule)?;
+        }
+
+        if let Some(location) = self.diagnostic.location() {
+            entry(f, indent, "at", &location)?;
+        }
+
+        for note in self.notes() {
+            entry(f, indent, "note", note)?;
+        }
+
+        for hint in self.hints() {
+            entry(f, indent, "hint", hint)?;
+        }
+
+        Ok(())
+    }
+}
+
+impl fmt::Display for DescribedDiagnostic<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(f, "")
+    }
 }
 
 /// A log event, see [`Described::logs`].
@@ -1800,6 +2073,7 @@ debug_as_display!(
     Described,
     DescribedGroup<'_>,
     DescribedNode<'_>,
+    DescribedDiagnostic<'_>,
     DescribedLog<'_>,
     DescribedResult<'_>,
     DescribedList<'_>,
@@ -1960,6 +2234,78 @@ outside of any task
             panic,
             "there is no group `upgrade` in what was described:\n\nnothing\n"
         );
+    }
+
+    #[test]
+    fn failure_shows_diagnostics() {
+        let (_, described) = record(|| {
+            let group = Group::start("check", 1);
+            let task = group.task("web");
+
+            task.scope(|| {
+                Diagnostic::error("unknown key `tiemout`")
+                    .rule("unknown-key")
+                    .file("web.toml")
+                    .line(14)
+                    .column(1)
+                    .hint("did you mean `timeout`?")
+                    .emit();
+            });
+
+            let step = task.step("image");
+            step.scope(|| Diagnostic::warning("two\nlines").note("a note").emit());
+            step.ok();
+            task.ok();
+
+            Diagnostic::warning("outside").emit();
+        });
+
+        let task = described.task("web");
+        assert_eq!(task.diagnostics().len(), 1);
+        assert_eq!(task.step("image").diagnostics().len(), 1);
+        assert_eq!(described.diagnostics().len(), 3);
+        assert!(described.hints().is_empty());
+        assert!(described.warnings().is_empty());
+
+        let panic = panic_of(|| {
+            described.task("api");
+        });
+
+        let expected = "\
+there is no task `api` in what was described:
+
+group check (of 1)
+  task web: ok
+    found error: unknown key `tiemout`
+      rule: unknown-key
+      at: web.toml:14:1
+      hint: did you mean `timeout`?
+    step image: ok
+      found warning:
+        two
+        lines
+        note: a note
+outside of any task
+  found warning: outside
+";
+
+        assert_eq!(panic, expected);
+    }
+
+    #[test]
+    fn threads_find_things() {
+        let (_, described) = record(|| {
+            crate::step("checking", || {
+                thread::scope(|scope| {
+                    scope.spawn(crate::inherit(|| Diagnostic::error("broken").emit()));
+                });
+
+                io::Result::Ok(())
+            })
+        });
+
+        let found = described.task("checking").diagnostics();
+        assert_eq!(found[0].message(), "broken");
     }
 
     fn results() {

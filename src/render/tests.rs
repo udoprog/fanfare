@@ -123,6 +123,11 @@ impl Run {
         self.tell(node, Feedback::Hint(hint.to_owned()));
     }
 
+    fn found(&mut self, node: impl Into<Option<NodeId>>, diagnostic: Diagnostic) {
+        let node = node.into();
+        self.apply(Change::Diagnostic { node, diagnostic });
+    }
+
     fn end(&mut self, id: NodeId, outcome: Outcome) {
         self.apply(Change::Ended {
             id,
@@ -1001,6 +1006,216 @@ fn log_events_which_are_late_have_no_task() {
     let node = Some(api);
     run.apply(Change::Log { node, event });
     run.assert_kept("    info late\n");
+}
+
+fn unknown_key() -> Diagnostic {
+    Diagnostic::error("unknown key `tiemout`")
+        .rule("unknown-key")
+        .file("services/web.toml")
+        .line(14)
+        .column(1)
+        .hint("did you mean `timeout`?")
+}
+
+fn unpinned_image() -> Diagnostic {
+    Diagnostic::warning("image has no digest")
+        .rule("unpinned-image")
+        .file("services/api.toml")
+        .line(3)
+        .column(12)
+        .note("`latest` has changed 4 times in the last week")
+        .hint("run `ship pin api` to keep it at what it is now")
+}
+
+fn check_services(mut run: Run) -> Run {
+    let group = run.group("check", 2);
+    let web = run.task(group, "web");
+    let api = run.task(group, "api");
+    run.at(400);
+    run.found(web, unknown_key());
+    run.ok(web, "");
+    run.found(api, unpinned_image());
+    run.ok(api, "");
+    run.end_group(group);
+    run
+}
+
+#[test]
+fn diagnostics() {
+    for live in [true, false] {
+        for verbosity in [Verbosity::Normal, Verbosity::Quiet] {
+            check_services(Run::new(live, verbosity)).assert_kept(
+                "
+✗  error web unknown key `tiemout` (unknown-key)
+      at web services/web.toml:14:1
+Hint: did you mean `timeout`?
+!   warn api image has no digest (unpinned-image)
+      at api services/api.toml:3:12
+    note api `latest` has changed 4 times in the last week
+Hint: run `ship pin api` to keep it at what it is now
+✗   0.4s ship check · 1 error · 1 warning
+",
+            );
+        }
+    }
+}
+
+#[test]
+fn tasks_say_what_they_found_if_they_have_a_line() {
+    let mut run = Run::plain();
+    let group = run.group("check", 4);
+    let [web, api, db, log] = ["web", "api", "db", "log"].map(|name| run.task(group, name));
+    run.at(400);
+    run.found(web, Diagnostic::error("a"));
+    run.found(web, Diagnostic::error("b"));
+    run.ok(web, "3 files");
+    run.found(api, Diagnostic::warning("c"));
+    run.fail(api, &failure(&["cannot read `api.toml`"], &[]));
+    run.ok(db, "");
+    run.found(log, Diagnostic::warning("d"));
+    run.skip(log, "not used");
+    run.kept.clear();
+    run.end_group(group);
+
+    run.assert_kept(
+        "
+✗  error api cannot read `api.toml`
+✗   0.4s ship check · 1 skipped · 1 failed · 2 errors · 2 warnings
+",
+    );
+
+    let mut run = check_services(Run::new(false, Verbosity::Verbose));
+    run.kept.retain(|line| line.contains("check"));
+
+    run.assert_kept(
+        "
+✗   0.4s web check 1/2 · 1 error
+✓   0.4s api check 2/2 · 1 warning
+✗   0.4s ship check · 1 error · 1 warning
+",
+    );
+}
+
+#[test]
+fn diagnostics_of_one_task() {
+    let mut run = Run::plain();
+    let group = run.group("check", 1);
+    let web = run.task(group, "web");
+    let parsing = run.step(web, "parsing");
+    run.at(400);
+    run.found(parsing, Diagnostic::error("unknown key").file("web.toml"));
+    run.ok(parsing, "");
+    run.ok(web, "12 keys");
+    run.end_group(group);
+
+    run.assert_kept(
+        "
+✗  error unknown key
+      at web.toml
+✗   0.4s parsing · 1 error
+✗   0.4s ship check web · 12 keys · 1 error
+",
+    );
+}
+
+#[test]
+fn a_skipped_task_which_found_an_error() {
+    let mut run = Run::new(false, Verbosity::Quiet);
+    let group = run.group("check", 1);
+    let web = run.task(group, "web");
+    run.found(web, Diagnostic::error("unknown key"));
+    run.skip(web, "nothing to deploy");
+    run.end_group(group);
+
+    run.assert_kept(
+        "
+✗  error unknown key
+✗   0.0s ship check web · skipped: nothing to deploy · 1 error
+",
+    );
+}
+
+#[test]
+fn diagnostics_outside_of_any_task() {
+    let mut run = Run::plain();
+    run.found(None, Diagnostic::warning("old settings"));
+    let group = run.group("check", 2);
+    run.found(None, Diagnostic::error("no services"));
+    run.at(400);
+    run.end_group(group);
+    let lines = run.renderer.finish(run.now);
+    run.keep(lines);
+
+    run.assert_kept(
+        "
+!   warn old settings
+✗  error no services
+✗   0.4s ship check · 2 not started · 1 error
+✓   0.4s ship · 1 warning
+",
+    );
+
+    let lines = run.renderer.finish(run.now);
+    run.keep(lines);
+    run.assert_kept("");
+}
+
+#[test]
+fn diagnostics_which_are_late_are_counted() {
+    let mut run = Run::plain();
+    let group = run.group("check", 2);
+    let web = run.task(group, "web");
+    run.task(group, "api");
+    run.ok(web, "");
+    run.kept.clear();
+    run.found(web, Diagnostic::error("too late"));
+    run.assert_kept("✗  error too late\n");
+    assert_eq!(run.renderer.state.group(group).unwrap().found.errors, 1);
+}
+
+#[test]
+fn a_result_after_diagnostics() {
+    for (diagnostic, last) in [
+        (Diagnostic::warning("a"), ""),
+        (
+            Diagnostic::error("a"),
+            "✗   0.0s ship check web · 1 error\n",
+        ),
+    ] {
+        let mut run = Run::plain();
+        let group = run.group("check", 1);
+        let web = run.task(group, "web");
+        run.found(web, diagnostic);
+        run.kept.clear();
+        run.ok(web, "");
+        run.apply(Change::GroupEnded { id: group });
+        run.apply(Change::Printed(Printed::List(List::new(["web"]))));
+        let lines = run.renderer.finish(run.now);
+        run.keep(lines);
+        run.assert_kept(last);
+    }
+}
+
+#[test]
+fn diagnostics_cannot_take_over_the_terminal() {
+    let mut run = Run::plain();
+
+    let diagnostic = Diagnostic::warning("a\x1b[2Jb\nc")
+        .rule("d\re")
+        .file("f\x07g")
+        .note("h\ni")
+        .hint("j\x1bk");
+
+    run.found(None, diagnostic);
+
+    run.assert_kept(
+        "
+!   warn a [2Jb c (d e)
+      at f g
+    note h i
+Hint: j k
+",
+    );
 }
 
 #[test]

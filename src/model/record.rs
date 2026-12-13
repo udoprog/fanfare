@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use super::state::{Ended, EndedGroup, EndedNode, State};
 use super::{Change, Feedback, GroupId, LogEvent, NodeId};
+use crate::diagnostic::Diagnostic;
 use crate::output::Printed;
 
 /// Remembers everything which happens, for tests.
@@ -17,6 +18,7 @@ pub(crate) struct Record {
     ended: Vec<Ended>,
     outside: Vec<Feedback>,
     logs: Vec<(Option<NodeId>, LogEvent)>,
+    diagnostics: Vec<(Option<NodeId>, Diagnostic)>,
     printed: Vec<Printed>,
 }
 
@@ -33,6 +35,8 @@ pub(crate) struct Described {
     /// Log events in the order they arrived, with the task or step they
     /// happened in.
     pub(crate) logs: Vec<(Option<NodeId>, LogEvent)>,
+    /// What was found, in the same way.
+    pub(crate) diagnostics: Vec<(Option<NodeId>, Diagnostic)>,
     /// What the command was run for, in the order it was printed.
     pub(crate) printed: Vec<Printed>,
 }
@@ -54,6 +58,10 @@ impl Record {
             Change::Log { node, event } => {
                 let node = node.filter(|node| self.state.node(*node).is_some());
                 self.logs.push((node, event.clone()));
+            }
+            Change::Diagnostic { node, diagnostic } => {
+                let node = node.filter(|node| self.state.node(*node).is_some());
+                self.diagnostics.push((node, diagnostic.clone()));
             }
             Change::Printed(printed) => self.printed.push(printed.clone()),
             _ => {}
@@ -80,6 +88,7 @@ impl Record {
         let mut described = Described {
             outside: self.outside,
             logs: self.logs,
+            diagnostics: self.diagnostics,
             printed: self.printed,
             ..Described::default()
         };
@@ -184,6 +193,14 @@ mod tests {
                 node: Some(two),
                 event: log("over"),
             },
+            Change::Diagnostic {
+                node: Some(one),
+                diagnostic: Diagnostic::error("inside"),
+            },
+            Change::Diagnostic {
+                node: Some(two),
+                diagnostic: Diagnostic::warning("over"),
+            },
         ] {
             record.apply(change, now);
         }
@@ -212,5 +229,12 @@ mod tests {
         ];
 
         assert_eq!(described.logs, logs);
+
+        let diagnostics = [
+            (Some(one), Diagnostic::error("inside")),
+            (None, Diagnostic::warning("over")),
+        ];
+
+        assert_eq!(described.diagnostics, diagnostics);
     }
 }

@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use super::{Change, Failure, Feedback, GroupId, NodeId, Outcome, Progress};
+use crate::diagnostic::Severity;
 
 /// How many tasks of a group, or steps of a task or step, there have been.
 ///
@@ -45,6 +46,28 @@ impl Tally {
     }
 }
 
+/// How many diagnostics there were.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Found {
+    pub(crate) errors: u64,
+    pub(crate) warnings: u64,
+}
+
+impl Found {
+    pub(crate) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn add(&mut self, severity: Severity) {
+        let count = match severity {
+            Severity::Error => &mut self.errors,
+            Severity::Warning => &mut self.warnings,
+        };
+
+        *count = count.saturating_add(1);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Group {
     pub(crate) id: GroupId,
@@ -54,6 +77,8 @@ pub(crate) struct Group {
     /// Since the start of the run, as is every point in time.
     pub(crate) started: Duration,
     pub(crate) tasks: Tally,
+    /// By its tasks, and outside of any task while it was the last one started.
+    pub(crate) found: Found,
 }
 
 impl Group {
@@ -86,6 +111,8 @@ pub(crate) struct Node {
     pub(crate) hints: Vec<String>,
     pub(crate) result: Option<String>,
     pub(crate) steps: Tally,
+    /// By this and the steps in it.
+    pub(crate) found: Found,
     /// The names of the steps leading to the one it was in when that was
     /// cancelled, if nothing was started since.
     pub(crate) cancelled_in: Option<Vec<String>>,
@@ -118,6 +145,7 @@ impl Node {
             hints: Vec::new(),
             result: None,
             steps: Tally::default(),
+            found: Found::default(),
             cancelled_in: None,
             cancelled_output: Vec::new(),
             cancelled_hints: Vec::new(),
@@ -131,10 +159,11 @@ impl Node {
         self.path.last().unwrap_or(&self.task)
     }
 
-    /// Whether it had steps and all of them were skipped, nested ones included.
+    /// Whether it had steps and all of them were skipped, nested ones included,
+    /// and nothing was found.
     /// It can still have ended with [`Outcome::Ok`], while nothing was done.
     pub(crate) fn only_skipped(&self) -> bool {
-        self.steps.ended() > 0 && !self.ran && self.result.is_none()
+        self.steps.ended() > 0 && !self.ran && self.result.is_none() && self.found.is_empty()
     }
 
     /// How it went if it ended with `outcome`, which is how it is counted: it was
@@ -275,6 +304,8 @@ pub(crate) struct State {
     /// always comes after what it is a part of.
     groups: Vec<Group>,
     nodes: Vec<Node>,
+    /// What was found while no group was running.
+    found: Found,
 }
 
 impl State {
@@ -282,7 +313,8 @@ impl State {
     /// what is over because of it. What was cancelled along with something comes
     /// before it.
     ///
-    /// Changes about something which isn't running are ignored. Log events,
+    /// Changes about something which isn't running are ignored, other than
+    /// diagnostics, which are then outside of any task. Log events,
     /// feedback outside of a task, and what was printed are not part of the state.
     pub(crate) fn apply(&mut self, change: Change, now: Duration) -> Vec<Ended> {
         let mut ended = Vec::new();
@@ -296,6 +328,7 @@ impl State {
                         total,
                         started: now,
                         tasks: Tally::default(),
+                        found: Found::default(),
                     });
                 }
             }
@@ -315,6 +348,7 @@ impl State {
                     node.feedback(feedback);
                 }
             }
+            Change::Diagnostic { node, diagnostic } => self.found(node, diagnostic.severity),
             Change::Log { .. } | Change::Printed(..) => {}
         }
 
@@ -330,6 +364,26 @@ impl State {
         }
 
         ended
+    }
+
+    /// Take what was found while no group was running.
+    pub(crate) fn take_found(&mut self) -> Found {
+        std::mem::take(&mut self.found)
+    }
+
+    fn found(&mut self, mut node: Option<NodeId>, severity: Severity) {
+        let mut group = self.groups.last().map(|g| g.id);
+
+        while let Some(next) = node.and_then(|id| self.node_mut(id)) {
+            next.found.add(severity);
+            group = Some(next.group);
+            node = next.parent;
+        }
+
+        match group.and_then(|id| self.group_mut(id)) {
+            Some(group) => group.found.add(severity),
+            None => self.found.add(severity),
+        }
     }
 
     /// The groups which are running, in the order they were started.

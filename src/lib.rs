@@ -35,6 +35,7 @@ pub use self::describe::{
     Group, Step, Task, activity, hint, inherit, inherit_async, output, progress, progress_bytes,
     result, skip, step, step_async, warning,
 };
+pub use self::diagnostic::{Diagnostic, Severity};
 pub use self::error::Error;
 pub use self::log::LogLayer;
 pub use self::output::{Cell, Diff, List, Table};

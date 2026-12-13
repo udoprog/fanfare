@@ -1201,6 +1201,30 @@ fn a_result_takes_the_place_of_the_last_line() {
 }
 
 #[test]
+fn several_groups_keep_their_lines_with_a_result() {
+    let mut run = Run::plain();
+
+    for name in ["fetching", "counting"] {
+        let id = run.group(name, 1);
+        let task = run.task(id, name);
+        run.ok(task, "");
+        run.apply(Change::GroupEnded { id });
+    }
+
+    let list = List::new(["web"]);
+    run.apply(Change::Printed(Printed::List(list)));
+    let lines = run.renderer.finish(run.now);
+    run.keep(lines);
+
+    run.assert_kept(
+        "
+✓   0.0s ship fetching
+✓   0.0s ship counting
+",
+    );
+}
+
+#[test]
 fn hints_of_what_was_dropped_by_an_error() {
     let mut run = Run::live();
     let group = run.group("deploy", 2);

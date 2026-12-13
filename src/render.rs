@@ -86,6 +86,8 @@ pub(crate) struct Renderer {
     last: Option<Line>,
     /// Whether there was a result.
     printed: bool,
+    /// How many groups were started.
+    started: u64,
     stopping: bool,
 }
 
@@ -116,6 +118,7 @@ impl Renderer {
             failures: Vec::new(),
             last: None,
             printed: false,
+            started: 0,
             stopping: false,
         }
     }
@@ -123,13 +126,17 @@ impl Renderer {
     /// Take in a change which arrived `now` after the start of the run, giving
     /// the lines which stay because of it. These are to be written in one go.
     ///
-    /// A run which went well and has a result ends with that. The last line of a
-    /// group is therefore only given with the change after it, or by
-    /// [`Renderer::finish`]. It is drawn until then.
+    /// A run which went well and has a result ends with that, and its only group
+    /// has no last line. That line is therefore only given with the change after
+    /// it, or by [`Renderer::finish`]. It is drawn until then.
     pub(crate) fn apply(&mut self, change: Change, now: Duration) -> Vec<Kept> {
         if let Change::Printed(..) = &change {
             self.printed = true;
-            self.last = None;
+
+            if self.ends_with_result() {
+                self.last = None;
+            }
+
             return Vec::new();
         }
 
@@ -167,10 +174,12 @@ impl Renderer {
                 return out;
             }
             change => {
-                if let Change::GroupStarted { .. } = &change
-                    && self.state.groups().next().is_none()
-                {
-                    self.names = 0;
+                if let Change::GroupStarted { .. } = &change {
+                    self.started = self.started.saturating_add(1);
+
+                    if self.state.groups().next().is_none() {
+                        self.names = 0;
+                    }
                 }
 
                 if let Change::TaskStarted { name, group, .. } = &change
@@ -608,9 +617,16 @@ impl Renderer {
 
     /// End a group which went well with `line`, unless there is a result.
     fn end_with(&mut self, line: Line) {
-        if !self.printed {
+        if !self.ends_with_result() {
             self.last = Some(line);
         }
+    }
+
+    /// Whether a result stands for the last line of the run. With several groups,
+    /// such as steps outside of any task, one without its line would look like it
+    /// never ended.
+    fn ends_with_result(&self) -> bool {
+        self.printed && self.started <= 1
     }
 
     /// What follows the line of something which is over: why, what the program

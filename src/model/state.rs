@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use super::{Change, Feedback, GroupId, NodeId, Outcome, Progress};
+use super::{Change, Failure, Feedback, GroupId, NodeId, Outcome, Progress};
 
 /// How many tasks of a group, or steps of a task or step, there have been.
 ///
@@ -71,6 +71,8 @@ pub(crate) struct Node {
     pub(crate) group: GroupId,
     /// What it is a step of, or `None` for a task.
     pub(crate) parent: Option<NodeId>,
+    /// The task it is a part of, which is itself for a task.
+    pub(crate) task_id: NodeId,
     pub(crate) task: String,
     /// The names of the steps leading to it, ending with its own. Empty for a
     /// task.
@@ -84,9 +86,19 @@ pub(crate) struct Node {
     pub(crate) hints: Vec<String>,
     pub(crate) result: Option<String>,
     pub(crate) steps: Tally,
+    /// The names of the steps leading to the one it was in when that was
+    /// cancelled, if nothing was started since.
+    pub(crate) cancelled_in: Option<Vec<String>>,
+    /// The output and hints of steps in it which were cancelled.
+    pub(crate) cancelled_output: Vec<u8>,
+    pub(crate) cancelled_hints: Vec<String>,
     /// Whether a step did something, rather than being skipped or only having
     /// steps which were.
     ran: bool,
+    /// Why steps in it were skipped, each reason once.
+    reasons: Vec<String>,
+    /// What steps in it failed with, as full as it is known.
+    failures: Vec<Failure>,
 }
 
 impl Node {
@@ -95,6 +107,7 @@ impl Node {
             id,
             group,
             parent: None,
+            task_id: id,
             task,
             path: Vec::new(),
             started,
@@ -105,7 +118,12 @@ impl Node {
             hints: Vec::new(),
             result: None,
             steps: Tally::default(),
+            cancelled_in: None,
+            cancelled_output: Vec::new(),
+            cancelled_hints: Vec::new(),
             ran: false,
+            reasons: Vec::new(),
+            failures: Vec::new(),
         }
     }
 
@@ -119,6 +137,50 @@ impl Node {
         self.steps.ended() > 0 && !self.ran && self.result.is_none()
     }
 
+    /// How it went if it ended with `outcome`, which is how it is counted: it was
+    /// skipped if all of its steps were.
+    pub(crate) fn settle(&self, outcome: &Outcome) -> Outcome {
+        match outcome {
+            Outcome::Ok if self.only_skipped() => Outcome::Skipped {
+                reason: self.reasons.join(", "),
+            },
+            outcome => outcome.clone(),
+        }
+    }
+
+    /// Put together why this failed with what steps in it failed with.
+    fn fail(&mut self, failure: Option<&Failure>) -> Failed {
+        let told = match failure {
+            Some(failure) => find_told(failure, &self.failures),
+            None => self.failures.len().checked_sub(1).map(|index| (index, 0)),
+        };
+
+        let inner = told.map(|(index, _)| self.failures.remove(index));
+
+        let mut full = match (failure, &inner) {
+            (Some(failure), _) => failure.clone(),
+            (None, Some(inner)) => inner.clone(),
+            (None, None) => Failure {
+                message: self.result.clone().unwrap_or_default(),
+                ..Failure::default()
+            },
+        };
+
+        let inner = inner.iter().flat_map(|f| &f.hints);
+
+        for hint in self.hints.iter().chain(&self.cancelled_hints).chain(inner) {
+            push_once(&mut full.hints, hint);
+        }
+
+        let new = match told {
+            Some((_, new)) => new,
+            None => full.causes.len().saturating_add(1),
+        };
+
+        self.failures.push(full.clone());
+        Failed { failure: full, new }
+    }
+
     fn feedback(&mut self, feedback: Feedback) {
         match feedback {
             Feedback::Activity(activity) => self.activity = Some(activity),
@@ -129,6 +191,41 @@ impl Node {
             Feedback::Result(result) => self.result = Some(result),
         }
     }
+}
+
+fn push_once(values: &mut Vec<String>, value: &str) {
+    if !values.iter().any(|v| v == value) {
+        values.push(value.to_owned());
+    }
+}
+
+/// Look for a failure in `told` which `failure` was caused by, or which it is.
+/// Gives its index, and how many messages `failure` has in front of it.
+pub(crate) fn find_told(failure: &Failure, told: &[Failure]) -> Option<(usize, usize)> {
+    let messages = messages(failure).collect::<Vec<_>>();
+
+    told.iter().enumerate().rev().find_map(|(index, inner)| {
+        let inner = self::messages(inner).collect::<Vec<_>>();
+
+        if let Some(rest) = messages.strip_suffix(inner.as_slice()) {
+            return Some((index, rest.len()));
+        }
+
+        // NB: A cause which the message before it ends with is left out of a
+        // failure, so it has to be looked for in that message.
+        let (first, causes) = inner.split_first()?;
+        let rest = messages.strip_suffix(causes)?;
+        let repeats = rest.last()?.strip_suffix(first)?.ends_with(": ");
+        repeats.then_some((index, rest.len()))
+    })
+}
+
+/// What a failure says, the outermost first.
+pub(crate) fn messages(failure: &Failure) -> impl Iterator<Item = &str> {
+    [&failure.message]
+        .into_iter()
+        .chain(&failure.causes)
+        .map(String::as_str)
 }
 
 /// Something which is over, and no longer part of the state.
@@ -144,7 +241,22 @@ pub(crate) struct EndedNode {
     /// The group as it was right after this ended.
     pub(crate) group: Group,
     pub(crate) outcome: Outcome,
+    /// Is there if it failed, also when `outcome` has nothing to say about it.
+    pub(crate) failed: Option<Failed>,
     pub(crate) took: Duration,
+}
+
+/// Why something failed.
+///
+/// An error which is passed on ends everything it passes through, so most of it
+/// was usually told by a step already.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Failed {
+    /// As full as it is known, with the hints of the steps which failed with it.
+    /// The message is empty if nothing is known.
+    pub(crate) failure: Failure,
+    /// How many of its messages, the outermost first, no step in it failed with.
+    pub(crate) new: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -271,8 +383,10 @@ impl State {
 
         if let Some(parent) = self.node_mut(parent) {
             parent.steps.start();
+            parent.cancelled_in = None;
             let mut node = Node::new(id, parent.group, parent.task.clone(), now);
             node.parent = Some(parent.id);
+            node.task_id = parent.task_id;
             node.path.clone_from(&parent.path);
             node.path.push(name);
             self.nodes.push(node);
@@ -331,22 +445,46 @@ impl State {
         now: Duration,
     ) -> Option<Ended> {
         let index = self.nodes.iter().position(|n| n.id == id)?;
-        let node = self.nodes.remove(index);
+        let mut node = self.nodes.remove(index);
+
+        let settled = node.settle(&outcome);
+
+        let failed = match &outcome {
+            Outcome::Failed(failure) => Some(node.fail(failure.as_ref())),
+            _ => None,
+        };
 
         if let Some(parent) = node.parent.and_then(|id| self.node_mut(id)) {
-            parent.steps.end(&outcome);
+            parent.steps.end(&settled);
+            parent.ran |= !matches!(settled, Outcome::Skipped { .. });
 
-            parent.ran |= match &outcome {
-                Outcome::Ok => !node.only_skipped(),
-                Outcome::Skipped { .. } => false,
-                Outcome::Failed(..) | Outcome::Cancelled => true,
-            };
+            match &settled {
+                Outcome::Ok => {}
+                Outcome::Failed(..) => parent.failures.append(&mut node.failures),
+                Outcome::Skipped { reason } => push_once(&mut parent.reasons, reason),
+                // NB: A step is also cancelled by an error which is passed on
+                // before it was ended, and then what failed is around it.
+                Outcome::Cancelled => {
+                    parent.failures.append(&mut node.failures);
+                    parent.cancelled_output.extend_from_slice(&node.output);
+                    parent.cancelled_output.extend(&node.cancelled_output);
+                    parent.cancelled_hints.extend_from_slice(&node.hints);
+                    parent
+                        .cancelled_hints
+                        .extend_from_slice(&node.cancelled_hints);
+
+                    if parent.cancelled_in.is_none() {
+                        let path = node.cancelled_in.as_ref().unwrap_or(&node.path);
+                        parent.cancelled_in = Some(path.clone());
+                    }
+                }
+            }
         }
 
         let group = self.group_mut(node.group)?;
 
         if node.parent.is_none() {
-            group.tasks.end(&outcome);
+            group.tasks.end(&settled);
         }
 
         let group = group.clone();
@@ -356,6 +494,7 @@ impl State {
             node,
             group,
             outcome,
+            failed,
             took,
         })))
     }
@@ -700,7 +839,11 @@ mod tests {
         let inner = run.step(outer, "inner");
         run.end(inner, skipped());
         assert!(run.end_one(outer, Outcome::Ok).node.only_skipped());
-        assert!(run.end_one(task, Outcome::Ok).node.only_skipped());
+        let ended = run.end_one(task, Outcome::Ok);
+        assert!(ended.node.only_skipped());
+        assert_eq!(ended.outcome, Outcome::Ok);
+        assert_eq!(ended.node.settle(&ended.outcome), skipped());
+        assert_eq!(ended.group.tasks.skipped, 1);
 
         for outcome in [Outcome::Ok, Outcome::Failed(None), Outcome::Cancelled] {
             let task = run.task(group, "ran");
@@ -719,6 +862,107 @@ mod tests {
 
         let task = run.task(group, "without steps");
         assert!(!run.end_one(task, Outcome::Ok).node.only_skipped());
+    }
+
+    fn failure(messages: &[&str], hints: &[&str]) -> Failure {
+        let mut messages = messages.iter().map(|m| (*m).to_owned());
+
+        Failure {
+            message: messages.next().unwrap(),
+            causes: messages.collect(),
+            hints: hints.iter().map(|h| (*h).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_failure_which_is_passed_on_is_known() {
+        let mut run = Run::new();
+        let group = run.group("group", None);
+        let task = run.task(group, "task");
+        let outer = run.step(task, "outer");
+        let dropped = run.step(outer, "dropped");
+        let inner = run.step(dropped, "inner");
+
+        let mut fail = |id, messages: &[&str], hints: &[&str]| {
+            let outcome = Outcome::Failed(Some(failure(messages, hints)));
+            let failed = run.end(id, outcome).into_iter().find_map(|e| match e {
+                Ended::Node(n) if n.node.id == id => n.failed,
+                _ => None,
+            });
+            let failed = failed.unwrap();
+            (failed.failure, failed.new)
+        };
+
+        let told = fail(inner, &["b", "c"], &["h1"]);
+        assert_eq!(told, (failure(&["b", "c"], &["h1"]), 2));
+
+        // This cancels the step in between.
+        let told = fail(outer, &["a", "b", "c"], &["h2"]);
+        assert_eq!(told, (failure(&["a", "b", "c"], &["h2", "h1"]), 1));
+
+        let ended = run.end_one(task, Outcome::Failed(None)).failed.unwrap();
+        assert_eq!(ended.new, 0);
+        assert_eq!(ended.failure, failure(&["a", "b", "c"], &["h2", "h1"]));
+    }
+
+    #[test]
+    fn finding_what_was_told() {
+        let told = [failure(&["b", "c"], &[]), failure(&["x"], &[])];
+
+        for (messages, expected) in [
+            (&["b", "c"][..], Some((0, 0))),
+            (&["a", "b", "c"], Some((0, 1))),
+            (&["a: b", "c"], Some((0, 1))),
+            (&["a: x"], Some((1, 1))),
+            (&["c"], None),
+            (&["ab", "c"], None),
+            (&["b", "c", "d"], None),
+        ] {
+            assert_eq!(find_told(&failure(messages, &[]), &told), expected);
+        }
+    }
+
+    #[test]
+    fn failures_which_were_dealt_with_are_forgotten() {
+        let mut run = Run::new();
+        let group = run.group("group", None);
+        let task = run.task(group, "task");
+        let outer = run.step(task, "outer");
+        let inner = run.step(outer, "inner");
+        run.end(inner, Outcome::Failed(Some(failure(&["a"], &[]))));
+        run.end(outer, Outcome::Ok);
+        run.tell(task, Feedback::Result(String::from("exit code 1")));
+
+        let ended = run.end_one(task, Outcome::Failed(None)).failed.unwrap();
+        assert_eq!(ended.failure, failure(&["exit code 1"], &[]));
+        assert_eq!(ended.new, 1);
+    }
+
+    #[test]
+    fn where_it_was_cancelled() {
+        let mut run = Run::new();
+        let group = run.group("group", None);
+        let task = run.task(group, "task");
+        let first = run.step(task, "first");
+        run.end(first, Outcome::Cancelled);
+        let second = run.step(task, "second");
+        let inner = run.step(second, "inner");
+        run.tell(inner, Feedback::Output(b"printed".to_vec()));
+        run.tell(inner, Feedback::Hint(String::from("look")));
+        run.end(inner, Outcome::Cancelled);
+
+        let ended = run.end(task, Outcome::Cancelled);
+
+        let Some(Ended::Node(task)) = ended.last() else {
+            panic!("{ended:?}");
+        };
+
+        let expected = ["second", "inner"].map(String::from);
+        assert_eq!(task.node.cancelled_in.as_deref(), Some(&expected[..]));
+        assert_eq!(task.node.cancelled_output, b"printed");
+        assert_eq!(task.node.output, b"");
+        assert_eq!(task.node.cancelled_hints, ["look"]);
+        assert!(task.node.hints.is_empty());
     }
 
     #[test]

@@ -1719,6 +1719,24 @@ outside of any task
     }
 
     #[test]
+    fn an_error_which_is_passed_on_is_there_in_full() {
+        let errors = Errors::new().on(|_: &io::Error, report| report.hint("look"));
+
+        let (_, described) = Recorder::new().errors(errors).record(|| {
+            crate::step("outer", || {
+                crate::step("inner", || Err::<(), _>(io::Error::other("gone")))
+                    .map_err(|error| anyhow::Error::from(error).context("starting"))
+            })
+        });
+
+        let outer = described.task("outer");
+        assert_eq!(outer.error(), Some("starting"));
+        assert_eq!(outer.causes(), ["gone"]);
+        assert_eq!(outer.hints(), ["look"]);
+        assert_eq!(outer.step("inner").error(), Some("gone"));
+    }
+
+    #[test]
     fn recordings_nest() {
         let (inner, outer) = record(|| {
             let ((), inner) = record(|| crate::skip("inside", "a"));

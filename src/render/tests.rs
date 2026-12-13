@@ -1,0 +1,1287 @@
+use super::*;
+use crate::model::Span;
+use crate::output::{List, Printed};
+use crate::settings::Accent;
+use crate::terminal::clean_output;
+
+/// What fits on a terminal with 80 columns and 24 rows.
+const ROOM: Size = Size {
+    columns: 79,
+    rows: 23,
+};
+
+const COMPILER: &str = "\
+error[E0432]: unresolved import `crate::queue::Retry`
+ --> api/src/jobs.rs:4:5
+  |
+4 | use crate::queue::Retry;
+  |     ^^^^^^^^^^^^^^^^^^^ no `Retry` in `queue`
+
+error: could not compile `api` (lib) due to 1 previous error
+";
+
+/// A run where time only passes when told to.
+struct Run {
+    renderer: Renderer,
+    now: Duration,
+    kept: Vec<String>,
+}
+
+impl Run {
+    fn new(live: bool, verbosity: Verbosity) -> Self {
+        let options = Options {
+            name: String::from("ship"),
+            crates: vec![String::from("ship"), String::from("ship-image")],
+            live,
+            verbosity,
+        };
+
+        Self {
+            renderer: Renderer::new(options),
+            now: Duration::ZERO,
+            kept: Vec::new(),
+        }
+    }
+
+    fn live() -> Self {
+        Self::new(true, Verbosity::Normal)
+    }
+
+    fn plain() -> Self {
+        Self::new(false, Verbosity::Normal)
+    }
+
+    /// Set the time in milliseconds.
+    fn at(&mut self, millis: u64) {
+        self.now = Duration::from_millis(millis);
+    }
+
+    fn keep(&mut self, lines: Vec<Kept>) {
+        self.kept.extend(lines.iter().map(|line| match line {
+            Kept::Line(line) => line.render(None),
+            Kept::Output(output) => clean_output(output, false),
+        }));
+    }
+
+    fn apply(&mut self, change: Change) {
+        let lines = self.renderer.apply(change, self.now);
+        self.keep(lines);
+    }
+
+    fn group(&mut self, name: &str, total: impl Into<Option<u64>>) -> GroupId {
+        let id = GroupId::next();
+
+        self.apply(Change::GroupStarted {
+            id,
+            name: name.to_owned(),
+            total: total.into(),
+        });
+
+        id
+    }
+
+    fn task(&mut self, group: GroupId, name: &str) -> NodeId {
+        let id = NodeId::next();
+        let name = name.to_owned();
+        self.apply(Change::TaskStarted { id, group, name });
+        id
+    }
+
+    fn step(&mut self, parent: NodeId, name: &str) -> NodeId {
+        let id = NodeId::next();
+        let name = name.to_owned();
+        self.apply(Change::StepStarted { id, parent, name });
+        id
+    }
+
+    fn tell(&mut self, node: impl Into<Option<NodeId>>, feedback: Feedback) {
+        let node = node.into();
+        self.apply(Change::Feedback { node, feedback });
+    }
+
+    fn activity(&mut self, node: NodeId, activity: &str) {
+        self.tell(node, Feedback::Activity(activity.to_owned()));
+    }
+
+    fn items(&mut self, node: NodeId, done: u64, total: impl Into<Option<u64>>) {
+        self.progress(node, Unit::Items, done, total.into());
+    }
+
+    fn bytes(&mut self, node: NodeId, done: u64, total: impl Into<Option<u64>>) {
+        self.progress(node, Unit::Bytes, done, total.into());
+    }
+
+    fn progress(&mut self, node: NodeId, unit: Unit, done: u64, total: Option<u64>) {
+        self.tell(node, Feedback::Progress(Progress { unit, done, total }));
+    }
+
+    fn output(&mut self, node: impl Into<Option<NodeId>>, output: &str) {
+        self.tell(node, Feedback::Output(output.as_bytes().to_vec()));
+    }
+
+    fn hint(&mut self, node: impl Into<Option<NodeId>>, hint: &str) {
+        self.tell(node, Feedback::Hint(hint.to_owned()));
+    }
+
+    fn end(&mut self, id: NodeId, outcome: Outcome) {
+        self.apply(Change::Ended {
+            id,
+            outcome,
+            took: None,
+        });
+    }
+
+    fn ok(&mut self, id: NodeId, result: &str) {
+        if !result.is_empty() {
+            self.tell(id, Feedback::Result(result.to_owned()));
+        }
+
+        self.end(id, Outcome::Ok);
+    }
+
+    fn skip(&mut self, id: NodeId, reason: &str) {
+        let reason = reason.to_owned();
+        self.end(id, Outcome::Skipped { reason });
+    }
+
+    fn fail(&mut self, id: NodeId, failure: &Failure) {
+        self.end(id, Outcome::Failed(Some(failure.clone())));
+    }
+
+    fn end_group(&mut self, id: GroupId) {
+        self.apply(Change::GroupEnded { id });
+        let last = self.renderer.take_last();
+        self.keep(last);
+    }
+
+    /// What was left behind since the last time.
+    #[track_caller]
+    fn assert_kept(&mut self, expected: &str) {
+        assert_lines(&std::mem::take(&mut self.kept), expected);
+    }
+
+    #[track_caller]
+    fn assert_drawn(&self, size: Size, expected: &str) {
+        let lines = self.renderer.draw(size, self.now);
+        let columns = usize::from(size.columns);
+        assert!(lines.iter().all(|line| line.width() <= columns));
+        assert!(lines.len() <= usize::from(size.rows));
+        let lines = lines.iter().map(|line| line.render(None));
+        assert_lines(&lines.collect::<Vec<_>>(), expected);
+    }
+}
+
+#[track_caller]
+fn assert_lines(lines: &[String], expected: &str) {
+    let expected = expected.strip_prefix('\n').unwrap_or(expected);
+    let mut actual = lines.join("\n");
+
+    if !lines.is_empty() {
+        actual.push('\n');
+    }
+
+    assert!(
+        actual == expected,
+        "expected:\n{expected}\nactual:\n{actual}"
+    );
+}
+
+fn failure(messages: &[&str], hints: &[&str]) -> Failure {
+    let mut messages = messages.iter().map(|m| (*m).to_owned());
+
+    Failure {
+        message: messages.next().unwrap(),
+        causes: messages.collect(),
+        hints: hints.iter().map(|h| (*h).to_owned()).collect(),
+    }
+}
+
+fn cannot_compile() -> Failure {
+    failure(
+        &[
+            "cannot compile `api`",
+            "`cargo build --release` exited with 101",
+        ],
+        &["run `ship build api` to build it without deploying"],
+    )
+}
+
+fn event(level: Level, target: &str, message: &str, fields: &[(&str, &str)]) -> LogEvent {
+    LogEvent {
+        level,
+        target: target.to_owned(),
+        message: message.to_owned(),
+        fields: fields.iter().map(field).collect(),
+        spans: Vec::new(),
+    }
+}
+
+fn field((name, value): &(&str, &str)) -> Field {
+    Field {
+        name: (*name).to_owned(),
+        value: (*value).to_owned(),
+    }
+}
+
+#[test]
+fn one_task_live() {
+    let mut run = Run::live();
+    run.at(200);
+    let group = run.group("deploy", 1);
+    let web = run.task(group, "web");
+    let reading = run.step(web, "reading manifests");
+    run.at(1600);
+    run.ok(reading, "3 changed");
+    let building = run.step(web, "building");
+    let compiling = run.step(building, "compiling");
+    run.items(compiling, 148, 214);
+    run.activity(compiling, "serde_derive");
+    run.at(23_200);
+
+    run.assert_kept(
+        "
+✓   1.4s reading manifests · 3 changed
+",
+    );
+
+    run.assert_drawn(
+        ROOM,
+        "
+▸  21.6s building › compiling 148/214 · serde_derive
+⠹  23.0s ship deploy web
+",
+    );
+}
+
+#[test]
+fn one_task_with_steps_next_to_each_other() {
+    let mut run = Run::live();
+    run.at(800);
+    let group = run.group("deploy", 1);
+    let web = run.task(group, "web");
+    run.at(40_200);
+    let uploading = run.step(web, "uploading");
+    let image = run.step(uploading, "image");
+    let assets = run.step(uploading, "assets");
+    run.bytes(image, 31_500_000, 48_200_000);
+    run.items(assets, 212, 340);
+    run.activity(assets, "fonts/inter-var.woff2");
+    run.at(45_400);
+
+    run.assert_drawn(
+        ROOM,
+        "
+▸   5.2s uploading › image 31.5 MB/48.2 MB
+▸   5.2s uploading › assets 212/340 · fonts/inter-var.woff2
+⠼  44.6s ship deploy web
+",
+    );
+}
+
+/// The whole first scene, which is the same live except for the reminder.
+fn deploy_web(mut run: Run) -> Run {
+    let group = run.group("deploy", 1);
+    let web = run.task(group, "web");
+    let reading = run.step(web, "reading manifests");
+    run.at(1400);
+    run.ok(reading, "3 changed");
+    let building = run.step(web, "building");
+    let compiling = run.step(building, "compiling");
+    run.activity(compiling, "tokio");
+    run.items(compiling, 189, 214);
+
+    for at in [31_300, 31_400, 32_000] {
+        run.at(at);
+        let lines = run.renderer.remind(run.now);
+        run.keep(lines);
+    }
+
+    run.at(35_300);
+    run.ok(compiling, "214 crates");
+    let packing = run.step(building, "packing");
+    run.at(39_400);
+    run.ok(packing, "48.2 MB");
+    run.ok(building, "");
+    let uploading = run.step(web, "uploading");
+    let image = run.step(uploading, "image");
+    let assets = run.step(uploading, "assets");
+    run.at(45_200);
+    run.ok(assets, "340 files");
+    run.at(47_300);
+    run.ok(image, "48.2 MB");
+    run.ok(uploading, "");
+    let checking = run.step(web, "checking");
+    run.ok(checking, "");
+    let switching = run.step(web, "switching traffic");
+    run.at(50_600);
+    run.ok(switching, "revision 42");
+    run.ok(web, "https://web.example.com");
+    run.end_group(group);
+    run
+}
+
+#[test]
+fn one_task_plain() {
+    deploy_web(Run::plain()).assert_kept(
+        "
+✓   1.4s reading manifests · 3 changed
+▸  30.0s building › compiling 189/214
+✓  33.9s building › compiling · 214 crates
+✓   4.1s building › packing · 48.2 MB
+✓  38.0s building
+✓   5.8s uploading › assets · 340 files
+✓   7.9s uploading › image · 48.2 MB
+✓   7.9s uploading
+✓   3.3s switching traffic · revision 42
+✓  50.6s ship deploy web · https://web.example.com
+",
+    );
+}
+
+#[test]
+fn live_leaves_the_same_lines() {
+    let mut plain = deploy_web(Run::plain()).kept;
+    plain.retain(|line| !line.starts_with('▸'));
+    assert_eq!(deploy_web(Run::live()).kept, plain);
+}
+
+#[test]
+fn quiet_is_only_about_what_is_wrong() {
+    deploy_web(Run::new(false, Verbosity::Quiet)).assert_kept("");
+
+    let mut run = Run::new(false, Verbosity::Quiet);
+    let group = run.group("deploy", 2);
+    let web = run.task(group, "web");
+    let api = run.task(group, "api");
+    run.ok(web, "");
+    run.end(api, Outcome::Failed(None));
+    run.end_group(group);
+
+    run.assert_kept(
+        "
+✗   0.0s api deploy 2/2 · failed
+✗  error api failed
+✗   0.0s ship deploy · 1 ok · 1 failed
+",
+    );
+}
+
+#[test]
+fn verbose_leaves_every_step() {
+    let mut run = Run::new(true, Verbosity::Verbose);
+    let group = run.group("deploy", 2);
+    let web = run.task(group, "web");
+    let step = run.step(web, "checking");
+    run.ok(step, "");
+    run.assert_kept("✓   0.0s web checking\n");
+}
+
+const SERVICES: [&str; 14] = [
+    "ledger", "status", "admin", "auth", "api", "billing", "web", "worker", "search", "mailer",
+    "gateway", "cron", "docs", "proxy",
+];
+
+/// 14 services, of which 4 are done and 10 are running.
+fn deploy_many(mut run: Run) -> Run {
+    run.at(300);
+    let group = run.group("deploy", 14);
+    let tasks = SERVICES.map(|name| run.task(group, name));
+    let [
+        ledger,
+        status,
+        admin,
+        auth,
+        api,
+        billing,
+        web,
+        worker,
+        search,
+        mailer,
+        gateway,
+        cron,
+        docs,
+        proxy,
+    ] = tasks;
+
+    run.skip(ledger, "frozen until 2027-01-04");
+    let reading = run.step(status, "reading manifests");
+    run.at(1200);
+    run.ok(reading, "1 changed");
+    run.at(1400);
+
+    let compile = |run: &mut Run, task, done, total, activity: &str| {
+        let building = run.step(task, "building");
+        let compiling = run.step(building, "compiling");
+        run.items(compiling, done, total);
+        run.activity(compiling, activity);
+    };
+
+    compile(&mut run, api, 148, 214, "serde_derive");
+    run.at(1600);
+    compile(&mut run, billing, 61, 187, "ring");
+    run.at(18_700);
+    run.ok(status, "revision 8");
+    run.at(20_700);
+    let building = run.step(search, "building");
+    run.step(building, "packing");
+    run.at(23_200);
+    run.ok(admin, "revision 31");
+    run.at(23_600);
+    compile(&mut run, mailer, 33, 96, "lettre");
+    run.at(26_800);
+    let uploading = run.step(web, "uploading");
+    let image = run.step(uploading, "image");
+    run.bytes(image, 31_500_000, 48_200_000);
+    run.at(29_500);
+    let switching = run.step(worker, "switching traffic");
+    run.activity(switching, "waiting for 2 of 3 replicas");
+    run.at(30_700);
+
+    for task in [gateway, cron, docs, proxy] {
+        run.step(task, "reading manifests");
+    }
+
+    run.at(31_300);
+    run.ok(auth, "revision 19");
+    run.at(31_700);
+    run
+}
+
+#[test]
+fn many_tasks_live() {
+    let mut run = deploy_many(Run::live());
+
+    run.assert_kept(
+        "
+○        ledger  deploy 1/14 · skipped: frozen until 2027-01-04
+✓  18.4s status  deploy 2/14 · revision 8
+✓  22.9s admin   deploy 3/14 · revision 31
+✓  31.0s auth    deploy 4/14 · revision 19
+",
+    );
+
+    run.assert_drawn(
+        ROOM,
+        "
+▸  30.3s api     building › compiling 148/214 · serde_derive
+▸  30.1s billing building › compiling 61/187 · ring
+▸   4.9s web     uploading › image 31.5 MB/48.2 MB
+▸   2.2s worker  switching traffic · waiting for 2 of 3 replicas
+▸  11.0s search  building › packing
+▸   8.1s mailer  building › compiling 33/96 · lettre
+▸   1.0s gateway reading manifests
+         … and 3 more
+⠧  31.4s ship deploy ━━━━━─────────────── 4/14
+",
+    );
+}
+
+#[test]
+fn many_tasks_plain() {
+    let mut run = deploy_many(Run::plain());
+
+    run.assert_kept(
+        "
+○        ledger  deploy 1/14 · skipped: frozen until 2027-01-04
+✓   0.9s status  reading manifests · 1 changed
+✓  18.4s status  deploy 2/14 · revision 8
+✓  22.9s admin   deploy 3/14 · revision 31
+✓  31.0s auth    deploy 4/14 · revision 19
+",
+    );
+
+    run.assert_drawn(ROOM, "");
+}
+
+#[test]
+fn low_screens() {
+    let run = deploy_many(Run::live());
+
+    let size = |rows| Size { columns: 79, rows };
+
+    run.assert_drawn(
+        size(3),
+        "
+▸  30.3s api     building › compiling 148/214 · serde_derive
+         … and 9 more
+⠧  31.4s ship deploy ━━━━━─────────────── 4/14
+",
+    );
+
+    run.assert_drawn(size(1), "⠧  31.4s ship deploy ━━━━━─────────────── 4/14\n");
+
+    run.assert_drawn(size(0), "");
+}
+
+#[test]
+fn narrow_terminals() {
+    let mut run = Run::live();
+    run.at(300);
+    let group = run.group("deploy", 14);
+
+    for _ in 0..4 {
+        let task = run.task(group, "a");
+        run.ok(task, "");
+    }
+
+    run.at(1400);
+    let billing = run.task(group, "eu-north-billing-worker");
+    let building = run.step(billing, "building");
+    let compiling = run.step(building, "compiling");
+    run.items(compiling, 61, 187);
+    run.activity(compiling, "ring");
+    run.at(26_800);
+    let web = run.task(group, "web");
+    let uploading = run.step(web, "uploading");
+    let image = run.step(uploading, "image");
+    run.bytes(image, 31_500_000, 48_200_000);
+    run.at(31_700);
+
+    let size = |columns| Size { columns, rows: 23 };
+
+    run.assert_drawn(
+        size(47),
+        "
+▸  30.3s …billing-worker compiling 61/187 · ri…
+▸   4.9s web             image 31.5 MB/48.2 MB
+⠧  31.4s ship deploy ━━━━━─────────────── 4/14
+",
+    );
+
+    run.assert_drawn(
+        size(30),
+        "
+▸  30.3s …ng-worker compiling…
+▸   4.9s web        image 31.…
+⠧  31.4s ship deploy 4/14
+",
+    );
+
+    run.assert_drawn(size(1), "…\n…\n…\n");
+    run.assert_drawn(size(0), "\n\n\n\n");
+}
+
+#[test]
+fn wide_characters() {
+    let mut run = Run::live();
+    let group = run.group("deploy", 3);
+    let a = run.task(group, "日本語");
+    let b = run.task(group, "api");
+    run.step(b, "読み込み中");
+    run.ok(a, "完了");
+    run.assert_kept("✓   0.0s 日本語 deploy 1/3 · 完了\n");
+
+    run.assert_drawn(
+        ROOM,
+        "
+▸   0.0s api    読み込み中
+⠋   0.0s ship deploy ━━━━━━────────────── 1/3
+",
+    );
+
+    let size = Size {
+        columns: 20,
+        rows: 23,
+    };
+
+    run.assert_drawn(size, "▸   0.0s api    読…\n⠋   0.0s ship deplo…\n");
+}
+
+/// Three services, of which `api` fails. The error is passed on by every level.
+fn deploy_failing(mut run: Run) -> Run {
+    run.at(200);
+    let group = run.group("deploy", 3);
+    let api = run.task(group, "api");
+    let web = run.task(group, "web");
+    let billing = run.task(group, "billing");
+    run.at(1600);
+    let building = run.step(api, "building");
+    let compiling = run.step(building, "compiling");
+    let billing_building = run.step(billing, "building");
+    let billing_compiling = run.step(billing_building, "compiling");
+    run.items(billing_compiling, 88, 187);
+    run.activity(billing_compiling, "tokio");
+    run.at(1900);
+    let web_building = run.step(web, "building");
+    let web_compiling = run.step(web_building, "compiling");
+    run.items(web_compiling, 97, 214);
+    run.activity(web_compiling, "syn");
+    run.output(compiling, COMPILER);
+    run.at(14_300);
+    run.fail(compiling, &cannot_compile());
+    run.fail(building, &cannot_compile());
+    run.fail(api, &cannot_compile());
+    run.at(14_500);
+
+    run.assert_kept(
+        "
+✗  12.7s api     building › compiling · cannot compile `api`
+   cause api     `cargo build --release` exited with 101
+error[E0432]: unresolved import `crate::queue::Retry`
+ --> api/src/jobs.rs:4:5
+  |
+4 | use crate::queue::Retry;
+  |     ^^^^^^^^^^^^^^^^^^^ no `Retry` in `queue`
+
+error: could not compile `api` (lib) due to 1 previous error
+Hint: run `ship build api` to build it without deploying
+✗  14.1s api     deploy 1/3 · failed
+",
+    );
+
+    run.assert_drawn(
+        ROOM,
+        if run.renderer.options.live {
+            "
+▸  12.6s web     building › compiling 97/214 · syn
+▸  12.9s billing building › compiling 88/187 · tokio
+⠴  14.3s ship deploy ━━━━━━────────────── 1/3 · 1 failed
+"
+        } else {
+            ""
+        },
+    );
+
+    for id in [web_compiling, web_building, billing_compiling] {
+        run.ok(id, "");
+    }
+
+    run.ok(billing_building, "");
+    run.kept.clear();
+    run.at(41_200);
+    run.ok(web, "revision 42");
+    run.at(52_700);
+    run.ok(billing, "revision 8");
+    run.at(52_800);
+    run.end_group(group);
+    run
+}
+
+#[test]
+fn a_task_which_fails() {
+    for run in [Run::live(), Run::plain()] {
+        deploy_failing(run).assert_kept(
+            "
+✓  41.0s web     deploy 2/3 · revision 42
+✓  52.5s billing deploy 3/3 · revision 8
+✗  error api     cannot compile `api`: `cargo build --release` exited with 101
+Hint: run `ship build api` to build it without deploying
+✗  52.6s ship deploy · 2 ok · 1 failed
+",
+        );
+    }
+}
+
+#[test]
+fn messages_in_front_are_told() {
+    let mut run = Run::live();
+    let group = run.group("deploy", 2);
+    let api = run.task(group, "api");
+    let building = run.step(api, "building");
+    let compiling = run.step(building, "compiling");
+    run.fail(compiling, &failure(&["c", "d"], &["h1"]));
+    run.fail(building, &failure(&["b", "c", "d"], &["h1"]));
+    run.fail(api, &failure(&["a", "b", "c", "d"], &["h1", "h2"]));
+    run.end_group(group);
+
+    run.assert_kept(
+        "
+✗   0.0s api building › compiling · c
+   cause api d
+Hint: h1
+✗   0.0s api building · b
+✗   0.0s api deploy 1/2 · a
+Hint: h2
+✗  error api a: b: c: d
+Hint: h1
+Hint: h2
+✗   0.0s ship deploy · 1 failed · 1 not started
+",
+    );
+
+    // What the application ends with was told, except for what is in front.
+    let told = run.renderer.error(&failure(&["a", "b", "c", "d"], &[]));
+    run.keep(told);
+    run.assert_kept("");
+    let told = run
+        .renderer
+        .error(&failure(&["x", "a", "b", "c", "d"], &[]));
+    run.keep(told);
+    run.assert_kept("✗  error x\n");
+}
+
+#[test]
+fn one_task_which_fails() {
+    let mut run = Run::live();
+    let group = run.group("deploy", 1);
+    let api = run.task(group, "api");
+    let building = run.step(api, "building");
+    run.at(12_700);
+    run.output(building, "half a line");
+    run.fail(building, &cannot_compile());
+    run.fail(api, &cannot_compile());
+    run.at(14_100);
+    run.end_group(group);
+
+    run.assert_kept(
+        "
+✗  12.7s building · cannot compile `api`
+   cause `cargo build --release` exited with 101
+half a line
+Hint: run `ship build api` to build it without deploying
+✗  14.1s ship deploy api · failed
+",
+    );
+
+    // Without a step which says why.
+    let group = run.group("deploy", 1);
+    let api = run.task(group, "api");
+    run.fail(api, &cannot_compile());
+    run.end_group(group);
+
+    run.assert_kept(
+        "
+✗   0.0s ship deploy api · cannot compile `api`
+   cause `cargo build --release` exited with 101
+Hint: run `ship build api` to build it without deploying
+",
+    );
+}
+
+#[test]
+fn a_result_can_say_what_went_wrong() {
+    let mut run = Run::plain();
+    let group = run.group("test", 2);
+    let api = run.task(group, "api");
+    let step = run.step(api, "testing");
+    run.tell(step, Feedback::Result(String::from("exit code 1")));
+    run.end(step, Outcome::Failed(None));
+    run.end(api, Outcome::Failed(None));
+    run.end_group(group);
+
+    run.assert_kept(
+        "
+✗   0.0s api testing · exit code 1
+✗   0.0s api test 1/2 · failed
+✗  error api exit code 1
+✗   0.0s ship test · 1 failed · 1 not started
+",
+    );
+}
+
+#[test]
+fn an_error_outside_of_any_task() {
+    let mut run = Run::live();
+
+    let lines = run.renderer.error(&failure(
+        &["cannot read `ship.toml`", "expected `=` on line 14"],
+        &["run `ship check` to find everything wrong with it"],
+    ));
+
+    run.keep(lines);
+
+    run.assert_kept(
+        "
+✗  error cannot read `ship.toml`
+   cause expected `=` on line 14
+Hint: run `ship check` to find everything wrong with it
+",
+    );
+}
+
+fn deploy_skipping(mut run: Run) -> Run {
+    let group = run.group("deploy", 2);
+    let web = run.task(group, "web");
+    let api = run.task(group, "api");
+    let uploading = run.step(web, "uploading");
+    let assets = run.step(uploading, "assets");
+    run.skip(assets, "nothing changed");
+    let image = run.step(uploading, "image");
+    run.ok(image, "");
+    run.ok(uploading, "");
+    run.at(12_000);
+    run.ok(web, "revision 42");
+    let checking = run.step(api, "checking");
+    run.skip(checking, "version 1.8.2 is already deployed");
+    run.at(14_200);
+    // It only had steps which were skipped.
+    run.ok(api, "");
+    run.end_group(group);
+    run
+}
+
+#[test]
+fn skipped() {
+    deploy_skipping(Run::plain()).assert_kept(
+        "
+○        web uploading › assets · skipped: nothing changed
+✓  12.0s web deploy 1/2 · revision 42
+○        api checking · skipped: version 1.8.2 is already deployed
+○        api deploy 2/2 · skipped: version 1.8.2 is already deployed
+✓  14.2s ship deploy · 1 ok · 1 skipped
+",
+    );
+
+    deploy_skipping(Run::live()).assert_kept(
+        "
+✓  12.0s web deploy 1/2 · revision 42
+○        api deploy 2/2 · skipped: version 1.8.2 is already deployed
+✓  14.2s ship deploy · 1 ok · 1 skipped
+",
+    );
+}
+
+#[test]
+fn cancelled() {
+    for mut run in [Run::live(), Run::plain()] {
+        run.at(800);
+        let group = run.group("deploy", 5);
+        let status = run.task(group, "status");
+        let api = run.task(group, "api");
+        let web = run.task(group, "web");
+        run.at(1900);
+        let building = run.step(api, "building");
+        let compiling = run.step(building, "compiling");
+        run.items(compiling, 151, 214);
+        run.activity(compiling, "serde_json");
+        run.at(19_200);
+        run.ok(status, "revision 8");
+        run.at(27_300);
+        let uploading = run.step(web, "uploading");
+        let image = run.step(uploading, "image");
+        run.bytes(image, 34_000_000, 48_200_000);
+        run.at(32_700);
+        run.renderer.stop();
+
+        run.assert_drawn(
+            ROOM,
+            if run.renderer.options.live {
+                "
+▸  30.8s api    building › compiling 151/214 · serde_json
+▸   5.4s web    uploading › image 34.0 MB/48.2 MB
+⠧  31.9s ship deploy ━━━━──────────────── 1/5 · stopping, ^C again to stop now
+"
+            } else {
+                ""
+            },
+        );
+
+        run.at(32_800);
+        // Each guard is dropped by itself.
+        run.end(compiling, Outcome::Cancelled);
+        run.end(building, Outcome::Cancelled);
+        run.end(api, Outcome::Cancelled);
+        run.at(32_900);
+        run.end(web, Outcome::Cancelled);
+        run.at(33_000);
+        let lines = run.renderer.finish(run.now);
+        run.keep(lines);
+
+        run.assert_kept(
+            "
+✓  18.4s status deploy 1/5 · revision 8
+■  32.0s api    deploy · cancelled in building › compiling
+■  32.1s web    deploy · cancelled in uploading › image
+■  32.2s ship deploy · 1 ok · 2 cancelled · 2 not started
+",
+        );
+    }
+}
+
+#[test]
+fn one_task_cancelled() {
+    let mut run = Run::live();
+    let group = run.group("deploy", 1);
+    let web = run.task(group, "web");
+    run.step(web, "building");
+    let lines = run.renderer.finish(Duration::from_secs(2));
+    run.keep(lines);
+    run.assert_kept("■   2.0s ship deploy web · cancelled in building\n");
+}
+
+fn log_events(verbosity: Verbosity) -> Run {
+    let mut run = Run::new(false, verbosity);
+
+    let outside = event(
+        Level::Info,
+        "ship",
+        "using the settings in `ship.toml`",
+        &[],
+    );
+
+    run.apply(Change::Log {
+        node: None,
+        event: outside,
+    });
+
+    let group = run.group("deploy", 2);
+    let api = run.task(group, "api");
+    let mut spans = event(Level::Debug, "ship_image", "fetched", &[("bytes", "81920")]);
+
+    for (name, fields) in [("pull", &[("image", "api")][..]), ("layer", &[("n", "3")])] {
+        spans.spans.push(Span {
+            name: name.to_owned(),
+            fields: fields.iter().map(field).collect(),
+        });
+    }
+
+    for event in [
+        event(
+            Level::Info,
+            "ship::image",
+            "using cached layers",
+            &[("count", "12")],
+        ),
+        event(
+            Level::Warn,
+            "ship_image",
+            "connection reset, trying again",
+            &[("attempt", "2"), ("of", "3")],
+        ),
+        event(
+            Level::Error,
+            "ship",
+            "health check failed",
+            &[("status", "503")],
+        ),
+        event(
+            Level::Warn,
+            "hyper_util::client",
+            "connection closed early",
+            &[],
+        ),
+        spans,
+        event(Level::Trace, "shipping", "", &[("a", "1")]),
+    ] {
+        let node = Some(api);
+        run.apply(Change::Log { node, event });
+    }
+
+    run
+}
+
+#[test]
+fn log_events_are_shown() {
+    log_events(Verbosity::Normal).assert_kept(
+        "
+    info using the settings in `ship.toml`
+    info api using cached layers  count=12
+!   warn api connection reset, trying again  attempt=2 of=3
+✗  error api health check failed  status=503
+!   warn api hyper_util::client: connection closed early
+   debug api fetched  bytes=81920
+   trace api shipping: a=1
+",
+    );
+}
+
+#[test]
+fn log_events_in_full() {
+    log_events(Verbosity::Debug).assert_kept(
+        "
+    info ship: using the settings in `ship.toml`
+    info api ship::image: using cached layers  count=12
+!   warn api ship_image: connection reset, trying again  attempt=2 of=3
+✗  error api ship: health check failed  status=503
+!   warn api hyper_util::client: connection closed early
+   debug api ship_image: pull{image=api} › layer{n=3}: fetched  bytes=81920
+   trace api shipping: a=1
+",
+    );
+}
+
+#[test]
+fn log_events_which_are_late_have_no_task() {
+    let mut run = Run::plain();
+    let group = run.group("deploy", 2);
+    let api = run.task(group, "api");
+    run.ok(api, "");
+    run.kept.clear();
+    let event = event(Level::Info, "ship", "late", &[]);
+    let node = Some(api);
+    run.apply(Change::Log { node, event });
+    run.assert_kept("    info late\n");
+}
+
+#[test]
+fn warnings_and_hints() {
+    let mut run = Run::live();
+    run.tell(None, Feedback::Warning(String::from("no settings")));
+    run.hint(None, "run `ship init`");
+    let group = run.group("deploy", 2);
+    let api = run.task(group, "api");
+    let step = run.step(api, "checking");
+    run.tell(step, Feedback::Warning(String::from("image is old")));
+    run.hint(step, "run `ship pin api`");
+    // A step only leaves a line here since it has a hint.
+    run.ok(step, "");
+    run.hint(api, "run `ship pin api`");
+    run.ok(api, "");
+
+    run.assert_kept(
+        "
+!   warn no settings
+Hint: run `ship init`
+!   warn api image is old
+✓   0.0s api checking
+Hint: run `ship pin api`
+✓   0.0s api deploy 1/2
+",
+    );
+}
+
+#[test]
+fn output_is_as_it_arrives_with_one_task() {
+    let mut run = Run::new(true, Verbosity::Verbose);
+    let group = run.group("deploy", 1);
+    let api = run.task(group, "api");
+    let step = run.step(api, "building");
+    run.output(step, "one\n  tw");
+    run.assert_kept("one\n");
+    run.output(step, "o\n\nthree");
+    run.assert_kept("  two\n\n");
+    run.end(step, Outcome::Failed(None));
+    run.assert_kept("three\n✗   0.0s building · failed\n");
+}
+
+#[test]
+fn output_is_in_one_piece_with_many_tasks() {
+    let mut run = Run::new(true, Verbosity::Verbose);
+    let group = run.group("deploy", 2);
+    let api = run.task(group, "api");
+    let web = run.task(group, "web");
+    let a = run.step(api, "building");
+    let b = run.step(web, "building");
+    run.output(a, "a1\n");
+    run.output(b, "b1\n");
+    run.output(a, "a2\n");
+    run.assert_kept("");
+    run.ok(a, "");
+    run.assert_kept("✓   0.0s api building\na1\na2\n");
+    run.end(web, Outcome::Cancelled);
+    run.assert_kept("■   0.0s web deploy · cancelled in building\nb1\n");
+}
+
+#[test]
+fn output_is_left_out_if_all_went_well() {
+    let mut run = Run::plain();
+    run.output(None, "outside\n");
+    let group = run.group("deploy", 1);
+    let api = run.task(group, "api");
+    run.output(api, "fine\n");
+    run.ok(api, "");
+    run.end_group(group);
+    run.assert_kept("✓   0.0s ship deploy api\n");
+}
+
+#[test]
+fn a_step_outside_of_any_task() {
+    let mut run = Run::live();
+    let group = run.group("building", 1);
+    let task = run.task(group, "building");
+    run.items(task, 3, None);
+    run.activity(task, "docs/install.md");
+    run.assert_drawn(ROOM, "⠋   0.0s ship building 3 · docs/install.md\n");
+
+    let step = run.step(task, "linking");
+
+    run.assert_drawn(
+        ROOM,
+        "
+▸   0.0s linking
+⠋   0.0s ship building
+",
+    );
+
+    run.ok(step, "");
+
+    run.apply(Change::Ended {
+        id: task,
+        outcome: Outcome::Ok,
+        took: Some(Duration::from_millis(1500)),
+    });
+
+    run.end_group(group);
+    run.assert_kept("✓   1.5s ship building\n");
+}
+
+#[test]
+fn several_groups() {
+    let mut run = Run::live();
+    let one = run.group("fetch", 1);
+    let index = run.task(one, "index");
+    run.step(index, "reading");
+    let two = run.group("deploy", None);
+    let web = run.task(two, "web");
+    run.bytes(web, 500, None);
+
+    run.assert_drawn(
+        ROOM,
+        "
+▸   0.0s index reading
+▸   0.0s web   deploy 500 B
+⠋   0.0s ship fetch index
+⠋   0.0s ship deploy 0
+",
+    );
+
+    run.ok(web, "");
+    run.end_group(two);
+    run.ok(index, "");
+    run.end_group(one);
+
+    run.assert_kept(
+        "
+✓   0.0s web   deploy 1
+✓   0.0s ship deploy · 1 ok
+✓   0.0s ship fetch index
+",
+    );
+}
+
+#[test]
+fn a_result_takes_the_place_of_the_last_line() {
+    let list = || Change::Printed(Printed::List(List::new(["web"])));
+
+    let mut run = Run::live();
+    let id = run.group("list", 1);
+    let task = run.task(id, "services");
+    run.ok(task, "");
+    run.apply(Change::GroupEnded { id });
+    run.assert_kept("");
+    run.assert_drawn(ROOM, "✓   0.0s ship list services\n");
+    run.apply(list());
+    run.assert_drawn(ROOM, "");
+    let lines = run.renderer.finish(run.now);
+    run.keep(lines);
+    run.assert_kept("");
+
+    // It can also be printed while the group still runs.
+    for total in [1, 2] {
+        let mut run = Run::plain();
+        let id = run.group("list", total);
+        let task = run.task(id, "services");
+        let step = run.step(task, "reading");
+        run.apply(list());
+        run.ok(step, "");
+        run.ok(task, "");
+        run.kept.clear();
+        run.apply(Change::GroupEnded { id });
+        let lines = run.renderer.finish(run.now);
+        run.keep(lines);
+        run.assert_kept("");
+    }
+
+    // What went wrong is told with a result as well.
+    let id = run.group("list", 2);
+    let task = run.task(id, "services");
+    run.end(task, Outcome::Failed(None));
+    run.apply(Change::GroupEnded { id });
+
+    run.assert_kept(
+        "
+✗   0.0s services list 1/2 · failed
+✗  error services failed
+✗   0.0s ship list · 1 failed · 1 not started
+",
+    );
+
+    // Without one the line is there at the end, or before whatever is next.
+    let mut run = Run::live();
+
+    for name in ["fetch", "deploy"] {
+        let id = run.group(name, 0);
+        run.apply(Change::GroupEnded { id });
+    }
+
+    run.assert_kept("✓   0.0s ship fetch\n");
+    let lines = run.renderer.finish(run.now);
+    run.keep(lines);
+    run.assert_kept("✓   0.0s ship deploy\n");
+}
+
+#[test]
+fn hints_of_what_was_dropped_by_an_error() {
+    let mut run = Run::live();
+    let group = run.group("deploy", 2);
+    let api = run.task(group, "api");
+    let step = run.step(api, "pushing");
+    run.output(step, "denied\n");
+    run.hint(step, "run `ship login`");
+    run.end(step, Outcome::Cancelled);
+    run.fail(api, &failure(&["no access"], &[]));
+
+    run.assert_kept(
+        "
+✗   0.0s api deploy 1/2 · no access
+denied
+Hint: run `ship login`
+",
+    );
+}
+
+#[test]
+fn more_tasks_than_there_were_meant_to_be() {
+    let mut run = Run::live();
+    let group = run.group("deploy", 1);
+    let web = run.task(group, "web");
+    run.ok(web, "revision 42");
+    run.assert_kept("");
+    run.assert_drawn(ROOM, "⠋   0.0s ship deploy web\n");
+    run.task(group, "api");
+    run.assert_kept("✓   0.0s web deploy 1/2 · revision 42\n");
+
+    run.assert_drawn(
+        ROOM,
+        "
+▸   0.0s api deploy
+⠋   0.0s ship deploy ━━━━━━━━━━────────── 1/2
+",
+    );
+}
+
+#[test]
+fn reminders_come_less_and_less() {
+    let mut run = Run::plain();
+    let group = run.group("deploy", 2);
+    let web = run.task(group, "web");
+    let step = run.step(web, "switching traffic");
+    run.activity(step, "waiting for 2 of 3 replicas");
+
+    for seconds in 0..300 {
+        run.at(seconds * 1000);
+        let lines = run.renderer.remind(run.now);
+        run.keep(lines);
+    }
+
+    run.assert_kept(
+        "
+▸  30.0s web switching traffic · waiting for 2 of 3 replicas
+▸  1m00s web switching traffic · waiting for 2 of 3 replicas
+▸  2m00s web switching traffic · waiting for 2 of 3 replicas
+▸  4m00s web switching traffic · waiting for 2 of 3 replicas
+",
+    );
+}
+
+#[test]
+fn colours() {
+    let mut run = Run::live();
+    let group = run.group("deploy", 2);
+    let api = run.task(group, "api");
+    let step = run.step(api, "building");
+    run.items(step, 1, 2);
+
+    let render = |line: &Line| line.render(Some(Accent::Magenta));
+    let lines = run.renderer.draw(ROOM, run.now);
+    let lines = lines.iter().map(render).collect::<Vec<_>>();
+
+    let expected = [
+        "\x1b[1;35m▸\x1b[0m   \x1b[90m0.0s\x1b[0m \x1b[36mapi\x1b[0m building \x1b[90m1/2\x1b[0m",
+        "\x1b[1;35m⠋\x1b[0m   \x1b[90m0.0s\x1b[0m \x1b[1;35mship\x1b[0m \x1b[1mdeploy\x1b[0m \
+         \x1b[90m────────────────────\x1b[0m \x1b[90m0/2\x1b[0m",
+    ];
+
+    assert_eq!(lines, expected);
+    assert_eq!(render(&hint_line("a")), "\x1b[1;34mHint:\x1b[0m a");
+}

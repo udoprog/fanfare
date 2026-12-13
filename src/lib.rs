@@ -21,6 +21,7 @@ mod output;
 #[allow(dead_code)]
 mod parallel;
 mod prompt;
+#[allow(dead_code)]
 mod render;
 mod report;
 #[allow(dead_code)]

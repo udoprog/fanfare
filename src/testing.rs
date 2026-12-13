@@ -54,25 +54,20 @@
 //! # Log events
 //!
 //! Events from `tracing` are recorded at every level, for as long as no other
-//! subscriber is put in place by what is recorded. Nothing global is installed
-//! for this, which has two consequences:
+//! subscriber is put in place by what is recorded. Those of other threads are
+//! too, if they take part as above.
 //!
-//! * Events of other threads are not seen, even with [`inherit`].
-//! * Events from the `log` crate are not seen, since it only has a global
-//!   logger.
-//!
-//! Tests which need them can install what is missing themselves. This still
-//! keeps them apart:
+//! Nothing global is installed for this, so events from the `log` crate are not
+//! seen, since it only has a global logger. Tests which need them can install one
+//! themselves. This still keeps them apart:
 //!
 //! ```standalone_crate
 //! use std::{io, thread};
 //!
-//! use fanfare::{LogLayer, testing};
+//! use fanfare::testing;
 //! use tracing_log::LogTracer;
-//! use tracing_subscriber::prelude::*;
 //!
-//! // Only once for all tests, and each only if it is needed.
-//! tracing::subscriber::set_global_default(tracing_subscriber::registry().with(LogLayer::new()))?;
+//! // Only once for all tests.
 //! LogTracer::init()?;
 //!
 //! let (_, described) = testing::record(|| {
@@ -95,13 +90,10 @@
 //!
 //! [`inherit`]: crate::inherit
 //! [`inherit_async`]: crate::inherit_async
-//! [`LogLayer`]: crate::LogLayer
 
 use std::collections::HashMap;
 use std::fmt::{self, Write};
-use std::future;
 use std::mem;
-use std::pin::pin;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -264,16 +256,10 @@ impl Recorder {
 
         let future = {
             let _entered = Current::new(sink.clone(), None).enter();
-            inherit_async(future)
+            dispatcher::with_default(dispatch(), || inherit_async(future))
         };
 
-        let mut future = pin!(future);
-
-        let value =
-            future::poll_fn(|cx| dispatcher::with_default(dispatch(), || future.as_mut().poll(cx)))
-                .await;
-
-        (value, sink.finish())
+        (future.await, sink.finish())
     }
 
     fn into_sink(self) -> Recording {
@@ -1452,9 +1438,10 @@ fn progress_text(progress: &Progress) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::future;
     use std::io;
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::pin::Pin;
+    use std::pin::{Pin, pin};
     use std::sync::Barrier;
     use std::task::{Context, Poll, Waker};
     use std::thread;
@@ -1462,7 +1449,7 @@ mod tests {
     use tracing::{info, info_span, trace};
 
     use super::*;
-    use crate::{Group, Step};
+    use crate::{Group, Parallel, Step};
 
     fn panic_of(f: impl FnOnce()) -> String {
         let panic = catch_unwind(AssertUnwindSafe(f)).unwrap_err();
@@ -1624,19 +1611,20 @@ outside of any task
             step.scope(|| {
                 thread::spawn(crate::inherit(|| {
                     crate::warning("from a thread");
-                    info!("not seen");
+                    info!("from a closure");
                 }))
                 .join()
                 .unwrap();
             });
 
-            // Passing on the dispatcher is what makes events seen.
-            let dispatch = dispatcher::get_default(Clone::clone);
-
             step.scope(|| {
-                thread::spawn(crate::inherit(move || {
-                    dispatcher::with_default(&dispatch, || info!("seen"));
-                }))
+                let future = crate::inherit_async(async { info!("from a future") });
+
+                thread::spawn(|| {
+                    let mut cx = Context::from_waker(Waker::noop());
+                    assert!(pin!(future).poll(&mut cx).is_ready());
+                    info!("not seen");
+                })
                 .join()
                 .unwrap();
             });
@@ -1651,8 +1639,33 @@ outside of any task
         let task = described.task("copying");
         assert_eq!(task.outcome(), Outcome::Cancelled);
         assert_eq!(task.warnings(), ["from a thread"]);
-        assert_eq!(task.logs().len(), 1);
-        assert_eq!(task.logs()[0].message(), "seen");
+
+        let logs = described.logs();
+        let logs = logs.iter().map(|log| log.message()).collect::<Vec<_>>();
+        assert_eq!(logs, ["from a closure", "from a future"]);
+        assert_eq!(task.logs().len(), 2);
+    }
+
+    #[test]
+    fn parallel_tasks_log() {
+        let names = ["a", "b", "c"];
+        let barrier = Barrier::new(names.len());
+
+        let (_, described) = record(|| {
+            Parallel::new("upgrade").at_once(names.len()).run(
+                names.map(|name| (name, name)),
+                |name| {
+                    // Each is on a thread of its own.
+                    barrier.wait();
+                    info!("{name}");
+                    io::Result::Ok(())
+                },
+            )
+        });
+
+        for name in names {
+            assert_eq!(described.task(name).logs()[0].message(), name);
+        }
     }
 
     #[test]

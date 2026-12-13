@@ -164,6 +164,8 @@ impl Parallel {
     {
         use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
+        use crate::describe::inherit;
+
         let at_once = self.at_once;
         let (run, total) = self.start(items);
 
@@ -187,7 +189,11 @@ impl Parallel {
         let ended = thread::scope(|scope| {
             // The tasks are left to fewer threads if there can't be as many.
             let threads = (1..at_once.min(total))
-                .map_while(|_| thread::Builder::new().spawn_scoped(scope, work).ok())
+                .map_while(|_| {
+                    thread::Builder::new()
+                        .spawn_scoped(scope, inherit(work))
+                        .ok()
+                })
                 .collect::<Vec<_>>();
 
             let mut ended = work();

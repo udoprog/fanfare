@@ -5,8 +5,10 @@ use std::error::Error as StdError;
 use std::fmt;
 
 use because::Context as _;
+use tracing_core::dispatcher::{self, Dispatch};
 use tracing_core::field::Visit;
 use tracing_core::span::{Attributes, Id, Record};
+use tracing_core::subscriber::NoSubscriber;
 use tracing_core::{Event, LevelFilter, Subscriber};
 use tracing_log::{AsLog, LogTracer, NormalizeEvent};
 use tracing_subscriber::filter::Targets;
@@ -331,6 +333,25 @@ fn parse_directive(directive: &str) -> Option<(Option<&str>, LevelFilter)> {
     }
 }
 
+/// The dispatcher of the current thread, unless it is the one of the process,
+/// which every thread has anyway.
+pub(crate) fn scoped_dispatch() -> Option<Dispatch> {
+    // NB: `tracing` doesn't tell which of them it is. But asking for it while it
+    // is in use only gives the one of the process for as long as no thread has
+    // one of its own, and otherwise one which does nothing.
+    dispatcher::get_default(|dispatch| {
+        if is_none(dispatch) || !dispatcher::get_default(is_none) {
+            return None;
+        }
+
+        Some(dispatch.clone())
+    })
+}
+
+fn is_none(dispatch: &Dispatch) -> bool {
+    dispatch.is::<NoSubscriber>()
+}
+
 /// Take in what is logged through `tracing` and `log` in the whole process.
 ///
 /// The default sink should be set before this, since it warns about directives
@@ -344,8 +365,7 @@ pub(crate) fn install(filter: Filter) -> Result<(), Error> {
 
     let subscriber = Registry::default().with(targets).with(LogLayer::new());
 
-    tracing_core::dispatcher::set_global_default(subscriber.into())
-        .context(Message::InstallSubscriber)?;
+    dispatcher::set_global_default(subscriber.into()).context(Message::InstallSubscriber)?;
 
     // NB: The level is only known once the subscriber is in place.
     LogTracer::builder()

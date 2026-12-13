@@ -6,7 +6,10 @@ use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use crate::model::{Change, Current, Feedback, GroupId, NodeId, Outcome, Progress, Unit};
+use tracing_core::dispatcher::{self, DefaultGuard, Dispatch};
+
+use crate::log::scoped_dispatch;
+use crate::model::{Change, Current, Entered, Feedback, GroupId, NodeId, Outcome, Progress, Unit};
 use crate::report::{AnyError, Errors};
 
 /// Run a step of what is currently going on.
@@ -226,6 +229,8 @@ pub fn output(output: impl AsRef<[u8]>) {
 /// A thread isn't part of anything by itself, so this wraps what it runs. The
 /// same goes for the likes of `spawn_blocking`.
 ///
+/// A `tracing` subscriber which is only set for the current thread comes along.
+///
 /// # Examples
 ///
 /// ```
@@ -242,10 +247,10 @@ pub fn output(output: impl AsRef<[u8]>) {
 /// # io::Result::Ok(())
 /// ```
 pub fn inherit<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
-    let current = Current::get();
+    let surroundings = Surroundings::get();
 
     move || {
-        let _entered = current.map(Current::enter);
+        let _entered = surroundings.enter();
         f()
     }
 }
@@ -254,6 +259,8 @@ pub fn inherit<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
 ///
 /// This is for a future which is handed to an async runtime to be run on its
 /// own. One which is awaited right here is already a part of it.
+///
+/// A `tracing` subscriber which is only set for the current thread comes along.
 ///
 /// # Examples
 ///
@@ -270,7 +277,7 @@ pub fn inherit_async<F>(future: F) -> impl Future<Output = F::Output>
 where
     F: Future,
 {
-    follow(Current::get(), future)
+    follow(Surroundings::get(), future)
 }
 
 /// Tasks which belong together, such as a command and everything it is run for.
@@ -670,7 +677,12 @@ macro_rules! handle {
             where
                 F: Future,
             {
-                follow(self.0.current.clone(), future).await
+                let surroundings = Surroundings {
+                    current: self.0.current.clone(),
+                    dispatch: None,
+                };
+
+                follow(surroundings, future).await
             }
 
             /// Say what this is on right now, as [`activity()`] does.
@@ -968,14 +980,37 @@ impl Drop for Node {
     }
 }
 
-/// Run a future with `current` entered whenever it is polled, and when it is
-/// dropped.
-async fn follow<F>(current: Option<Current>, future: F) -> F::Output
+/// What code is run in, to be entered wherever it ends up running. What is `None`
+/// is left as it is there.
+struct Surroundings {
+    current: Option<Current>,
+    dispatch: Option<Dispatch>,
+}
+
+impl Surroundings {
+    fn get() -> Self {
+        Self {
+            current: Current::get(),
+            dispatch: scoped_dispatch(),
+        }
+    }
+
+    fn enter(&self) -> (Option<Entered>, Option<DefaultGuard>) {
+        (
+            self.current.clone().map(Current::enter),
+            self.dispatch.as_ref().map(dispatcher::set_default),
+        )
+    }
+}
+
+/// Run a future with `surroundings` entered whenever it is polled, and when it
+/// is dropped.
+async fn follow<F>(surroundings: Surroundings, future: F) -> F::Output
 where
     F: Future,
 {
     let mut follow = Follow {
-        current,
+        surroundings,
         future: pin!(Some(future)),
     };
 
@@ -983,7 +1018,7 @@ where
 }
 
 struct Follow<'a, F> {
-    current: Option<Current>,
+    surroundings: Surroundings,
     /// Only `None` while this is dropped.
     future: Pin<&'a mut Option<F>>,
 }
@@ -993,7 +1028,7 @@ where
     F: Future,
 {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<F::Output> {
-        let _entered = self.current.clone().map(Current::enter);
+        let _entered = self.surroundings.enter();
 
         match self.future.as_mut().as_pin_mut() {
             Some(future) => future.poll(cx),
@@ -1004,7 +1039,7 @@ where
 
 impl<F> Drop for Follow<'_, F> {
     fn drop(&mut self) {
-        let _entered = self.current.take().map(Current::enter);
+        let _entered = self.surroundings.enter();
         self.future.set(None);
     }
 }

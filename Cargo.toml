@@ -26,7 +26,11 @@ unimplemented = "deny"
 
 [dependencies]
 because = "0.2.1"
+clap = { version = "4.6.10", default-features = false, features = ["std", "derive"], optional = true }
 unicode-width = "0.2.3"
+
+[features]
+clap = ["dep:clap"]
 
 [package.metadata.docs.rs]
 all-features = true

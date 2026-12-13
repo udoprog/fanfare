@@ -15,9 +15,11 @@ mod parallel;
 mod prompt;
 mod render;
 mod report;
+#[allow(dead_code)]
 mod settings;
 mod terminal;
 mod testing;
 mod watch;
 
 pub use self::error::Error;
+pub use self::settings::{Accent, ColorChoice, Flags};

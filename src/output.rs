@@ -97,6 +97,10 @@ impl List {
         Printed::List(self).send();
     }
 
+    pub(crate) fn items(&self) -> &[String] {
+        &self.items
+    }
+
     fn layout(&self) -> Vec<Line> {
         self.items.iter().map(|i| line(Role::Plain, i)).collect()
     }
@@ -205,6 +209,14 @@ impl Table {
     /// ```
     pub fn print(self) {
         Printed::Table(self).send();
+    }
+
+    pub(crate) fn headings(&self) -> impl Iterator<Item = &str> {
+        self.columns.iter().map(|c| c.heading.as_str())
+    }
+
+    pub(crate) fn rows(&self) -> &[Vec<Cell>] {
+        &self.rows
     }
 
     fn layout(&self, max: Option<usize>) -> Vec<Line> {
@@ -320,6 +332,14 @@ impl Cell {
     /// ```
     pub fn bytes(bytes: u64) -> Self {
         Self(Value::Bytes(bytes))
+    }
+
+    /// What it holds, without a unit.
+    pub(crate) fn value(&self) -> String {
+        match &self.0 {
+            Value::Text(text) => text.clone(),
+            Value::Bytes(bytes) => bytes.to_string(),
+        }
     }
 
     fn text(&self) -> String {
@@ -440,6 +460,18 @@ impl Diff {
     /// ```
     pub fn print(self) {
         Printed::Diff(self).send();
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub(crate) fn old_text(&self) -> Option<&str> {
+        self.old.as_deref()
+    }
+
+    pub(crate) fn new_text(&self) -> Option<&str> {
+        self.new.as_deref()
     }
 
     fn hunks(&self) -> Vec<Hunk<'_>> {

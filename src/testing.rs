@@ -5,6 +5,9 @@
 //! how it went. How any of it looks in a terminal is not part of it, so a new
 //! look doesn't break a test.
 //!
+//! What the command was run for, such as a [`List`], is in
+//! [`Described::results`].
+//!
 //! Asking for something which isn't there panics with everything which was
 //! described.
 //!
@@ -105,6 +108,7 @@ use crate::describe::{inherit_async, text};
 use crate::log::LogLayer;
 use crate::model::record::{self, Record};
 use crate::model::{self, Change, Current, Failure, Feedback, Level, LogEvent, Progress, Sink};
+use crate::output::{Cell, Diff, List, Printed, Table};
 use crate::report::Errors;
 
 /// Run `f`, and return what it does along with what it described.
@@ -346,6 +350,7 @@ pub struct Described {
     nodes: Vec<NodeData>,
     outside: Vec<Feedback>,
     logs: Vec<LogData>,
+    printed: Vec<Printed>,
 }
 
 // These refer to each other by index, since no two recordings have the same
@@ -439,6 +444,12 @@ impl Described {
                     node: node.and_then(|id| nodes.get(&id).copied()),
                     event,
                 })
+                .collect(),
+            printed: described
+                .printed
+                .into_iter()
+                // Nothing is printed for a file which didn't change.
+                .filter(|p| !matches!(p, Printed::Diff(diff) if diff.old_text() == diff.new_text()))
                 .collect(),
         }
     }
@@ -599,6 +610,134 @@ impl Described {
         self.logs_where(|_| true)
     }
 
+    /// The lists, tables and diffs which were printed, no matter where, in order.
+    ///
+    /// A diff of a file which didn't change is not one of them, since nothing is
+    /// printed for it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::{self, DescribedResult};
+    /// use fanfare::{Diff, List};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     Diff::created("api.toml", "replicas = 1\n").print();
+    ///     List::new(["api", "web"]).print();
+    /// });
+    ///
+    /// let [DescribedResult::Diff(diff), DescribedResult::List(list)] = described.results()[..]
+    /// else {
+    ///     panic!("expected a diff and a list: {described}");
+    /// };
+    ///
+    /// assert_eq!(diff.path(), "api.toml");
+    /// assert_eq!(list.items(), ["api", "web"]);
+    /// ```
+    pub fn results(&self) -> Vec<DescribedResult<'_>> {
+        let printed = self.printed.iter();
+
+        printed
+            .map(|printed| match printed {
+                Printed::List(list) => DescribedResult::List(DescribedList { list }),
+                Printed::Table(table) => DescribedResult::Table(DescribedTable { table }),
+                Printed::Diff(diff) => DescribedResult::Diff(DescribedDiff { diff }),
+            })
+            .collect()
+    }
+
+    /// The only list which was printed.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless there is exactly one. Use [`Described::results`] if there
+    /// are several.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{List, testing};
+    ///
+    /// let (_, described) = testing::record(|| List::new(["api", "web"]).print());
+    /// assert_eq!(described.list().items(), ["api", "web"]);
+    /// ```
+    #[track_caller]
+    pub fn list(&self) -> DescribedList<'_> {
+        let found = self
+            .results()
+            .into_iter()
+            .filter_map(|result| match result {
+                DescribedResult::List(list) => Some(list),
+                _ => None,
+            });
+
+        self.only(found.collect(), format_args!("list"))
+    }
+
+    /// The only table which was printed.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless there is exactly one. Use [`Described::results`] if there
+    /// are several.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Cell, Table, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     let mut table = Table::new().column("service").number("image");
+    ///     table.row([Cell::from("api"), Cell::bytes(31_000_000)]);
+    ///     table.print();
+    /// });
+    ///
+    /// assert_eq!(described.table().rows(), [["api", "31000000"]]);
+    /// ```
+    #[track_caller]
+    pub fn table(&self) -> DescribedTable<'_> {
+        let found = self
+            .results()
+            .into_iter()
+            .filter_map(|result| match result {
+                DescribedResult::Table(table) => Some(table),
+                _ => None,
+            });
+
+        self.only(found.collect(), format_args!("table"))
+    }
+
+    /// The only diff which was printed.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless there is exactly one. Use [`Described::results`] if there
+    /// are several.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Diff, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     Diff::changed("web.toml", "replicas = 2\n", "replicas = 3\n").print();
+    /// });
+    ///
+    /// assert_eq!(described.diff().new_text(), Some("replicas = 3\n"));
+    /// ```
+    #[track_caller]
+    pub fn diff(&self) -> DescribedDiff<'_> {
+        let found = self
+            .results()
+            .into_iter()
+            .filter_map(|result| match result {
+                DescribedResult::Diff(diff) => Some(diff),
+                _ => None,
+            });
+
+        self.only(found.collect(), format_args!("diff"))
+    }
+
     fn nodes_where(&self, f: impl Fn(&NodeData) -> bool) -> Vec<DescribedNode<'_>> {
         let nodes = self.nodes.iter().zip(0..).filter(|(data, _)| f(data));
 
@@ -635,7 +774,9 @@ impl fmt::Display for Described {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let logs = self.logs_where(|node| node.is_none());
 
-        if self.groups.is_empty() && self.outside.is_empty() && logs.is_empty() {
+        let has_outside = !self.outside.is_empty() || !logs.is_empty();
+
+        if self.groups.is_empty() && !has_outside && self.printed.is_empty() {
             return f.write_str("nothing\n");
         }
 
@@ -643,11 +784,9 @@ impl fmt::Display for Described {
             write!(f, "{group}")?;
         }
 
-        if self.outside.is_empty() && logs.is_empty() {
-            return Ok(());
+        if has_outside {
+            f.write_str("outside of any task\n")?;
         }
-
-        f.write_str("outside of any task\n")?;
 
         for feedback in &self.outside {
             match feedback {
@@ -666,6 +805,14 @@ impl fmt::Display for Described {
 
         for log in logs {
             entry(f, "  ", "log", &text(log))?;
+        }
+
+        if !self.printed.is_empty() {
+            f.write_str("results\n")?;
+        }
+
+        for result in self.results() {
+            result.write(f, "  ")?;
         }
 
         Ok(())
@@ -1367,6 +1514,275 @@ impl fmt::Display for DescribedLog<'_> {
     }
 }
 
+/// What a command was run for, see [`Described::results`].
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::testing::{self, DescribedResult};
+/// use fanfare::List;
+///
+/// let (_, described) = testing::record(|| List::new(["api"]).print());
+/// assert!(matches!(described.results()[..], [DescribedResult::List(_)]));
+/// ```
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub enum DescribedResult<'a> {
+    /// A [`List`].
+    List(DescribedList<'a>),
+    /// A [`Table`].
+    Table(DescribedTable<'a>),
+    /// A [`Diff`].
+    Diff(DescribedDiff<'a>),
+}
+
+impl DescribedResult<'_> {
+    fn write(&self, f: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {
+        match self {
+            DescribedResult::List(list) => list.write(f, indent),
+            DescribedResult::Table(table) => table.write(f, indent),
+            DescribedResult::Diff(diff) => diff.write(f, indent),
+        }
+    }
+}
+
+/// A list which was printed, see [`Described::list`].
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::{List, testing};
+///
+/// let (_, described) = testing::record(|| List::new(["api", "web"]).print());
+/// assert_eq!(described.list().items().len(), 2);
+/// ```
+#[derive(Clone, Copy)]
+pub struct DescribedList<'a> {
+    list: &'a List,
+}
+
+impl<'a> DescribedList<'a> {
+    /// Its items, in order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{List, testing};
+    ///
+    /// let (_, described) = testing::record(|| List::new(["api", "web"]).print());
+    /// assert_eq!(described.list().items(), ["api", "web"]);
+    /// ```
+    pub fn items(&self) -> Vec<&'a str> {
+        self.list.items().iter().map(String::as_str).collect()
+    }
+
+    fn write(&self, f: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {
+        writeln!(f, "{indent}list")?;
+
+        for item in self.items() {
+            write!(f, "{indent}  item: ")?;
+            line(f, item)?;
+            f.write_char('\n')?;
+        }
+
+        Ok(())
+    }
+}
+
+/// A table which was printed, see [`Described::table`].
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::{Table, testing};
+///
+/// let (_, described) = testing::record(|| {
+///     let mut table = Table::new().column("service").number("revision");
+///     table.row(["api", "118"]);
+///     table.print();
+/// });
+///
+/// let table = described.table();
+/// assert_eq!(table.headings(), ["service", "revision"]);
+/// assert_eq!(table.rows(), [["api", "118"]]);
+/// ```
+#[derive(Clone, Copy)]
+pub struct DescribedTable<'a> {
+    table: &'a Table,
+}
+
+impl<'a> DescribedTable<'a> {
+    /// The headings of its columns, as the application gave them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Table, testing};
+    ///
+    /// let (_, described) = testing::record(|| Table::new().column("service").print());
+    /// assert_eq!(described.table().headings(), ["service"]);
+    /// ```
+    pub fn headings(&self) -> Vec<&'a str> {
+        self.table.headings().collect()
+    }
+
+    /// The cells of each row as text, without the headings.
+    ///
+    /// A size given with [`Cell::bytes`](crate::Cell::bytes) is the number of
+    /// bytes. A row only has the cells it was given, which can be fewer or more
+    /// than there are columns.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Cell, Table, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     let mut table = Table::new().column("service").number("image");
+    ///     table.row([Cell::from("api"), Cell::bytes(31_000_000)]);
+    ///     table.row([Cell::from("web"), Cell::bytes(48_200_000)]);
+    ///     table.print();
+    /// });
+    ///
+    /// let rows = described.table().rows();
+    /// assert_eq!(rows, [["api", "31000000"], ["web", "48200000"]]);
+    /// ```
+    pub fn rows(&self) -> Vec<Vec<String>> {
+        let rows = self.table.rows().iter();
+        rows.map(|row| row.iter().map(Cell::value).collect())
+            .collect()
+    }
+
+    fn write(&self, f: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {
+        writeln!(f, "{indent}table")?;
+        cells(f, indent, "headings", self.headings())?;
+
+        for row in self.rows() {
+            cells(f, indent, "row", row.iter().map(String::as_str))?;
+        }
+
+        Ok(())
+    }
+}
+
+/// A diff which was printed, see [`Described::diff`].
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::{Diff, testing};
+///
+/// let (_, described) = testing::record(|| {
+///     Diff::created("worker.toml", "replicas = 1\n").print();
+/// });
+///
+/// let diff = described.diff();
+/// assert_eq!(diff.path(), "worker.toml");
+/// assert_eq!(diff.old_text(), None);
+/// assert_eq!(diff.new_text(), Some("replicas = 1\n"));
+/// ```
+#[derive(Clone, Copy)]
+pub struct DescribedDiff<'a> {
+    diff: &'a Diff,
+}
+
+impl<'a> DescribedDiff<'a> {
+    /// The path of the file.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Diff, testing};
+    ///
+    /// let (_, described) = testing::record(|| Diff::removed("old.toml", "").print());
+    /// assert_eq!(described.diff().path(), "old.toml");
+    /// ```
+    pub fn path(&self) -> &'a str {
+        self.diff.path()
+    }
+
+    /// All of the text it had before, or `None` if there was no file.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Diff, testing};
+    ///
+    /// let (_, described) = testing::record(|| Diff::changed("web.toml", "a\n", "b\n").print());
+    /// assert_eq!(described.diff().old_text(), Some("a\n"));
+    /// ```
+    pub fn old_text(&self) -> Option<&'a str> {
+        self.diff.old_text()
+    }
+
+    /// All of the text it has now, or `None` if the file is gone.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Diff, testing};
+    ///
+    /// let (_, described) = testing::record(|| Diff::removed("old.toml", "a\n").print());
+    /// assert_eq!(described.diff().new_text(), None);
+    /// ```
+    pub fn new_text(&self) -> Option<&'a str> {
+        self.diff.new_text()
+    }
+
+    fn write(&self, f: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {
+        write!(f, "{indent}diff ")?;
+        line(f, self.path())?;
+
+        f.write_str(match (self.old_text(), self.new_text()) {
+            (None, _) => ": created\n",
+            (_, None) => ": removed\n",
+            _ => ": changed\n",
+        })?;
+
+        for (label, value) in [("old", self.old_text()), ("new", self.new_text())] {
+            let Some(value) = value else {
+                continue;
+            };
+
+            let is_ended = value.is_empty() || value.ends_with('\n');
+            let note = if is_ended {
+                ""
+            } else {
+                " (no newline at the end)"
+            };
+            writeln!(f, "{indent}  {label}{note}:")?;
+
+            // NB: Not `str::lines`, since how a line ends can be what changed.
+            for value in value.split_terminator('\n') {
+                write!(f, "{indent}    ")?;
+                line(f, value)?;
+                f.write_char('\n')?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+macro_rules! display_result {
+    ($($ty:ident),* $(,)?) => {
+        $(
+            impl fmt::Display for $ty<'_> {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    self.write(f, "")
+                }
+            }
+        )*
+    };
+}
+
+display_result!(
+    DescribedResult,
+    DescribedList,
+    DescribedTable,
+    DescribedDiff,
+);
+
 /// `unwrap` and `assert_eq!` use this, where it is read by somebody as well.
 macro_rules! debug_as_display {
     ($($ty:ty),* $(,)?) => {
@@ -1385,6 +1801,10 @@ debug_as_display!(
     DescribedGroup<'_>,
     DescribedNode<'_>,
     DescribedLog<'_>,
+    DescribedResult<'_>,
+    DescribedList<'_>,
+    DescribedTable<'_>,
+    DescribedDiff<'_>,
 );
 
 /// Write `value` with its label, below it if it has several lines.
@@ -1408,6 +1828,25 @@ fn entry(f: &mut fmt::Formatter<'_>, indent: &str, label: &str, value: &str) -> 
     }
 
     Ok(())
+}
+
+fn cells<'a>(
+    f: &mut fmt::Formatter<'_>,
+    indent: &str,
+    label: &str,
+    cells: impl IntoIterator<Item = &'a str>,
+) -> fmt::Result {
+    write!(f, "{indent}  {label}: ")?;
+
+    for (index, cell) in cells.into_iter().enumerate() {
+        if index > 0 {
+            f.write_str(" | ")?;
+        }
+
+        line(f, cell)?;
+    }
+
+    f.write_char('\n')
 }
 
 /// Write text so that it stays on its line, and so that escape sequences can be
@@ -1521,6 +1960,105 @@ outside of any task
             panic,
             "there is no group `upgrade` in what was described:\n\nnothing\n"
         );
+    }
+
+    fn results() {
+        List::new(["api", "two\nlines"]).print();
+
+        let mut table = Table::new().column("service").number("image");
+        table.row([Cell::from("api"), Cell::bytes(31_000_000)]);
+        table.row(["web"]);
+        table.print();
+
+        Diff::changed("same.toml", "a\n", "a\n").print();
+        Diff::changed("web.toml", "a\r\nb\n", "a\nb").print();
+        Diff::created("new.toml", "").print();
+        Diff::removed("old.toml", "a\n").print();
+    }
+
+    #[test]
+    fn failure_shows_results() {
+        let ((), described) = record(results);
+
+        let panic = panic_of(|| {
+            described.diff();
+        });
+
+        let expected = "\
+there are 3 of diff in what was described:
+
+results
+  list
+    item: api
+    item: two\\nlines
+  table
+    headings: service | image
+    row: api | 31000000
+    row: web
+  diff web.toml: changed
+    old:
+      a\\r
+      b
+    new (no newline at the end):
+      a
+      b
+  diff new.toml: created
+    new:
+  diff old.toml: removed
+    old:
+      a
+";
+
+        assert_eq!(panic, expected);
+    }
+
+    #[test]
+    fn missing_results() {
+        let ((), described) = record(|| List::new(["api"]).print());
+        assert_eq!(described.list().items(), ["api"]);
+
+        let expected = "in what was described:\n\nresults\n  list\n    item: api\n";
+
+        let panic = panic_of(|| {
+            described.table();
+        });
+
+        assert_eq!(panic, format!("there is no table {expected}"));
+    }
+
+    #[test]
+    fn results_are_compared() {
+        let list =
+            |items: &'static [&'static str]| record(|| List::new(items.iter().copied()).print()).1;
+
+        assert_eq!(list(&["api"]), list(&["api"]));
+        assert_ne!(list(&["api"]), list(&["web"]));
+        assert_ne!(list(&["api"]), record(|| {}).1);
+    }
+
+    #[test]
+    fn results_of_tasks_are_in_order() {
+        let (_, described) = record(|| {
+            crate::step("listing", || {
+                results();
+                io::Result::Ok(())
+            })
+        });
+
+        let results = described.results();
+
+        assert!(matches!(
+            results[..],
+            [
+                DescribedResult::List(_),
+                DescribedResult::Table(_),
+                DescribedResult::Diff(_),
+                DescribedResult::Diff(_),
+                DescribedResult::Diff(_),
+            ]
+        ));
+
+        assert_eq!(described.table().rows()[1], ["web"]);
     }
 
     #[test]

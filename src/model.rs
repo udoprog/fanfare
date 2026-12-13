@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use crate::report::Errors;
+
 /// Identifies a group. No two in a process are the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct GroupId(u64);
@@ -67,6 +69,11 @@ fn next_id() -> u64 {
 /// thread, so it must not hold a lock while it does.
 pub(crate) trait Sink: Send + Sync {
     fn send(&self, change: Change);
+
+    /// What the application knows about its errors, if it said so.
+    fn errors(&self) -> Option<&Errors> {
+        None
+    }
 }
 
 /// Something which happened.
@@ -272,6 +279,11 @@ impl Current {
 
     pub(crate) fn send(&self, change: Change) {
         self.sink.send(change);
+    }
+
+    /// What the application knows about its errors, if it said so.
+    pub(crate) fn errors(&self) -> Option<&Errors> {
+        self.sink.errors()
     }
 
     /// Tell something about the current task or step.

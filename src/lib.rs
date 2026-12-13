@@ -19,7 +19,6 @@ mod output;
 mod parallel;
 mod prompt;
 mod render;
-#[allow(dead_code)]
 mod report;
 #[allow(dead_code)]
 mod settings;
@@ -28,6 +27,10 @@ mod terminal;
 mod testing;
 mod watch;
 
+pub use self::describe::{
+    Group, Step, Task, activity, hint, inherit, inherit_async, output, progress, progress_bytes,
+    result, skip, step, step_async, warning,
+};
 pub use self::error::Error;
 pub use self::log::LogLayer;
 pub use self::report::{AnyError, Errors, Report};

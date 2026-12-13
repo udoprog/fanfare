@@ -227,12 +227,13 @@ impl Parallel {
     ///         .into_result()
     /// }
     /// ```
-    pub async fn run_async<N, I, T, E, M>(
+    pub async fn run_async<N, I, T, E, M, F>(
         self,
         items: impl IntoIterator<Item = (N, I)>,
-        body: impl AsyncFn(I) -> Result<T, E>,
+        body: impl Fn(I) -> F,
     ) -> Outcomes<T, E>
     where
+        F: Future<Output = Result<T, E>>,
         N: fmt::Display,
         E: AnyError<M>,
     {
@@ -1059,6 +1060,29 @@ mod tests {
         );
         check(message([Ok(()), Cancelled(())]), Some("Interrupted"));
         check(message([Ok(()), NotStarted]), Some("Interrupted"));
+    }
+
+    /// A runtime with several threads takes nothing else, and what is borrowed is
+    /// where that is easily lost.
+    #[test]
+    fn futures_which_borrow_can_be_spawned() {
+        fn spawn<F: Future + Send + 'static>(_: F) {}
+
+        async fn fetch(client: &str, url: &str) -> io::Result<usize> {
+            future::ready(client.len() + url.len()).await;
+            Ok(url.len())
+        }
+
+        spawn(async {
+            let client = String::from("client");
+            let urls = [String::from("url")];
+            let (client, items) = (&client, urls.iter().map(|url| (url, url)));
+
+            parallel(2)
+                .run_async(items, |url| async move { fetch(client, url).await })
+                .await
+                .into_result()
+        });
     }
 
     #[test]

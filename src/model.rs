@@ -1,0 +1,386 @@
+//! Groups, tasks, steps, feedback and outcomes, with nothing about how they are
+//! shown.
+//!
+//! What happens is told as a [`Change`] to a [`Sink`]. A change names what it is
+//! about by an id, which whoever starts a group, task or step picks with
+//! [`GroupId::next`] or [`NodeId::next`]. Starting something therefore never
+//! waits for an answer.
+//!
+//! [`Current`] is the sink used by a thread, and the task or step it is running.
+//! Code which describes something, logs, or finds something sends changes
+//! through it:
+//!
+//! ```text
+//! if let Some(current) = Current::get() {
+//!     current.feedback(Feedback::Activity(String::from("updating index")));
+//! }
+//! ```
+
+use std::cell::Cell;
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+/// Identifies a group. No two in a process are the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct GroupId(u64);
+
+impl GroupId {
+    pub(crate) fn next() -> Self {
+        Self(next_id())
+    }
+}
+
+/// Identifies a task or step. No two in a process are the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct NodeId(u64);
+
+impl NodeId {
+    pub(crate) fn next() -> Self {
+        Self(next_id())
+    }
+}
+
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Receives what happens.
+///
+/// Changes arrive from any thread. Those about a group, task or step which isn't
+/// running, since it ended or never started, are ignored. What the time is when
+/// one arrives is up to the sink.
+///
+/// A sink which logs while it handles a change is called again by the same
+/// thread, so it must not hold a lock while it does.
+pub(crate) trait Sink: Send + Sync {
+    fn send(&self, change: Change);
+}
+
+/// Something which happened.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Change {
+    GroupStarted {
+        id: GroupId,
+        name: String,
+        /// How many tasks there will be, if that is known.
+        total: Option<u64>,
+    },
+    /// How many tasks a group has became known, or changed.
+    GroupTotal { id: GroupId, total: u64 },
+    /// A group is over. Tasks still running in it are cancelled.
+    GroupEnded { id: GroupId },
+    TaskStarted {
+        id: NodeId,
+        group: GroupId,
+        name: String,
+    },
+    StepStarted {
+        id: NodeId,
+        /// The task or step it is a part of.
+        parent: NodeId,
+        name: String,
+    },
+    /// A task or step is over. Steps still running in it are cancelled.
+    ///
+    /// One which is skipped is started and then ended right away.
+    Ended {
+        id: NodeId,
+        outcome: Outcome,
+        /// How long it took, if that is known better than from when the changes
+        /// arrived.
+        took: Option<Duration>,
+    },
+    Feedback {
+        /// The task or step it is about, or `None` outside of one.
+        node: Option<NodeId>,
+        feedback: Feedback,
+    },
+    Log {
+        /// The task or step it happened in, or `None` outside of one.
+        node: Option<NodeId>,
+        event: LogEvent,
+    },
+}
+
+/// What is known of a task or step while it runs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Feedback {
+    /// What it is on right now. Replaces the one before it.
+    Activity(String),
+    /// How far it has come. Replaces the one before it.
+    Progress(Progress),
+    /// What a program printed, as it was printed: it can hold anything, escape
+    /// sequences and parts of lines included.
+    Output(Vec<u8>),
+    Warning(String),
+    /// What the user can do about it.
+    Hint(String),
+    /// What came out of it, such as `3 files changed`. Replaces the one before
+    /// it.
+    Result(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Progress {
+    pub(crate) unit: Unit,
+    /// Can be more than `total`, which is sometimes only a guess.
+    pub(crate) done: u64,
+    pub(crate) total: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unit {
+    Items,
+    Bytes,
+}
+
+/// How a task or step ended.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Outcome {
+    Ok,
+    /// It has no failure if there is nothing to say about it, such as when that
+    /// was already said by a step.
+    Failed(Option<Failure>),
+    Skipped {
+        reason: String,
+    },
+    /// It was stopped before it was done, or never got to run.
+    Cancelled,
+}
+
+/// An error, taken apart so that it can be shown.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Failure {
+    pub(crate) message: String,
+    /// Outermost first.
+    pub(crate) causes: Vec<String>,
+    pub(crate) hints: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LogEvent {
+    pub(crate) level: Level,
+    /// Where it comes from, such as `hyper_util::client`.
+    pub(crate) target: String,
+    pub(crate) message: String,
+    pub(crate) fields: Vec<Field>,
+    /// The spans it happened in, outermost first.
+    pub(crate) spans: Vec<Span>,
+}
+
+/// How important a log event is, the least important first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Span {
+    pub(crate) name: String,
+    pub(crate) fields: Vec<Field>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Field {
+    pub(crate) name: String,
+    pub(crate) value: String,
+}
+
+thread_local! {
+    static CURRENT: Cell<Option<Current>> = const { Cell::new(None) };
+}
+
+static DEFAULT: OnceLock<Arc<dyn Sink>> = OnceLock::new();
+
+/// Where the changes of a thread go, and the task or step it is running.
+#[derive(Clone)]
+pub(crate) struct Current {
+    sink: Arc<dyn Sink>,
+    node: Option<NodeId>,
+}
+
+impl Current {
+    pub(crate) fn new(sink: Arc<dyn Sink>, node: Option<NodeId>) -> Self {
+        Self { sink, node }
+    }
+
+    /// What was last entered on this thread and not left, or else the default
+    /// sink outside of any task. `None` if there is no default either.
+    pub(crate) fn get() -> Option<Self> {
+        // NB: This fails while the thread is shutting down, which logging does
+        // not have to care about.
+        let current = CURRENT.try_with(|cell| {
+            let current = cell.take();
+            cell.set(current.clone());
+            current
+        });
+
+        current
+            .ok()
+            .flatten()
+            .or_else(|| Some(Self::new(DEFAULT.get()?.clone(), None)))
+    }
+
+    /// Use `sink` on every thread which has not entered anything. Returns
+    /// `false` if there is a default already, which is then kept.
+    ///
+    /// This is for the application. Tests enter a sink of their own instead,
+    /// which keeps them apart.
+    pub(crate) fn set_default(sink: Arc<dyn Sink>) -> bool {
+        DEFAULT.set(sink).is_ok()
+    }
+
+    /// Make this the current one of this thread until the guard is dropped.
+    ///
+    /// A future does this each time it is polled, and never holds the guard
+    /// across an `.await`.
+    pub(crate) fn enter(self) -> Entered {
+        Entered {
+            previous: CURRENT
+                .try_with(|cell| cell.replace(Some(self)))
+                .ok()
+                .flatten(),
+            _not_send: PhantomData,
+        }
+    }
+
+    /// The same sink, with another task or step.
+    pub(crate) fn with_node(&self, node: NodeId) -> Self {
+        Self::new(self.sink.clone(), Some(node))
+    }
+
+    pub(crate) fn node(&self) -> Option<NodeId> {
+        self.node
+    }
+
+    pub(crate) fn send(&self, change: Change) {
+        self.sink.send(change);
+    }
+
+    /// Tell something about the current task or step.
+    pub(crate) fn feedback(&self, feedback: Feedback) {
+        self.send(Change::Feedback {
+            node: self.node,
+            feedback,
+        });
+    }
+
+    /// Log something in the current task or step.
+    pub(crate) fn log(&self, event: LogEvent) {
+        self.send(Change::Log {
+            node: self.node,
+            event,
+        });
+    }
+}
+
+/// Goes back to what was current before when dropped.
+#[must_use = "what was entered is left when this is dropped"]
+pub(crate) struct Entered {
+    previous: Option<Current>,
+    /// It belongs to the thread it was made on.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        _ = CURRENT.try_with(|cell| cell.replace(previous));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::thread;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Record(Mutex<Vec<Change>>);
+
+    impl Sink for Record {
+        fn send(&self, change: Change) {
+            self.0.lock().unwrap().push(change);
+        }
+    }
+
+    fn node() -> Option<NodeId> {
+        Current::get().and_then(|current| current.node())
+    }
+
+    #[test]
+    fn ids_differ() {
+        assert_ne!(NodeId::next(), NodeId::next());
+        assert_ne!(GroupId::next(), GroupId::next());
+    }
+
+    #[test]
+    fn entering_nests() {
+        let outside = Current::new(Arc::new(Record::default()), None);
+        let (task, step) = (NodeId::next(), NodeId::next());
+
+        let entered = outside.with_node(task).enter();
+        assert_eq!(node(), Some(task));
+
+        {
+            let _entered = outside.with_node(step).enter();
+            assert_eq!(node(), Some(step));
+        }
+
+        assert_eq!(node(), Some(task));
+
+        {
+            let _entered = outside.enter();
+            assert_eq!(node(), None);
+        }
+
+        assert_eq!(node(), Some(task));
+        drop(entered);
+        assert_eq!(node(), None);
+    }
+
+    #[test]
+    fn threads_are_apart() {
+        let sink = Arc::new(Record::default());
+        let task = NodeId::next();
+        let current = Current::new(sink.clone(), Some(task));
+        let _entered = current.clone().enter();
+
+        thread::spawn(move || {
+            assert_eq!(node(), None);
+            let _entered = current.enter();
+            assert_eq!(node(), Some(task));
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(node(), Some(task));
+    }
+
+    #[test]
+    fn feedback_is_about_the_current_node() {
+        let sink = Arc::new(Record::default());
+        let task = NodeId::next();
+        let feedback = Feedback::Activity(String::from("updating index"));
+
+        {
+            let _entered = Current::new(sink.clone(), Some(task)).enter();
+            Current::get().unwrap().feedback(feedback.clone());
+        }
+
+        let expected = Change::Feedback {
+            node: Some(task),
+            feedback,
+        };
+
+        assert_eq!(*sink.0.lock().unwrap(), [expected]);
+    }
+}

@@ -1,0 +1,32 @@
+[package]
+name = "fanfare"
+version = "0.1.0"
+authors = ["John-John Tedro <udoprog@tedro.se>"]
+edition = "2024"
+rust-version = "1.100"
+description = "An opinionated framework for command-line applications that show what they are doing."
+documentation = "https://docs.rs/fanfare"
+readme = "README.md"
+repository = "https://github.com/udoprog/fanfare"
+license = "MIT OR Apache-2.0"
+keywords = ["cli", "progress", "terminal", "tracing"]
+categories = ["command-line-interface"]
+include = ["/LICENSE-*", "/README.md", "/src", "/tests", "/examples"]
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+arithmetic_side_effects = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[dependencies]
+because = "0.2.1"
+unicode-width = "0.2.3"
+
+[package.metadata.docs.rs]
+all-features = true

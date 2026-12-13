@@ -36,6 +36,7 @@ drawn so far, and there is no release.
 | **Step** | A part of a task. Steps can have steps of their own. | `fetching`, `cargo build` |
 | **Feedback** | What a task or step is on, how far it has come, what a program it runs printed, warnings and hints. | 3 of 10 files |
 | **Outcome** | How a task or step ended: ok, failed, skipped with a reason, or cancelled. A short result can go with it. | skipped, since there is no key |
+| **Result** | What the command was run for, which goes to stdout: a list, a table or a diff. | a table of what was deployed |
 
 A small application only needs steps. One which isn't run in a task is a task of
 its own, so there is no group or task to set up first.

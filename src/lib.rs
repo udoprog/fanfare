@@ -19,6 +19,7 @@ mod output;
 mod parallel;
 mod prompt;
 mod render;
+#[allow(dead_code)]
 mod report;
 #[allow(dead_code)]
 mod settings;
@@ -28,4 +29,5 @@ mod watch;
 
 pub use self::error::Error;
 pub use self::log::LogLayer;
+pub use self::report::{AnyError, Errors, Report};
 pub use self::settings::{Accent, ColorChoice, Flags};

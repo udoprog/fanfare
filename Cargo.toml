@@ -36,6 +36,7 @@ unicode-width = "0.2.3"
 clap = ["dep:clap"]
 
 [dev-dependencies]
+anyhow = "1.0.105"
 log = "0.4.35"
 tracing = "0.1.44"
 

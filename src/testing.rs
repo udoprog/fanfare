@@ -1,1 +1,1733 @@
 //! What was described, for tests of applications.
+//!
+//! [`record`] runs a closure and [`record_async`] a future, and both return what
+//! was described meanwhile. A test asks that for a task or step by its name, and
+//! how it went. How any of it looks in a terminal is not part of it, so a new
+//! look doesn't break a test.
+//!
+//! Asking for something which isn't there panics with everything which was
+//! described.
+//!
+//! # Examples
+//!
+//! ```
+//! use std::io;
+//!
+//! use fanfare::testing::{self, Outcome};
+//!
+//! fn build(repo: &str, changed: bool) -> io::Result<()> {
+//!     fanfare::step(repo, || {
+//!         if !changed {
+//!             fanfare::skip("cargo build", "nothing changed");
+//!             return Ok(());
+//!         }
+//!
+//!         fanfare::step("cargo build", || {
+//!             fanfare::warning("no license file");
+//!             Ok(())
+//!         })
+//!     })
+//! }
+//!
+//! let (result, described) = testing::record(|| {
+//!     build("repos/a", false)?;
+//!     build("repos/b", true)
+//! });
+//!
+//! assert!(result.is_ok());
+//!
+//! let step = described.task("repos/a").step("cargo build");
+//! assert_eq!(step.outcome(), Outcome::Skipped("nothing changed"));
+//!
+//! let step = described.task("repos/b").step("cargo build");
+//! assert_eq!(step.outcome(), Outcome::Ok);
+//! assert_eq!(step.warnings(), ["no license file"]);
+//! ```
+//!
+//! # Threads
+//!
+//! Tests which run at the same time don't see each other. A thread started by
+//! what is recorded takes part through [`inherit`] or [`inherit_async`], as it
+//! has to outside of tests. What it describes once the recording is over is
+//! ignored.
+//!
+//! # Log events
+//!
+//! Events from `tracing` are recorded at every level, for as long as no other
+//! subscriber is put in place by what is recorded. Nothing global is installed
+//! for this, which has two consequences:
+//!
+//! * Events of other threads are not seen, even with [`inherit`].
+//! * Events from the `log` crate are not seen, since it only has a global
+//!   logger.
+//!
+//! Tests which need them can install what is missing themselves. This still
+//! keeps them apart:
+//!
+//! ```standalone_crate
+//! use std::{io, thread};
+//!
+//! use fanfare::{LogLayer, testing};
+//! use tracing_log::LogTracer;
+//! use tracing_subscriber::prelude::*;
+//!
+//! // Only once for all tests, and each only if it is needed.
+//! tracing::subscriber::set_global_default(tracing_subscriber::registry().with(LogLayer::new()))?;
+//! LogTracer::init()?;
+//!
+//! let (_, described) = testing::record(|| {
+//!     fanfare::step("updating", || {
+//!         thread::scope(|scope| {
+//!             scope.spawn(fanfare::inherit(|| tracing::info!("from a thread")));
+//!         });
+//!
+//!         log::info!("from the log crate");
+//!         io::Result::Ok(())
+//!     })
+//! });
+//!
+//! let logs = described.task("updating").logs();
+//! assert_eq!(logs.len(), 2);
+//! assert_eq!(logs[0].message(), "from a thread");
+//! assert_eq!(logs[1].message(), "from the log crate");
+//! # Ok::<_, Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! [`inherit`]: crate::inherit
+//! [`inherit_async`]: crate::inherit_async
+//! [`LogLayer`]: crate::LogLayer
+
+use std::collections::HashMap;
+use std::fmt::{self, Write};
+use std::future;
+use std::mem;
+use std::pin::pin;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
+
+use tracing_core::dispatcher::{self, Dispatch};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::Registry;
+
+use crate::describe::{inherit_async, text};
+use crate::log::LogLayer;
+use crate::model::record::{self, Record};
+use crate::model::{self, Change, Current, Failure, Feedback, Level, LogEvent, Progress, Sink};
+use crate::report::Errors;
+
+/// Run `f`, and return what it does along with what it described.
+///
+/// Tasks and steps which are still running when it returns are cancelled.
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::testing;
+///
+/// let (count, described) = testing::record(|| {
+///     fanfare::warning("no license file");
+///     3
+/// });
+///
+/// assert_eq!(count, 3);
+/// assert_eq!(described.warnings(), ["no license file"]);
+/// ```
+pub fn record<T>(f: impl FnOnce() -> T) -> (T, Described) {
+    Recorder::new().record(f)
+}
+
+/// Run a future, and return what it does along with what it described.
+///
+/// This is [`record`] for a future. Any async runtime will do.
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::testing::{self, Outcome};
+///
+/// async fn fetches() {
+///     let (result, described) = testing::record_async(async {
+///         fanfare::step_async("fetching", async { std::io::Result::Ok(()) }).await
+///     })
+///     .await;
+///
+///     assert!(result.is_ok());
+///     assert_eq!(described.task("fetching").outcome(), Outcome::Ok);
+/// }
+/// ```
+pub async fn record_async<F>(future: F) -> (F::Output, Described)
+where
+    F: Future,
+{
+    Recorder::new().record_async(future).await
+}
+
+/// Records what is described, for an application which knows something about its
+/// errors.
+///
+/// Without that, [`record`] and [`record_async`] are all that is needed.
+///
+/// # Examples
+///
+/// ```
+/// use std::io;
+///
+/// use fanfare::Errors;
+/// use fanfare::testing::Recorder;
+///
+/// let errors = Errors::new().on(|_: &io::Error, report| report.hint("try again"));
+///
+/// let (_, described) = Recorder::new()
+///     .errors(errors)
+///     .record(|| fanfare::step("fetching", || Err::<(), _>(io::Error::other("offline"))));
+///
+/// assert_eq!(described.task("fetching").hints(), ["try again"]);
+/// ```
+#[derive(Default)]
+pub struct Recorder {
+    errors: Option<Errors>,
+}
+
+impl Recorder {
+    /// Construct a recorder which knows nothing about any error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::Recorder;
+    ///
+    /// let (_, described) = Recorder::new().record(|| fanfare::hint("try again"));
+    /// assert_eq!(described.hints(), ["try again"]);
+    /// ```
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Use what the application knows about its errors, which is where hints
+    /// come from.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Errors;
+    /// use fanfare::testing::Recorder;
+    ///
+    /// let recorder = Recorder::new().errors(Errors::new());
+    /// # drop(recorder);
+    /// ```
+    pub fn errors(mut self, errors: Errors) -> Self {
+        self.errors = Some(errors);
+        self
+    }
+
+    /// Run `f`, as [`record`] does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::Recorder;
+    ///
+    /// let (_, described) = Recorder::new().record(|| fanfare::skip("signing", "no key"));
+    /// assert_eq!(described.tasks().len(), 1);
+    /// ```
+    pub fn record<T>(self, f: impl FnOnce() -> T) -> (T, Described) {
+        let sink = Arc::new(self.into_sink());
+
+        let value = {
+            let _entered = Current::new(sink.clone(), None).enter();
+            dispatcher::with_default(dispatch(), f)
+        };
+
+        (value, sink.finish())
+    }
+
+    /// Run a future, as [`record_async`] does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::Recorder;
+    ///
+    /// async fn skips() {
+    ///     let (_, described) = Recorder::new()
+    ///         .record_async(async { fanfare::skip("signing", "no key") })
+    ///         .await;
+    ///
+    ///     assert_eq!(described.tasks().len(), 1);
+    /// }
+    /// ```
+    pub async fn record_async<F>(self, future: F) -> (F::Output, Described)
+    where
+        F: Future,
+    {
+        let sink = Arc::new(self.into_sink());
+
+        let future = {
+            let _entered = Current::new(sink.clone(), None).enter();
+            inherit_async(future)
+        };
+
+        let mut future = pin!(future);
+
+        let value =
+            future::poll_fn(|cx| dispatcher::with_default(dispatch(), || future.as_mut().poll(cx)))
+                .await;
+
+        (value, sink.finish())
+    }
+
+    fn into_sink(self) -> Recording {
+        Recording {
+            record: Mutex::new(Some(Record::default())),
+            errors: self.errors,
+        }
+    }
+}
+
+impl fmt::Debug for Recorder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Recorder").finish_non_exhaustive()
+    }
+}
+
+/// Where events go while something is recorded. One is enough for every
+/// recording, since the layer sends them to what is current.
+fn dispatch() -> &'static Dispatch {
+    // NB: There are two since `tracing` remembers for each place which logs
+    // whether anybody is interested. As long as there is a single dispatcher, it
+    // only asks that of the thread which gets there first. If that thread isn't
+    // recording, the event would then be lost to those which are.
+    static DISPATCH: LazyLock<[Dispatch; 2]> = LazyLock::new(|| {
+        [(); 2].map(|()| Dispatch::new(Registry::default().with(LogLayer::new())))
+    });
+
+    let [dispatch, _] = &*DISPATCH;
+    dispatch
+}
+
+struct Recording {
+    /// `None` once it is over.
+    record: Mutex<Option<Record>>,
+    errors: Option<Errors>,
+}
+
+impl Recording {
+    fn finish(&self) -> Described {
+        let record = mem::take(&mut *self.record.lock().unwrap_or_else(PoisonError::into_inner));
+        Described::new(record.unwrap_or_default().finish(Duration::ZERO))
+    }
+}
+
+impl Sink for Recording {
+    fn send(&self, change: Change) {
+        let mut record = self.record.lock().unwrap_or_else(PoisonError::into_inner);
+
+        if let Some(record) = &mut *record {
+            // How long things take is not recorded, so no time ever passes.
+            record.apply(change, Duration::ZERO);
+        }
+    }
+
+    fn errors(&self) -> Option<&Errors> {
+        self.errors.as_ref()
+    }
+}
+
+/// Everything which was described while something was recorded.
+///
+/// Two of these are equal if the same was described in the same order. How long
+/// it took makes no difference.
+///
+/// This is displayed as text which is meant to be read, and which can change at
+/// any time. A test should not compare it.
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::testing::{self, Outcome};
+///
+/// let publish = || fanfare::skip("publishing", "not public");
+///
+/// let (_, described) = testing::record(publish);
+/// let (_, again) = testing::record(publish);
+///
+/// assert_eq!(described.task("publishing").outcome(), Outcome::Skipped("not public"));
+/// assert_eq!(described, again);
+/// ```
+#[derive(Clone, PartialEq)]
+pub struct Described {
+    groups: Vec<GroupData>,
+    nodes: Vec<NodeData>,
+    outside: Vec<Feedback>,
+    logs: Vec<LogData>,
+}
+
+// These refer to each other by index, since no two recordings have the same
+// ids.
+
+#[derive(Clone, PartialEq)]
+struct GroupData {
+    name: String,
+    total: Option<u64>,
+}
+
+#[derive(Clone, PartialEq)]
+struct NodeData {
+    group: Option<usize>,
+    /// `None` for a task.
+    parent: Option<usize>,
+    name: String,
+    outcome: model::Outcome,
+    only_skipped: bool,
+    activity: Option<String>,
+    progress: Option<Progress>,
+    output: Vec<u8>,
+    warnings: Vec<String>,
+    hints: Vec<String>,
+    result: Option<String>,
+}
+
+impl NodeData {
+    fn failure(&self) -> Option<&Failure> {
+        match &self.outcome {
+            model::Outcome::Failed(failure) => failure.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn hints(&self) -> impl Iterator<Item = &str> {
+        let failure = self.failure().into_iter().flat_map(|f| &f.hints);
+        self.hints.iter().chain(failure).map(String::as_str)
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct LogData {
+    node: Option<usize>,
+    event: LogEvent,
+}
+
+impl Described {
+    fn new(described: record::Described) -> Self {
+        let groups = described.groups.iter().zip(0..);
+        let groups: HashMap<_, usize> = groups.map(|(g, n)| (g.group.id, n)).collect();
+
+        let nodes = described.nodes.iter().zip(0..);
+        let nodes: HashMap<_, usize> = nodes.map(|(node, n)| (node.node.id, n)).collect();
+
+        Self {
+            groups: described
+                .groups
+                .into_iter()
+                .map(|g| GroupData {
+                    name: g.group.name,
+                    total: g.group.total,
+                })
+                .collect(),
+            nodes: described
+                .nodes
+                .into_iter()
+                .map(|ended| {
+                    let node = ended.node;
+
+                    NodeData {
+                        group: groups.get(&node.group).copied(),
+                        parent: node.parent.and_then(|id| nodes.get(&id).copied()),
+                        name: node.name().to_owned(),
+                        outcome: ended.outcome,
+                        only_skipped: node.only_skipped(),
+                        activity: node.activity,
+                        progress: node.progress,
+                        output: node.output,
+                        warnings: node.warnings,
+                        hints: node.hints,
+                        result: node.result,
+                    }
+                })
+                .collect(),
+            outside: described.outside,
+            logs: described
+                .logs
+                .into_iter()
+                .map(|(node, event)| LogData {
+                    node: node.and_then(|id| nodes.get(&id).copied()),
+                    event,
+                })
+                .collect(),
+        }
+    }
+
+    /// Every group, in the order they were started.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Group, testing};
+    ///
+    /// let (_, described) = testing::record(|| drop(Group::start("upgrade", 12)));
+    /// assert_eq!(described.groups()[0].name(), "upgrade");
+    /// ```
+    pub fn groups(&self) -> Vec<DescribedGroup<'_>> {
+        let groups = self.groups.iter().zip(0..);
+
+        groups
+            .map(|(data, index)| DescribedGroup {
+                all: self,
+                index,
+                data,
+            })
+            .collect()
+    }
+
+    /// The group called `name`.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless there is exactly one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Group, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     let group = Group::start("upgrade", 1);
+    ///     group.task("kick").ok();
+    /// });
+    ///
+    /// assert_eq!(described.group("upgrade").tasks().len(), 1);
+    /// ```
+    #[track_caller]
+    pub fn group(&self, name: impl fmt::Display) -> DescribedGroup<'_> {
+        let name = text(name);
+        let mut groups = self.groups();
+        groups.retain(|g| g.name() == name);
+        self.only(groups, format_args!("group `{name}`"))
+    }
+
+    /// The tasks of every group, in the order they were started.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     fanfare::skip("signing", "no key");
+    ///     fanfare::skip("publishing", "not public");
+    /// });
+    ///
+    /// assert_eq!(described.tasks()[1].name(), "publishing");
+    /// ```
+    pub fn tasks(&self) -> Vec<DescribedNode<'_>> {
+        self.nodes_where(|data| data.parent.is_none())
+    }
+
+    /// The task called `name`, in any group.
+    ///
+    /// A step which was run outside of a task is a task of its own.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless there is exactly one. Use [`DescribedGroup::task`] if
+    /// several groups have a task with that name.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::{self, Outcome};
+    ///
+    /// let (_, described) = testing::record(|| fanfare::skip("signing", "no key"));
+    /// assert_eq!(described.task("signing").outcome(), Outcome::Skipped("no key"));
+    /// ```
+    #[track_caller]
+    pub fn task(&self, name: impl fmt::Display) -> DescribedNode<'_> {
+        let name = text(name);
+        let mut tasks = self.tasks();
+        tasks.retain(|t| t.name() == name);
+        self.only(tasks, format_args!("task `{name}`"))
+    }
+
+    /// Every warning given with [`warning`](crate::warning()), no matter where.
+    ///
+    /// Those of tasks and steps come first, in the order these were started.
+    /// Warnings which were logged are in [`Described::logs`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     fanfare::warning("no license file");
+    /// });
+    ///
+    /// assert_eq!(described.warnings(), ["no license file"]);
+    /// ```
+    pub fn warnings(&self) -> Vec<&str> {
+        let nodes = self.nodes.iter().flat_map(|n| &n.warnings);
+
+        let outside = self.outside.iter().filter_map(|feedback| match feedback {
+            Feedback::Warning(warning) => Some(warning),
+            _ => None,
+        });
+
+        nodes.chain(outside).map(String::as_str).collect()
+    }
+
+    /// Every hint, no matter where, in the same order as
+    /// [`Described::warnings`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|| fanfare::hint("run `cargo login` first"));
+    /// assert_eq!(described.hints(), ["run `cargo login` first"]);
+    /// ```
+    pub fn hints(&self) -> Vec<&str> {
+        let nodes = self.nodes.iter().flat_map(NodeData::hints);
+
+        let outside = self.outside.iter().filter_map(|feedback| match feedback {
+            Feedback::Hint(hint) => Some(hint.as_str()),
+            _ => None,
+        });
+
+        nodes.chain(outside).collect()
+    }
+
+    /// Every log event, no matter where, in the order they were logged.
+    ///
+    /// See the [module](self#log-events) for which ones are seen.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|| tracing::info!("updated"));
+    /// assert_eq!(described.logs()[0].message(), "updated");
+    /// ```
+    pub fn logs(&self) -> Vec<DescribedLog<'_>> {
+        self.logs_where(|_| true)
+    }
+
+    fn nodes_where(&self, f: impl Fn(&NodeData) -> bool) -> Vec<DescribedNode<'_>> {
+        let nodes = self.nodes.iter().zip(0..).filter(|(data, _)| f(data));
+
+        nodes
+            .map(|(data, index)| DescribedNode {
+                all: self,
+                index,
+                data,
+            })
+            .collect()
+    }
+
+    fn logs_where(&self, f: impl Fn(Option<usize>) -> bool) -> Vec<DescribedLog<'_>> {
+        let logs = self.logs.iter().filter(|log| f(log.node));
+        logs.map(|log| DescribedLog { event: &log.event }).collect()
+    }
+
+    /// The only one of `found`, which is everything that matches `what`.
+    #[track_caller]
+    #[allow(clippy::panic, reason = "this is how a test fails")]
+    fn only<T>(&self, found: Vec<T>, what: fmt::Arguments<'_>) -> T {
+        let count = found.len();
+        let mut found = found.into_iter();
+
+        match (found.next(), count) {
+            (Some(found), 1) => found,
+            (None, _) => panic!("there is no {what} in what was described:\n\n{self}"),
+            _ => panic!("there are {count} of {what} in what was described:\n\n{self}"),
+        }
+    }
+}
+
+impl fmt::Display for Described {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let logs = self.logs_where(|node| node.is_none());
+
+        if self.groups.is_empty() && self.outside.is_empty() && logs.is_empty() {
+            return f.write_str("nothing\n");
+        }
+
+        for group in self.groups() {
+            write!(f, "{group}")?;
+        }
+
+        if self.outside.is_empty() && logs.is_empty() {
+            return Ok(());
+        }
+
+        f.write_str("outside of any task\n")?;
+
+        for feedback in &self.outside {
+            match feedback {
+                Feedback::Activity(activity) => entry(f, "  ", "activity", activity)?,
+                Feedback::Progress(progress) => {
+                    entry(f, "  ", "progress", &progress_text(progress))?;
+                }
+                Feedback::Output(output) => {
+                    entry(f, "  ", "output", &String::from_utf8_lossy(output))?;
+                }
+                Feedback::Warning(warning) => entry(f, "  ", "warning", warning)?,
+                Feedback::Hint(hint) => entry(f, "  ", "hint", hint)?,
+                Feedback::Result(result) => entry(f, "  ", "result", result)?,
+            }
+        }
+
+        for log in logs {
+            entry(f, "  ", "log", &text(log))?;
+        }
+
+        Ok(())
+    }
+}
+
+/// A group which was described, see [`Described::group`].
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::testing::{self, Outcome};
+/// use fanfare::Group;
+///
+/// let (_, described) = testing::record(|| {
+///     let group = Group::start("upgrade", 2);
+///     group.task("kick").ok();
+/// });
+///
+/// let group = described.group("upgrade");
+/// assert_eq!(group.total(), Some(2));
+/// assert_eq!(group.task("kick").outcome(), Outcome::Ok);
+/// ```
+#[derive(Clone, Copy)]
+pub struct DescribedGroup<'a> {
+    all: &'a Described,
+    index: usize,
+    data: &'a GroupData,
+}
+
+impl<'a> DescribedGroup<'a> {
+    /// What it was called.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Group, testing};
+    ///
+    /// let (_, described) = testing::record(|| drop(Group::start("upgrade", None)));
+    /// assert_eq!(described.groups()[0].name(), "upgrade");
+    /// ```
+    pub fn name(&self) -> &'a str {
+        &self.data.name
+    }
+
+    /// How many tasks it was said to have, which can differ from how many were
+    /// started.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Group, testing};
+    ///
+    /// let (_, described) = testing::record(|| drop(Group::start("upgrade", 12)));
+    /// assert_eq!(described.group("upgrade").total(), Some(12));
+    /// ```
+    pub fn total(&self) -> Option<u64> {
+        self.data.total
+    }
+
+    /// Its tasks, in the order they were started.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Group, testing};
+    ///
+    /// let (_, described) = testing::record(|| drop(Group::start("upgrade", 12)));
+    /// assert!(described.group("upgrade").tasks().is_empty());
+    /// ```
+    pub fn tasks(&self) -> Vec<DescribedNode<'a>> {
+        let index = Some(self.index);
+
+        self.all
+            .nodes_where(|data| data.parent.is_none() && data.group == index)
+    }
+
+    /// Its task called `name`.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless there is exactly one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::{self, Outcome};
+    /// use fanfare::Group;
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     for name in ["test", "clippy"] {
+    ///         let group = Group::start(name, 1);
+    ///         group.task("kick").ok();
+    ///     }
+    /// });
+    ///
+    /// let task = described.group("clippy").task("kick");
+    /// assert_eq!(task.outcome(), Outcome::Ok);
+    /// ```
+    #[track_caller]
+    pub fn task(&self, name: impl fmt::Display) -> DescribedNode<'a> {
+        let name = text(name);
+        let mut tasks = self.tasks();
+        tasks.retain(|t| t.name() == name);
+
+        self.all.only(
+            tasks,
+            format_args!("task `{name}` of group `{}`", self.name()),
+        )
+    }
+}
+
+impl fmt::Display for DescribedGroup<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("group ")?;
+        line(f, self.name())?;
+
+        if let Some(total) = self.total() {
+            write!(f, " (of {total})")?;
+        }
+
+        f.write_char('\n')?;
+
+        for task in self.tasks() {
+            task.write(f, "  ")?;
+        }
+
+        Ok(())
+    }
+}
+
+/// A task or step which was described, see [`Described::task`] and
+/// [`DescribedNode::step`].
+///
+/// What was said about a step is not repeated for what it is a part of.
+///
+/// # Examples
+///
+/// ```
+/// use std::io;
+///
+/// use fanfare::testing::{self, Outcome};
+///
+/// let (_, described) = testing::record(|| {
+///     fanfare::step("upgrading", || {
+///         fanfare::step("fetching", || {
+///             fanfare::result("3 crates");
+///             io::Result::Ok(())
+///         })?;
+///
+///         Err::<(), _>(io::Error::other("out of paper"))
+///     })
+/// });
+///
+/// let task = described.task("upgrading");
+/// assert_eq!(task.outcome(), Outcome::Failed);
+/// assert_eq!(task.error(), Some("out of paper"));
+/// assert_eq!(task.result(), None);
+/// assert_eq!(task.step("fetching").result(), Some("3 crates"));
+/// ```
+#[derive(Clone, Copy)]
+pub struct DescribedNode<'a> {
+    all: &'a Described,
+    index: usize,
+    data: &'a NodeData,
+}
+
+impl<'a> DescribedNode<'a> {
+    /// What it was called.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|| fanfare::skip("signing", "no key"));
+    /// assert_eq!(described.tasks()[0].name(), "signing");
+    /// ```
+    pub fn name(&self) -> &'a str {
+        &self.data.name
+    }
+
+    /// How it ended.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::{self, Outcome};
+    ///
+    /// let (_, described) = testing::record(|| fanfare::skip("signing", "no key"));
+    /// assert_eq!(described.task("signing").outcome(), Outcome::Skipped("no key"));
+    /// ```
+    pub fn outcome(&self) -> Outcome<'a> {
+        match &self.data.outcome {
+            model::Outcome::Ok => Outcome::Ok,
+            model::Outcome::Failed(..) => Outcome::Failed,
+            model::Outcome::Skipped { reason } => Outcome::Skipped(reason),
+            model::Outcome::Cancelled => Outcome::Cancelled,
+        }
+    }
+
+    /// Whether it did nothing, since it had steps and all of them were skipped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use fanfare::testing::{self, Outcome};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     fanfare::step("kick", || {
+    ///         fanfare::skip("publishing", "not public");
+    ///         io::Result::Ok(())
+    ///     })
+    /// });
+    ///
+    /// assert_eq!(described.task("kick").outcome(), Outcome::Ok);
+    /// assert!(described.task("kick").only_skipped());
+    /// ```
+    pub fn only_skipped(&self) -> bool {
+        self.data.only_skipped
+    }
+
+    /// The message of the error it failed with.
+    ///
+    /// This is `None` if it didn't fail, or if it did without saying why, as
+    /// with [`Step::fail`](crate::Step::fail) or an error which was [already
+    /// shown](crate::Report::already_shown).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     fanfare::step("printing", || Err::<(), _>(io::Error::other("out of paper")))
+    /// });
+    ///
+    /// assert_eq!(described.task("printing").error(), Some("out of paper"));
+    /// ```
+    pub fn error(&self) -> Option<&'a str> {
+        Some(&self.data.failure()?.message)
+    }
+
+    /// The causes of the error it failed with, outermost first.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use anyhow::anyhow;
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     let error = anyhow!("out of paper").context("Printing report");
+    ///     fanfare::step("printing", || Err::<(), _>(error))
+    /// });
+    ///
+    /// assert_eq!(described.task("printing").causes(), ["out of paper"]);
+    /// ```
+    pub fn causes(&self) -> Vec<&'a str> {
+        let causes = self.data.failure().into_iter().flat_map(|f| &f.causes);
+        causes.map(String::as_str).collect()
+    }
+
+    /// What came out of it, the last time it was said.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     fanfare::step("formatting", || {
+    ///         fanfare::result("3 files changed");
+    ///         io::Result::Ok(())
+    ///     })
+    /// });
+    ///
+    /// assert_eq!(described.task("formatting").result(), Some("3 files changed"));
+    /// ```
+    pub fn result(&self) -> Option<&'a str> {
+        self.data.result.as_deref()
+    }
+
+    /// The warnings given in it, in order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     fanfare::step("checking", || {
+    ///         fanfare::warning("no license file");
+    ///         io::Result::Ok(())
+    ///     })
+    /// });
+    ///
+    /// assert_eq!(described.task("checking").warnings(), ["no license file"]);
+    /// ```
+    pub fn warnings(&self) -> Vec<&'a str> {
+        self.data.warnings.iter().map(String::as_str).collect()
+    }
+
+    /// The hints given in it, followed by those about the error it failed with.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Step, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     let step = Step::start("publishing");
+    ///     step.hint("run `cargo login` first");
+    ///     step.fail();
+    /// });
+    ///
+    /// assert_eq!(described.task("publishing").hints(), ["run `cargo login` first"]);
+    /// ```
+    pub fn hints(&self) -> Vec<&'a str> {
+        self.data.hints().collect()
+    }
+
+    /// What it was on the last time it was said.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Step, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     let step = Step::start("compiling");
+    ///     step.activity("lib.rs");
+    ///     step.activity("main.rs");
+    ///     step.ok();
+    /// });
+    ///
+    /// assert_eq!(described.task("compiling").activity(), Some("main.rs"));
+    /// ```
+    pub fn activity(&self) -> Option<&'a str> {
+        self.data.activity.as_deref()
+    }
+
+    /// How many items or bytes were done and out of how many, the last time it
+    /// was said.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Step, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     let step = Step::start("copying");
+    ///     step.progress(1, 2);
+    ///     step.progress(2, 2);
+    ///     step.ok();
+    /// });
+    ///
+    /// assert_eq!(described.task("copying").progress(), Some((2, Some(2))));
+    /// ```
+    pub fn progress(&self) -> Option<(u64, Option<u64>)> {
+        let progress = self.data.progress?;
+        Some((progress.done, progress.total))
+    }
+
+    /// Everything programs printed in it, as it was passed on.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Step, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     let step = Step::start("testing");
+    ///     step.output("running 3 tests\n");
+    ///     step.ok();
+    /// });
+    ///
+    /// assert_eq!(described.task("testing").output(), b"running 3 tests\n");
+    /// ```
+    pub fn output(&self) -> &'a [u8] {
+        &self.data.output
+    }
+
+    /// What was logged in it, in order.
+    ///
+    /// See the [module](self#log-events) for which events are seen.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     fanfare::step("updating", || {
+    ///         tracing::info!("updated");
+    ///         io::Result::Ok(())
+    ///     })
+    /// });
+    ///
+    /// assert_eq!(described.task("updating").logs()[0].message(), "updated");
+    /// ```
+    pub fn logs(&self) -> Vec<DescribedLog<'a>> {
+        let index = Some(self.index);
+        self.all.logs_where(|node| node == index)
+    }
+
+    /// The steps right below it, in the order they were started.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|| fanfare::skip("signing", "no key"));
+    /// assert!(described.task("signing").steps().is_empty());
+    /// ```
+    pub fn steps(&self) -> Vec<DescribedNode<'a>> {
+        let index = Some(self.index);
+        self.all.nodes_where(|data| data.parent == index)
+    }
+
+    /// The step right below it called `name`.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless there is exactly one. Use [`DescribedNode::steps`] for
+    /// steps with the same name, such as when something is tried again.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::{self, Outcome};
+    /// use fanfare::Group;
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     let group = Group::start("ci", 1);
+    ///     let task = group.task("repos/a");
+    ///     task.step("cargo build").step("linking").ok();
+    ///     task.ok();
+    /// });
+    ///
+    /// let step = described.task("repos/a").step("cargo build");
+    /// assert_eq!(step.outcome(), Outcome::Cancelled);
+    /// assert_eq!(step.step("linking").outcome(), Outcome::Ok);
+    /// ```
+    #[track_caller]
+    pub fn step(&self, name: impl fmt::Display) -> DescribedNode<'a> {
+        let name = text(name);
+        let mut steps = self.steps();
+        steps.retain(|s| s.name() == name);
+
+        self.all.only(
+            steps,
+            format_args!("step `{name}` of {} `{}`", self.kind(), self.name()),
+        )
+    }
+
+    fn kind(&self) -> &'static str {
+        match self.data.parent {
+            Some(..) => "step",
+            None => "task",
+        }
+    }
+
+    fn write(&self, f: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {
+        write!(f, "{indent}{} ", self.kind())?;
+        line(f, self.name())?;
+
+        match self.outcome() {
+            Outcome::Ok => f.write_str(": ok\n")?,
+            Outcome::Failed => f.write_str(": failed\n")?,
+            Outcome::Cancelled => f.write_str(": cancelled\n")?,
+            Outcome::Skipped(reason) => {
+                f.write_str(": skipped, ")?;
+                line(f, reason)?;
+                f.write_char('\n')?;
+            }
+        }
+
+        let indent = &format!("{indent}  ");
+
+        if let Some(error) = self.error() {
+            entry(f, indent, "error", error)?;
+        }
+
+        for cause in self.causes() {
+            entry(f, indent, "cause", cause)?;
+        }
+
+        if let Some(result) = self.result() {
+            entry(f, indent, "result", result)?;
+        }
+
+        for warning in self.warnings() {
+            entry(f, indent, "warning", warning)?;
+        }
+
+        for hint in self.hints() {
+            entry(f, indent, "hint", hint)?;
+        }
+
+        if let Some(activity) = self.activity() {
+            entry(f, indent, "activity", activity)?;
+        }
+
+        if let Some(progress) = &self.data.progress {
+            entry(f, indent, "progress", &progress_text(progress))?;
+        }
+
+        if !self.output().is_empty() {
+            entry(f, indent, "output", &String::from_utf8_lossy(self.output()))?;
+        }
+
+        for log in self.logs() {
+            entry(f, indent, "log", &text(log))?;
+        }
+
+        for step in self.steps() {
+            step.write(f, indent)?;
+        }
+
+        Ok(())
+    }
+}
+
+impl fmt::Display for DescribedNode<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(f, "")
+    }
+}
+
+/// How a task or step ended, see [`DescribedNode::outcome`].
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::testing::{self, Outcome};
+///
+/// let (_, described) = testing::record(|| fanfare::skip("signing", "no key"));
+///
+/// let Outcome::Skipped(reason) = described.task("signing").outcome() else {
+///     panic!("it was signed: {described}");
+/// };
+///
+/// assert!(reason.contains("key"));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome<'a> {
+    /// It went well.
+    Ok,
+    /// It failed, see [`DescribedNode::error`] for why.
+    Failed,
+    /// It was not run, for this reason.
+    Skipped(&'a str),
+    /// It was stopped before it was done.
+    Cancelled,
+}
+
+/// A log event, see [`Described::logs`].
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::testing;
+/// use tracing::Level;
+///
+/// let (_, described) = testing::record(|| {
+///     tracing::warn!(target: "app::index", crates = 3, "index is old");
+/// });
+///
+/// let log = described.logs()[0];
+/// assert_eq!(log.level(), Level::WARN);
+/// assert_eq!(log.target(), "app::index");
+/// assert_eq!(log.message(), "index is old");
+/// assert_eq!(log.field("crates"), Some("3"));
+/// ```
+#[derive(Clone, Copy)]
+pub struct DescribedLog<'a> {
+    event: &'a LogEvent,
+}
+
+impl<'a> DescribedLog<'a> {
+    /// How important it is.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    /// use tracing::Level;
+    ///
+    /// let (_, described) = testing::record(|| tracing::debug!("updated"));
+    /// assert_eq!(described.logs()[0].level(), Level::DEBUG);
+    /// ```
+    pub fn level(&self) -> tracing_core::Level {
+        match self.event.level {
+            Level::Trace => tracing_core::Level::TRACE,
+            Level::Debug => tracing_core::Level::DEBUG,
+            Level::Info => tracing_core::Level::INFO,
+            Level::Warn => tracing_core::Level::WARN,
+            Level::Error => tracing_core::Level::ERROR,
+        }
+    }
+
+    /// Where it comes from, which is the path of a module unless it says
+    /// otherwise.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|| tracing::info!(target: "app", "updated"));
+    /// assert_eq!(described.logs()[0].target(), "app");
+    /// ```
+    pub fn target(&self) -> &'a str {
+        &self.event.target
+    }
+
+    /// Its message, which is empty if it only has fields.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|| tracing::info!("updated {}", "index"));
+    /// assert_eq!(described.logs()[0].message(), "updated index");
+    /// ```
+    pub fn message(&self) -> &'a str {
+        &self.event.message
+    }
+
+    /// The value of one of its fields, as text. Those of the spans it happened
+    /// in are not included.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|| tracing::info!(files = 3, "updated"));
+    /// assert_eq!(described.logs()[0].field("files"), Some("3"));
+    /// assert_eq!(described.logs()[0].field("crates"), None);
+    /// ```
+    pub fn field(&self, name: &str) -> Option<&'a str> {
+        let field = self.event.fields.iter().find(|f| f.name == name)?;
+        Some(&field.value)
+    }
+
+    /// The names of the spans it happened in, outermost first.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     tracing::info_span!("request").in_scope(|| tracing::info!("sent"));
+    /// });
+    ///
+    /// assert_eq!(described.logs()[0].spans(), ["request"]);
+    /// ```
+    pub fn spans(&self) -> Vec<&'a str> {
+        self.event.spans.iter().map(|s| s.name.as_str()).collect()
+    }
+}
+
+impl fmt::Display for DescribedLog<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}:", self.level(), self.target())?;
+
+        if !self.message().is_empty() {
+            write!(f, " {}", self.message())?;
+        }
+
+        for field in &self.event.fields {
+            write!(f, " {}={}", field.name, field.value)?;
+        }
+
+        for span in self.event.spans.iter().rev() {
+            write!(f, " in {}", span.name)?;
+
+            for field in &span.fields {
+                write!(f, " {}={}", field.name, field.value)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// `unwrap` and `assert_eq!` use this, where it is read by somebody as well.
+macro_rules! debug_as_display {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl fmt::Debug for $ty {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    fmt::Display::fmt(self, f)
+                }
+            }
+        )*
+    };
+}
+
+debug_as_display!(
+    Described,
+    DescribedGroup<'_>,
+    DescribedNode<'_>,
+    DescribedLog<'_>,
+);
+
+/// Write `value` with its label, below it if it has several lines.
+fn entry(f: &mut fmt::Formatter<'_>, indent: &str, label: &str, value: &str) -> fmt::Result {
+    write!(f, "{indent}{label}:")?;
+
+    let mut lines = value.lines();
+
+    if let (Some(first), None) = (lines.next(), lines.next()) {
+        f.write_char(' ')?;
+        line(f, first)?;
+        return f.write_char('\n');
+    }
+
+    f.write_char('\n')?;
+
+    for value in value.lines() {
+        write!(f, "{indent}  ")?;
+        line(f, value)?;
+        f.write_char('\n')?;
+    }
+
+    Ok(())
+}
+
+/// Write text so that it stays on its line, and so that escape sequences can be
+/// read rather than being followed by a terminal.
+fn line(f: &mut fmt::Formatter<'_>, value: &str) -> fmt::Result {
+    for c in value.chars() {
+        if c.is_control() && c != '\t' {
+            write!(f, "{}", c.escape_default())?;
+        } else {
+            f.write_char(c)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn progress_text(progress: &Progress) -> String {
+    let unit = match progress.unit {
+        model::Unit::Items => "items",
+        model::Unit::Bytes => "bytes",
+    };
+
+    match progress.total {
+        Some(total) => format!("{} of {total} {unit}", progress.done),
+        None => format!("{} {unit}", progress.done),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::pin::Pin;
+    use std::sync::Barrier;
+    use std::task::{Context, Poll, Waker};
+    use std::thread;
+
+    use tracing::{info, info_span, trace};
+
+    use super::*;
+    use crate::{Group, Step};
+
+    fn panic_of(f: impl FnOnce()) -> String {
+        let panic = catch_unwind(AssertUnwindSafe(f)).unwrap_err();
+        panic.downcast_ref::<String>().unwrap().clone()
+    }
+
+    fn upgrade() {
+        let group = Group::start("upgrade", 3);
+
+        let task = group.task("repos/a");
+        task.step("cargo build").skip("nothing changed");
+        task.ok();
+
+        let task = group.task("repos/b");
+        let step = task.step("cargo build");
+        step.output("\x1b[31merror\x1b[0m: no\nfailed\n");
+        step.progress(1, 2);
+        step.warning("old\nindex");
+        step.scope(|| info_span!("request", id = 7).in_scope(|| info!(target: "app", n = 1, "hi")));
+        step.hint("try again");
+        step.fail_with(&io::Error::other("exit code 1"));
+        drop(task);
+
+        crate::warning("no license file");
+    }
+
+    #[test]
+    fn failure_shows_everything() {
+        let (_, described) = record(upgrade);
+
+        let panic = panic_of(|| {
+            described.task("repos/a").step("cargo test");
+        });
+
+        let expected = "\
+there is no step `cargo test` of task `repos/a` in what was described:
+
+group upgrade (of 3)
+  task repos/a: ok
+    step cargo build: skipped, nothing changed
+  task repos/b: cancelled
+    step cargo build: failed
+      error: exit code 1
+      warning:
+        old
+        index
+      hint: try again
+      progress: 1 of 2 items
+      output:
+        \\u{1b}[31merror\\u{1b}[0m: no
+        failed
+      log: INFO app: hi n=1 in request id=7
+outside of any task
+  warning: no license file
+";
+
+        assert_eq!(panic, expected);
+    }
+
+    #[test]
+    fn nothing_was_described() {
+        let ((), described) = record(|| {});
+
+        let panic = panic_of(|| {
+            described.group("upgrade");
+        });
+
+        assert_eq!(
+            panic,
+            "there is no group `upgrade` in what was described:\n\nnothing\n"
+        );
+    }
+
+    #[test]
+    fn same_name_is_ambiguous() {
+        let (_, described) = record(|| {
+            let step = Step::start("fetching");
+            step.step("try").fail();
+            step.step("try").ok();
+            step.ok();
+        });
+
+        let task = described.task("fetching");
+
+        let panic = panic_of(|| {
+            task.step("try");
+        });
+
+        assert!(panic.starts_with("there are 2 of step `try` of task `fetching`"));
+
+        let outcomes = task.steps().iter().map(|s| s.outcome()).collect::<Vec<_>>();
+        assert_eq!(outcomes, [Outcome::Failed, Outcome::Ok]);
+    }
+
+    #[test]
+    fn time_and_ids_do_not_matter() {
+        let took = |millis| {
+            let step = Step::start("fetching").took(Duration::from_millis(millis));
+            step.ok();
+        };
+
+        assert_eq!(record(|| took(1)).1, record(|| took(2)).1);
+        assert_ne!(record(|| took(1)).1, record(|| {}).1);
+    }
+
+    #[test]
+    fn warnings_and_hints_are_from_everywhere() {
+        let (_, described) = record(upgrade);
+        assert_eq!(described.warnings(), ["old\nindex", "no license file"]);
+        assert_eq!(described.hints(), ["try again"]);
+        assert!(described.task("repos/b").warnings().is_empty());
+    }
+
+    #[test]
+    fn tests_are_apart() {
+        let barrier = Barrier::new(2);
+
+        let run = |name: &'static str| {
+            let (_, described) = record(|| {
+                let step = Step::start(name);
+                barrier.wait();
+                step.scope(|| info!("{name}"));
+                barrier.wait();
+                step.ok();
+            });
+
+            assert_eq!(described.tasks().len(), 1);
+            assert_eq!(described.logs().len(), 1);
+            assert_eq!(described.task(name).logs()[0].message(), name);
+        };
+
+        thread::scope(|scope| {
+            scope.spawn(|| run("one"));
+            scope.spawn(|| run("two"));
+        });
+    }
+
+    /// The first thread to get to an event decides whether it is of interest, if
+    /// `tracing` knows of a single dispatcher.
+    #[test]
+    fn event_first_logged_elsewhere() {
+        fn log() {
+            trace!("shared");
+        }
+
+        let (_, described) = record(|| {
+            thread::spawn(log).join().unwrap();
+            log();
+        });
+
+        assert_eq!(described.logs().len(), 1);
+    }
+
+    #[test]
+    fn threads_take_part() {
+        let (handle, described) = record(|| {
+            let step = Step::start("copying");
+
+            step.scope(|| {
+                thread::spawn(crate::inherit(|| {
+                    crate::warning("from a thread");
+                    info!("not seen");
+                }))
+                .join()
+                .unwrap();
+            });
+
+            // Passing on the dispatcher is what makes events seen.
+            let dispatch = dispatcher::get_default(Clone::clone);
+
+            step.scope(|| {
+                thread::spawn(crate::inherit(move || {
+                    dispatcher::with_default(&dispatch, || info!("seen"));
+                }))
+                .join()
+                .unwrap();
+            });
+
+            step
+        });
+
+        // It outlives the recording.
+        handle.warning("too late");
+        handle.ok();
+
+        let task = described.task("copying");
+        assert_eq!(task.outcome(), Outcome::Cancelled);
+        assert_eq!(task.warnings(), ["from a thread"]);
+        assert_eq!(task.logs().len(), 1);
+        assert_eq!(task.logs()[0].message(), "seen");
+    }
+
+    #[test]
+    fn futures_are_apart() {
+        async fn run(name: &str) -> (io::Result<()>, Described) {
+            record_async(crate::step_async(name, async {
+                let mut paused = false;
+
+                future::poll_fn(|_| {
+                    if mem::replace(&mut paused, true) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+
+                info!("{name}");
+                crate::result(name);
+                Ok(())
+            }))
+            .await
+        }
+
+        fn poll<F>(future: Pin<&mut F>) -> Poll<F::Output>
+        where
+            F: Future,
+        {
+            future.poll(&mut Context::from_waker(Waker::noop()))
+        }
+
+        let mut one = pin!(run("one"));
+        let mut two = pin!(run("two"));
+        assert!(poll(one.as_mut()).is_pending());
+        assert!(poll(two.as_mut()).is_pending());
+        assert!(Current::get().is_none());
+
+        for (future, name) in [(one, "one"), (two, "two")] {
+            let Poll::Ready((result, described)) = poll(future) else {
+                panic!("expected it to be done");
+            };
+
+            result.unwrap();
+            assert_eq!(described.tasks().len(), 1);
+            assert_eq!(described.task(name).result(), Some(name));
+            assert_eq!(described.task(name).logs()[0].message(), name);
+        }
+    }
+
+    #[test]
+    fn errors_give_hints() {
+        let errors = || Errors::new().on(|_: &io::Error, report| report.hint("look"));
+
+        let (_, described) = Recorder::new().errors(errors()).record(|| {
+            let step = Step::start("reading");
+            step.hint("first");
+            step.run(|| Err::<(), _>(io::Error::other("gone")))
+        });
+
+        let task = described.task("reading");
+        assert_eq!(task.error(), Some("gone"));
+        assert_eq!(task.hints(), ["first", "look"]);
+        assert_eq!(described.hints(), ["first", "look"]);
+    }
+
+    #[test]
+    fn recordings_nest() {
+        let (inner, outer) = record(|| {
+            let ((), inner) = record(|| crate::skip("inside", "a"));
+            crate::skip("outside", "b");
+            inner
+        });
+
+        assert_eq!(inner.tasks().len(), 1);
+        assert_eq!(outer.tasks().len(), 1);
+        assert_eq!(outer.task("outside").outcome(), Outcome::Skipped("b"));
+    }
+}

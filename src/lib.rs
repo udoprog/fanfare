@@ -24,7 +24,7 @@ mod report;
 mod settings;
 #[allow(dead_code)]
 mod terminal;
-mod testing;
+pub mod testing;
 mod watch;
 
 pub use self::describe::{

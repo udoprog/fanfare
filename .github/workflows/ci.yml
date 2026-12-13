@@ -6,11 +6,15 @@ on:
     branches:
       - main
   schedule:
-    - cron: '12 9 * * 4'
+    - cron: '50 13 * * 3'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  RUSTFLAGS: -D warnings
+  RUSTDOCFLAGS: -D warnings
 
 jobs:
   test:
@@ -21,6 +25,7 @@ jobs:
     - run: cargo test --all-features --all-targets
     - run: cargo test --all-features --doc
     - run: cargo build --lib --no-default-features
+    - run: cargo build --lib --all-features
 
   clippy:
     runs-on: ubuntu-latest
@@ -29,7 +34,7 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
       with:
         components: clippy
-    - run: cargo clippy --all-features --all-targets -- -D warnings
+    - run: cargo clippy --all-features --all-targets
 
   rustfmt:
     runs-on: ubuntu-latest

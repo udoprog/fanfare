@@ -7,6 +7,7 @@ mod diagnostic;
 mod error;
 #[allow(dead_code)]
 mod line;
+#[allow(dead_code)]
 mod log;
 #[allow(dead_code)]
 mod model;
@@ -22,4 +23,5 @@ mod testing;
 mod watch;
 
 pub use self::error::Error;
+pub use self::log::LogLayer;
 pub use self::settings::{Accent, ColorChoice, Flags};

@@ -50,7 +50,10 @@ impl Record {
 
         match &change {
             Change::GroupStarted { id, .. } => group = Some(*id),
-            Change::TaskStarted { id, .. } | Change::StepStarted { id, .. } => started = Some(*id),
+            Change::TaskStarted { id, .. }
+            | Change::StepStarted { id, .. }
+            | Change::WatchStarted { id, .. }
+            | Change::BuildStarted { id, .. } => started = Some(*id),
             Change::Feedback {
                 node: None,
                 feedback,

@@ -1524,3 +1524,470 @@ fn colours() {
     assert_eq!(lines, expected);
     assert_eq!(render(&hint_line("a")), "\x1b[1;34mHint:\x1b[0m a");
 }
+
+impl Run {
+    fn quill(live: bool, verbosity: Verbosity) -> Self {
+        let mut run = Self::new(live, verbosity);
+        run.renderer.options.name = String::from("quill");
+        run
+    }
+
+    fn watch(&mut self, name: &str) -> (GroupId, NodeId) {
+        let group = self.group(name, 1);
+        let id = NodeId::next();
+        let name = name.to_owned();
+        self.apply(Change::WatchStarted { id, group, name });
+        (group, id)
+    }
+
+    fn up(&mut self, id: NodeId, address: Option<&str>) {
+        let address = address.map(str::to_owned);
+        self.apply(Change::Up { id, address });
+    }
+
+    fn build(&mut self, watch: NodeId, trigger: Option<&str>) -> NodeId {
+        let id = NodeId::next();
+
+        self.apply(Change::BuildStarted {
+            id,
+            watch,
+            name: String::from("build"),
+            trigger: trigger.map(str::to_owned),
+        });
+
+        id
+    }
+
+    /// A build with a step in it, which takes some time.
+    fn built(&mut self, watch: NodeId, trigger: &str, millis: u64, result: &str) {
+        let build = self.build(watch, Some(trigger));
+        let step = self.step(build, "rendering");
+        self.wait(millis);
+        self.ok(step, "");
+        self.ok(build, result);
+    }
+
+    fn wait(&mut self, millis: u64) {
+        self.now = self.now.saturating_add(Duration::from_millis(millis));
+    }
+
+    fn remind(&mut self) {
+        let lines = self.renderer.remind(self.now);
+        self.keep(lines);
+    }
+
+    fn warn(&mut self, node: impl Into<Option<NodeId>>, warning: &str) {
+        self.tell(node, Feedback::Warning(warning.to_owned()));
+    }
+}
+
+const ADDRESS: Option<&str> = Some("http://127.0.0.1:8080");
+
+fn no_theme() -> Failure {
+    failure(
+        &[
+            "cannot render `docs/tasks.md`",
+            "there is no theme named `slate`",
+        ],
+        &["run `quill themes` to list them"],
+    )
+}
+
+/// Up, with a first build and a second one.
+fn serve(live: bool) -> (Run, GroupId, NodeId) {
+    let mut run = Run::quill(live, Verbosity::Normal);
+    let (group, serve) = run.watch("serve");
+    let build = run.build(serve, None);
+    let step = run.step(build, "rendering");
+    run.wait(2300);
+    run.ok(step, "");
+    run.ok(build, "48 pages");
+    run.up(serve, ADDRESS);
+    run.at(200_000);
+    run.built(serve, "docs/install.md changed", 600, "1 page");
+    (run, group, serve)
+}
+
+#[test]
+fn keeps_running_live() {
+    let (mut run, _, serve) = serve(true);
+
+    run.assert_kept(
+        "
+✓   2.3s build · 48 pages
+✓   0.6s build · 1 page · docs/install.md changed
+",
+    );
+
+    run.at(252_000);
+
+    run.assert_drawn(
+        ROOM,
+        "●  4m12s quill serve · http://127.0.0.1:8080 · waiting for changes\n",
+    );
+
+    run.at(270_800);
+    let build = run.build(serve, Some("quill.toml changed"));
+    let step = run.step(build, "rendering");
+    run.items(step, 12, 48);
+    run.activity(step, "docs/tasks.md");
+    run.at(271_200);
+
+    run.assert_drawn(
+        ROOM,
+        "
+▸   0.4s build › rendering 12/48 · docs/tasks.md
+⠹  4m31s quill serve · http://127.0.0.1:8080 · quill.toml changed
+",
+    );
+
+    run.at(271_500);
+    run.end(step, Outcome::Cancelled);
+    run.fail(build, &no_theme());
+    run.at(273_000);
+
+    run.assert_kept(
+        "
+✗   0.7s build · cannot render `docs/tasks.md` · quill.toml changed
+   cause there is no theme named `slate`
+Hint: run `quill themes` to list them
+",
+    );
+
+    run.assert_drawn(
+        ROOM,
+        "●  4m33s quill serve · http://127.0.0.1:8080 · serving the last good build\n",
+    );
+}
+
+#[test]
+fn keeps_running_plain() {
+    let (mut run, group, serve) = serve(false);
+
+    // The same again, which is told again since it is another build.
+    for _ in 0..2 {
+        let build = run.build(serve, Some("quill.toml changed"));
+        run.wait(700);
+        run.fail(build, &no_theme());
+    }
+
+    run.built(serve, "quill.toml changed", 800, "48 pages");
+    run.at(2_467_000);
+    run.remind();
+    run.ok(serve, "");
+    run.end_group(group);
+
+    run.assert_kept(
+        "
+✓   2.3s build · 48 pages
+●        quill serve · http://127.0.0.1:8080 · waiting for changes
+✓   0.6s build · 1 page · docs/install.md changed
+✗   0.7s build · cannot render `docs/tasks.md` · quill.toml changed
+   cause there is no theme named `slate`
+Hint: run `quill themes` to list them
+●        quill serve · http://127.0.0.1:8080 · serving the last good build
+✗   0.7s build · cannot render `docs/tasks.md` · quill.toml changed
+   cause there is no theme named `slate`
+Hint: run `quill themes` to list them
+✓   0.8s build · 48 pages · quill.toml changed
+●        quill serve · http://127.0.0.1:8080 · waiting for changes
+✓ 41m07s quill serve · 5 builds · 2 failed
+",
+    );
+}
+
+#[test]
+fn colours_of_what_keeps_running() {
+    let (run, _, _) = serve(true);
+    let lines = run.renderer.draw(ROOM, run.now);
+    let lines = lines.iter().map(|l| l.render(Some(Accent::Cyan)));
+
+    let expected = "\x1b[1;36m●\x1b[0m  \x1b[90m3m20s\x1b[0m \x1b[1;36mquill\x1b[0m \
+        \x1b[1mserve\x1b[0m\x1b[90m ·\x1b[0m http://127.0.0.1:8080\x1b[90m ·\x1b[0m \
+        \x1b[90mwaiting for changes\x1b[0m";
+
+    assert_eq!(lines.collect::<Vec<_>>(), [expected]);
+}
+
+#[test]
+fn stopping_is_how_it_ends() {
+    let (mut run, _, serve) = serve(true);
+    let build = run.build(serve, Some("a.md changed"));
+    run.step(build, "rendering");
+    run.wait(400);
+    run.kept.clear();
+    run.renderer.stop();
+
+    run.assert_drawn(
+        ROOM,
+        "
+▸   0.4s build › rendering
+⠋  3m21s quill serve · http://127.0.0.1:8080 · stopping, ^C again to stop now
+",
+    );
+
+    let lines = run.renderer.finish(run.now);
+    run.keep(lines);
+
+    run.assert_kept(
+        "
+■   0.4s build · cancelled in rendering · a.md changed
+✓  3m21s quill serve · 3 builds · 1 cancelled
+",
+    );
+}
+
+#[test]
+fn ending_without_being_told_to_stop() {
+    for live in [false, true] {
+        let mut run = Run::quill(live, Verbosity::Normal);
+        let (group, serve) = run.watch("serve");
+        run.built(serve, "started", 200, "");
+        run.end(serve, Outcome::Cancelled);
+        run.end_group(group);
+
+        run.assert_kept(
+            "
+✓   0.2s build · started
+■   0.2s quill serve · cancelled · 1 build
+",
+        );
+
+        let mut run = Run::quill(live, Verbosity::Normal);
+        let (group, serve) = run.watch("serve");
+        run.fail(
+            serve,
+            &failure(&["port 8080 is in use"], &["pass `--port`"]),
+        );
+        run.end_group(group);
+
+        run.assert_kept(
+            "
+✗   0.0s quill serve · port 8080 is in use
+Hint: pass `--port`
+",
+        );
+    }
+}
+
+#[test]
+fn a_first_build_which_fails() {
+    let mut run = Run::quill(false, Verbosity::Normal);
+    let (group, serve) = run.watch("serve");
+    let build = run.build(serve, None);
+    let step = run.step(build, "rendering");
+    run.fail(step, &no_theme());
+    run.fail(build, &no_theme());
+
+    // There is no good one to serve.
+    run.up(serve, ADDRESS);
+
+    // The error is passed on.
+    run.fail(serve, &no_theme());
+    run.end_group(group);
+    let lines = run.renderer.error(&no_theme());
+    run.keep(lines);
+
+    run.assert_kept(
+        "
+✗   0.0s build › rendering · cannot render `docs/tasks.md`
+   cause there is no theme named `slate`
+Hint: run `quill themes` to list them
+✗   0.0s build · failed
+●        quill serve · http://127.0.0.1:8080 · waiting for changes
+✗   0.0s quill serve · failed
+",
+    );
+}
+
+#[test]
+fn up_without_an_address_or_builds() {
+    let mut run = Run::quill(false, Verbosity::Normal);
+    let (_, watch) = run.watch("watch");
+    run.up(watch, None);
+    run.built(watch, "a.md changed", 100, "");
+    let build = run.build(watch, None);
+    run.fail(build, &failure(&["no"], &[]));
+    let build = run.build(watch, Some("b.md changed"));
+    run.skip(build, "no page uses it");
+
+    run.assert_kept(
+        "
+●        quill watch · waiting for changes
+✓   0.1s build · a.md changed
+✗   0.0s build · no
+○        build · skipped: no page uses it · b.md changed
+",
+    );
+
+    // Nothing is known to be built.
+    let mut run = Run::quill(false, Verbosity::Normal);
+    let (_, serve) = run.watch("serve");
+    run.up(serve, ADDRESS);
+    run.up(serve, ADDRESS);
+    run.up(serve, Some("http://192.168.1.4:8080"));
+
+    run.assert_kept(
+        "
+●        quill serve · http://127.0.0.1:8080
+●        quill serve · http://127.0.0.1:8080 · http://192.168.1.4:8080
+",
+    );
+}
+
+#[test]
+fn what_is_found_by_a_build_is_its_own() {
+    let (mut run, group, serve) = serve(false);
+    run.kept.clear();
+    let build = run.build(serve, Some("a.md changed"));
+    let step = run.step(build, "checking");
+    run.found(step, Diagnostic::error("broken link"));
+    run.ok(step, "");
+    run.ok(build, "1 page");
+    let build = run.build(serve, Some("b.md changed"));
+    run.found(build, Diagnostic::warning("no title"));
+    run.ok(build, "");
+    run.built(serve, "a.md changed", 100, "1 page");
+    run.ok(serve, "");
+    run.end_group(group);
+
+    run.assert_kept(
+        "
+✗  error broken link
+✗   0.0s build · 1 page · 1 error · a.md changed
+!   warn no title
+✓   0.0s build · 1 warning · b.md changed
+✓   0.1s build · 1 page · a.md changed
+✓  3m20s quill serve · 5 builds
+",
+    );
+}
+
+#[test]
+fn groups_come_and_go_next_to_it() {
+    let (mut run, _, serve) = serve(true);
+    run.kept.clear();
+    let build = run.build(serve, Some("a.md changed"));
+    let group = run.group("render", 2);
+    let a = run.task(group, "a.md");
+    run.task(group, "b.md");
+    run.ok(a, "");
+
+    run.assert_drawn(
+        ROOM,
+        "
+▸   0.0s serve build
+▸   0.0s b.md  render
+⠦   0.0s quill render ━━━━━━━━━━────────── 1/2
+⠦  3m20s quill serve · http://127.0.0.1:8080 · a.md changed
+",
+    );
+
+    run.apply(Change::GroupEnded { id: group });
+    run.ok(build, "");
+    // The names of what is over don't make the column any wider.
+    run.group("again", 2);
+    assert_eq!(run.renderer.names, "serve".len());
+
+    run.assert_kept(
+        "
+✓   0.0s a.md  render 1/2
+■   0.0s b.md  render · cancelled
+■   0.0s quill render · 1 ok · 1 cancelled
+✓   0.0s build · a.md changed
+",
+    );
+
+    // A line isn't held back, since the run goes on.
+    let group = run.group("open", 1);
+    let task = run.task(group, "open");
+    run.ok(task, "");
+    run.apply(Change::GroupEnded { id: group });
+    run.assert_kept("✓   0.0s quill open\n");
+}
+
+#[test]
+fn quiet_and_verbose_builds() {
+    let mut run = Run::quill(false, Verbosity::Quiet);
+    let (group, serve) = run.watch("serve");
+    run.built(serve, "a.md changed", 100, "");
+    run.up(serve, ADDRESS);
+    let build = run.build(serve, None);
+    run.fail(build, &failure(&["no"], &[]));
+    run.ok(serve, "");
+    run.end_group(group);
+    run.assert_kept("✗   0.0s build · no\n");
+
+    let mut run = Run::quill(false, Verbosity::Verbose);
+    let (_, serve) = run.watch("serve");
+    run.built(serve, "a.md changed", 100, "");
+    run.assert_kept("✓   0.1s build › rendering\n✓   0.1s build · a.md changed\n");
+}
+
+#[test]
+fn a_repeated_warning_is_counted() {
+    const REFUSED: &str = "proxy: connection refused";
+
+    let (mut run, _, serve) = serve(true);
+    run.kept.clear();
+
+    for _ in 0..24 {
+        run.warn(serve, REFUSED);
+        run.hint(serve, "is the backend running?");
+    }
+
+    run.assert_kept("!   warn proxy: connection refused\nHint: is the backend running?\n");
+
+    run.assert_drawn(
+        ROOM,
+        "
+!   warn proxy: connection refused · 24 times
+●  3m20s quill serve · http://127.0.0.1:8080 · waiting for changes
+",
+    );
+
+    run.built(serve, "a.md changed", 100, "");
+    run.warn(serve, REFUSED);
+    run.warn(serve, "proxy: timed out");
+
+    run.assert_kept(
+        "
+!   warn proxy: connection refused · 24 times
+✓   0.1s build · a.md changed
+!   warn proxy: connection refused
+!   warn proxy: timed out
+",
+    );
+}
+
+#[test]
+fn a_repeated_warning_is_told_now_and_then() {
+    let mut run = Run::plain();
+
+    // Once each second, which is also how often it is asked for.
+    for second in 0..100 {
+        run.at(second * 1000);
+        let warning = event(Level::Warn, "ship", "timed out", &[("host", "db")]);
+
+        run.apply(Change::Log {
+            node: None,
+            event: warning,
+        });
+
+        run.remind();
+    }
+
+    // Nothing new, so there is nothing to tell.
+    run.at(1_000_000);
+    let lines = run.renderer.finish(run.now);
+    run.keep(lines);
+
+    run.assert_kept(
+        "
+!   warn timed out  host=db
+!   warn timed out  host=db · 31 times
+!   warn timed out  host=db · 61 times
+!   warn timed out  host=db · 100 times
+",
+    );
+}

@@ -89,16 +89,61 @@ impl Group {
     }
 }
 
+/// What sets a task or step apart from others.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum Kind {
+    #[default]
+    Ordinary,
+    /// A task which keeps running.
+    Watch(Watch),
+    /// A step of a watch.
+    Build {
+        /// Why it was started.
+        trigger: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Watch {
+    /// Where it can be reached, each address once.
+    pub(crate) addresses: Vec<String>,
+    /// Whether it said that it waits for changes.
+    pub(crate) waiting: bool,
+    pub(crate) builds: Tally,
+    /// Whether the last build failed, not counting those which were skipped or
+    /// cancelled.
+    pub(crate) failed: bool,
+}
+
+impl Watch {
+    pub(crate) fn is_up(&self) -> bool {
+        self.waiting || !self.addresses.is_empty()
+    }
+
+    fn end_build(&mut self, outcome: &Outcome) {
+        self.builds.end(outcome);
+
+        match outcome {
+            Outcome::Ok => self.failed = false,
+            Outcome::Failed(..) => self.failed = true,
+            Outcome::Skipped { .. } | Outcome::Cancelled => {}
+        }
+    }
+}
+
 /// A task or step.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Node {
     pub(crate) id: NodeId,
+    pub(crate) kind: Kind,
     pub(crate) group: GroupId,
     /// What it is a step of, or `None` for a task.
     pub(crate) parent: Option<NodeId>,
     /// The task it is a part of, which is itself for a task.
     pub(crate) task_id: NodeId,
     pub(crate) task: String,
+    /// The build it is a part of, which is itself for a build.
+    pub(crate) build_id: Option<NodeId>,
     /// The names of the steps leading to it, ending with its own. Empty for a
     /// task.
     pub(crate) path: Vec<String>,
@@ -132,10 +177,12 @@ impl Node {
     fn new(id: NodeId, group: GroupId, task: String, started: Duration) -> Self {
         Self {
             id,
+            kind: Kind::Ordinary,
             group,
             parent: None,
             task_id: id,
             task,
+            build_id: None,
             path: Vec::new(),
             started,
             activity: None,
@@ -157,6 +204,13 @@ impl Node {
 
     pub(crate) fn name(&self) -> &str {
         self.path.last().unwrap_or(&self.task)
+    }
+
+    pub(crate) fn watch(&self) -> Option<&Watch> {
+        match &self.kind {
+            Kind::Watch(watch) => Some(watch),
+            _ => None,
+        }
     }
 
     /// Whether it had steps and all of them were skipped, nested ones included,
@@ -208,6 +262,30 @@ impl Node {
 
         self.failures.push(full.clone());
         Failed { failure: full, new }
+    }
+
+    /// Take over what is left to tell about a step which ended with `outcome`.
+    fn gather(&mut self, step: &mut Node, outcome: &Outcome) {
+        match outcome {
+            Outcome::Ok => {}
+            Outcome::Failed(..) => self.failures.append(&mut step.failures),
+            Outcome::Skipped { reason } => push_once(&mut self.reasons, reason),
+            // NB: A step is also cancelled by an error which is passed on before
+            // it was ended, and then what failed is around it.
+            Outcome::Cancelled => {
+                self.failures.append(&mut step.failures);
+                self.cancelled_output.extend_from_slice(&step.output);
+                self.cancelled_output.extend(&step.cancelled_output);
+                self.cancelled_hints.extend_from_slice(&step.hints);
+                self.cancelled_hints
+                    .extend_from_slice(&step.cancelled_hints);
+
+                if self.cancelled_in.is_none() {
+                    let path = step.cancelled_in.as_ref().unwrap_or(&step.path);
+                    self.cancelled_in = Some(path.clone());
+                }
+            }
+        }
     }
 
     fn feedback(&mut self, feedback: Feedback) {
@@ -339,7 +417,36 @@ impl State {
             }
             Change::GroupEnded { id } => self.end_group(id, now, &mut ended),
             Change::TaskStarted { id, group, name } => self.start_task(id, group, name, now),
-            Change::StepStarted { id, parent, name } => self.start_step(id, parent, name, now),
+            Change::StepStarted { id, parent, name } => {
+                self.start_step(id, parent, name, Kind::Ordinary, now);
+            }
+            Change::WatchStarted { id, group, name } => {
+                if self.node(id).is_none() {
+                    self.start_task(id, group, name, now);
+
+                    if let Some(node) = self.node_mut(id) {
+                        node.kind = Kind::Watch(Watch::default());
+                    }
+                }
+            }
+            Change::BuildStarted {
+                id,
+                watch,
+                name,
+                trigger,
+            } => {
+                if self.node(watch).is_some_and(|n| n.watch().is_some()) {
+                    self.start_step(id, watch, name, Kind::Build { trigger }, now);
+                }
+            }
+            Change::Up { id, address } => {
+                if let Some(Kind::Watch(watch)) = self.node_mut(id).map(|n| &mut n.kind) {
+                    match address {
+                        Some(address) => push_once(&mut watch.addresses, &address),
+                        None => watch.waiting = true,
+                    }
+                }
+            }
             Change::Ended { id, outcome, took } => {
                 self.end_node(id, outcome, took, now, &mut ended);
             }
@@ -378,6 +485,12 @@ impl State {
             next.found.add(severity);
             group = Some(next.group);
             node = next.parent;
+
+            // What one build found is not there anymore in the next, so a watch
+            // has no count of it.
+            if let Kind::Build { .. } = &next.kind {
+                return;
+            }
         }
 
         match group.and_then(|id| self.group_mut(id)) {
@@ -430,7 +543,7 @@ impl State {
         }
     }
 
-    fn start_step(&mut self, id: NodeId, parent: NodeId, name: String, now: Duration) {
+    fn start_step(&mut self, id: NodeId, parent: NodeId, name: String, kind: Kind, now: Duration) {
         if self.node(id).is_some() {
             return;
         }
@@ -441,6 +554,13 @@ impl State {
             let mut node = Node::new(id, parent.group, parent.task.clone(), now);
             node.parent = Some(parent.id);
             node.task_id = parent.task_id;
+
+            node.build_id = match &kind {
+                Kind::Build { .. } => Some(id),
+                _ => parent.build_id,
+            };
+
+            node.kind = kind;
             node.path.clone_from(&parent.path);
             node.path.push(name);
             self.nodes.push(node);
@@ -510,28 +630,23 @@ impl State {
 
         if let Some(parent) = node.parent.and_then(|id| self.node_mut(id)) {
             parent.steps.end(&settled);
-            parent.ran |= !matches!(settled, Outcome::Skipped { .. });
 
-            match &settled {
-                Outcome::Ok => {}
-                Outcome::Failed(..) => parent.failures.append(&mut node.failures),
-                Outcome::Skipped { reason } => push_once(&mut parent.reasons, reason),
-                // NB: A step is also cancelled by an error which is passed on
-                // before it was ended, and then what failed is around it.
-                Outcome::Cancelled => {
-                    parent.failures.append(&mut node.failures);
-                    parent.cancelled_output.extend_from_slice(&node.output);
-                    parent.cancelled_output.extend(&node.cancelled_output);
-                    parent.cancelled_hints.extend_from_slice(&node.hints);
-                    parent
-                        .cancelled_hints
-                        .extend_from_slice(&node.cancelled_hints);
-
-                    if parent.cancelled_in.is_none() {
-                        let path = node.cancelled_in.as_ref().unwrap_or(&node.path);
-                        parent.cancelled_in = Some(path.clone());
-                    }
+            if let Kind::Watch(watch) = &mut parent.kind {
+                if let Kind::Build { .. } = &node.kind {
+                    watch.end_build(&settled);
                 }
+
+                // NB: There is no end to what is run in a watch, so nothing is
+                // gathered from it but the last error, which can be passed on.
+                parent.ran = true;
+                parent.failures.clear();
+
+                if !matches!(settled, Outcome::Ok | Outcome::Skipped { .. }) {
+                    parent.failures.append(&mut node.failures);
+                }
+            } else {
+                parent.ran |= !matches!(settled, Outcome::Skipped { .. });
+                parent.gather(&mut node, &settled);
             }
         }
 
@@ -990,6 +1105,79 @@ mod tests {
         let ended = run.end_one(task, Outcome::Failed(None)).failed.unwrap();
         assert_eq!(ended.failure, failure(&["exit code 1"], &[]));
         assert_eq!(ended.new, 1);
+    }
+
+    #[test]
+    fn builds_of_a_watch() {
+        let mut run = Run::new();
+        let group = run.group("serve", Some(1));
+        let watch = NodeId::next();
+
+        run.apply(Change::WatchStarted {
+            id: watch,
+            group,
+            name: String::from("serve"),
+        });
+
+        let build = |run: &mut Run, watch, outcome| {
+            let id = NodeId::next();
+
+            run.apply(Change::BuildStarted {
+                id,
+                watch,
+                name: String::from("build"),
+                trigger: None,
+            });
+
+            let step = run.step(id, "step");
+            run.tell(step, Feedback::Output(b"printed".to_vec()));
+            let diagnostic = crate::Diagnostic::error("found");
+            let node = Some(step);
+            run.apply(Change::Diagnostic { node, diagnostic });
+            assert_eq!(run.state.node(step).map(|n| n.build_id), Some(Some(id)));
+            run.end(id, outcome);
+        };
+
+        for message in ["a", "b", "c"] {
+            let outcome = Outcome::Failed(Some(failure(&[message], &[])));
+            build(&mut run, watch, outcome);
+        }
+
+        build(&mut run, watch, Outcome::Cancelled);
+        build(&mut run, watch, skipped());
+
+        // However many there were, nothing is left but the numbers.
+        let node = run.state.node(watch).unwrap();
+        assert!(node.failures.is_empty() && node.reasons.is_empty());
+        assert!(node.cancelled_output.is_empty() && node.cancelled_in.is_none());
+        assert!(node.found.is_empty());
+        assert!(run.state.group(group).unwrap().found.is_empty());
+
+        let watch = node.watch().unwrap();
+        assert!(watch.failed && !watch.is_up());
+        assert_eq!((watch.builds.failed, watch.builds.ended()), (3, 5));
+    }
+
+    #[test]
+    fn only_a_watch_has_builds() {
+        let mut run = Run::new();
+        let group = run.group("group", None);
+        let task = run.task(group, "task");
+        let before = run.state.nodes.clone();
+
+        run.apply(Change::BuildStarted {
+            id: NodeId::next(),
+            watch: task,
+            name: String::from("build"),
+            trigger: None,
+        });
+
+        run.apply(Change::Up {
+            id: task,
+            address: None,
+        });
+
+        assert_eq!(run.state.nodes, before);
     }
 
     #[test]

@@ -9,6 +9,9 @@
 //!
 //! A group with a single task is shown as if its steps were its own: the task is
 //! only named in the last line, which then stands for both.
+//!
+//! A command which keeps running is such a task, and its builds are steps of it.
+//! What is inside of a build is only told if it fails.
 
 #[cfg(test)]
 mod tests;
@@ -20,7 +23,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::line::{Line, Role, format_bytes, format_duration, shorten_start};
-use crate::model::state::{Ended, EndedNode, Found, Group, Node, State, find_told, messages};
+use crate::model::state::{
+    Ended, EndedNode, Found, Group, Kind, Node, State, Tally, Watch, find_told, messages,
+};
 use crate::model::{
     Change, Failure, Feedback, Field, GroupId, Level, LogEvent, NodeId, Outcome, Progress, Unit,
 };
@@ -50,6 +55,7 @@ const FAILED: Styled<'_> = (Role::Failure, "✗");
 const SKIPPED: Styled<'_> = (Role::Skipped, "○");
 const CANCELLED: Styled<'_> = (Role::Cancelled, "■");
 const WARNING: Styled<'_> = (Role::Warning, "!");
+const UP: Styled<'_> = (Role::Active, "●");
 
 const ERROR_WORD: Styled<'_> = (Role::Error, "error");
 const WARNING_WORD: Styled<'_> = (Role::Warning, "warn");
@@ -74,7 +80,7 @@ pub(crate) struct Renderer {
     /// How wide the longest name of a task is, of those which were started since
     /// something was running.
     names: usize,
-    /// What is only known by tasks and groups which are running.
+    /// What is only known by tasks, builds and groups which are running.
     tasks: BTreeMap<NodeId, Task>,
     groups: BTreeMap<GroupId, GroupInfo>,
     /// Steps and tasks whose output is shown as it arrives.
@@ -91,6 +97,48 @@ pub(crate) struct Renderer {
     /// How many groups were started.
     started: u64,
     stopping: bool,
+    /// What plain output last said about each watch which is up.
+    up: BTreeMap<NodeId, Line>,
+    repeated: Option<Repeated>,
+}
+
+/// The last line which stays, if that is a warning. The same one is then not told
+/// each time it is given.
+struct Repeated {
+    line: Line,
+    /// What followed it.
+    hints: Vec<Line>,
+    count: u64,
+    /// The count when it was last told.
+    told: u64,
+    since: Duration,
+    /// How long after `since` it is told again in plain output.
+    due: Duration,
+}
+
+impl Repeated {
+    fn new(line: Line, now: Duration) -> Self {
+        Self {
+            line,
+            hints: Vec::new(),
+            count: 1,
+            told: 1,
+            since: now,
+            due: FIRST_REMINDER,
+        }
+    }
+
+    /// The warning with how many times it was given, if that isn't known yet.
+    fn counted(&self) -> Option<Line> {
+        if self.count <= self.told {
+            return None;
+        }
+
+        let mut line = self.line.clone();
+        separate(&mut line);
+        line.push(Role::Dim, format!("{} times", self.count));
+        Some(line)
+    }
 }
 
 #[derive(Default)]
@@ -122,6 +170,8 @@ impl Renderer {
             printed: false,
             started: 0,
             stopping: false,
+            up: BTreeMap::new(),
+            repeated: None,
         }
     }
 
@@ -131,7 +181,74 @@ impl Renderer {
     /// A run which went well and has a result ends with that, and its only group
     /// has no last line. That line is therefore only given with the change after
     /// it, or by [`Renderer::finish`]. It is drawn until then.
+    ///
+    /// A warning which is given many times in a row is only told the first time.
+    /// How often it was given comes before the next line, and every now and then
+    /// from [`Renderer::remind`]. It is drawn until then.
     pub(crate) fn apply(&mut self, change: Change, now: Duration) -> Vec<Kept> {
+        let is_warning = matches!(
+            &change,
+            Change::Feedback {
+                feedback: Feedback::Warning(..),
+                ..
+            } | Change::Log {
+                event: LogEvent {
+                    level: Level::Warn,
+                    ..
+                },
+                ..
+            }
+        );
+
+        let is_hint = matches!(
+            &change,
+            Change::Feedback {
+                feedback: Feedback::Hint(..),
+                ..
+            }
+        );
+
+        let out = self.lines(change, now);
+
+        let Some(Kept::Line(line)) = out.last() else {
+            return self.end_row(out);
+        };
+
+        if let Some(repeated) = &mut self.repeated
+            && out.len() == 1
+        {
+            if is_warning && repeated.line == *line {
+                repeated.count = repeated.count.saturating_add(1);
+                return Vec::new();
+            }
+
+            if is_hint {
+                if repeated.hints.contains(line) {
+                    return Vec::new();
+                }
+
+                repeated.hints.push(line.clone());
+                return out;
+            }
+        }
+
+        let next = is_warning.then(|| Repeated::new(line.clone(), now));
+        let out = self.end_row(out);
+        self.repeated = next;
+        out
+    }
+
+    /// Put how often a warning was given in front of what comes after it.
+    fn end_row(&mut self, mut out: Vec<Kept>) -> Vec<Kept> {
+        if !out.is_empty() {
+            let counted = self.repeated.take().and_then(|r| r.counted());
+            out.splice(..0, counted.map(Kept::from));
+        }
+
+        out
+    }
+
+    fn lines(&mut self, change: Change, now: Duration) -> Vec<Kept> {
         if let Change::Printed(..) = &change {
             self.printed = true;
 
@@ -182,16 +299,28 @@ impl Renderer {
 
                 return out;
             }
+            // NB: A watch doesn't end because of what is said in it, so there is
+            // no line which this could wait for.
+            Change::Feedback {
+                node: Some(id),
+                feedback: feedback @ (Feedback::Hint(..) | Feedback::Output(..)),
+            } if self.state.node(id).is_some_and(|n| n.watch().is_some()) => {
+                self.outside(feedback, &mut out);
+                return out;
+            }
             change => {
                 if let Change::GroupStarted { .. } = &change {
                     self.started = self.started.saturating_add(1);
 
-                    if self.state.groups().next().is_none() {
-                        self.names = 0;
+                    // A watch stays while other groups come and go.
+                    if self.state.groups().all(|g| self.watch(g).is_some()) {
+                        let names = self.state.groups().map(|g| g.name.width());
+                        self.names = names.max().unwrap_or_default();
                     }
                 }
 
-                if let Change::TaskStarted { name, group, .. } = &change
+                if let Change::TaskStarted { name, group, .. }
+                | Change::WatchStarted { name, group, .. } = &change
                     && self.state.group(*group).is_some()
                 {
                     self.names = self.names.max(name.width());
@@ -199,6 +328,7 @@ impl Renderer {
 
                 let ended = self.state.apply(change, now);
                 self.ended(ended, &mut out);
+                self.up_lines(&mut out);
             }
         }
 
@@ -214,12 +344,56 @@ impl Renderer {
     /// End everything which is still running, and tell how much was found outside
     /// of it.
     pub(crate) fn finish(&mut self, now: Duration) -> Vec<Kept> {
-        let mut out = self.take_last();
+        let mut out = Vec::new();
+        out.extend(
+            self.repeated
+                .take()
+                .and_then(|r| r.counted())
+                .map(Kept::from),
+        );
+        out.extend(self.take_last());
         let ended = self.state.end_all(now);
         self.ended(ended, &mut out);
         out.extend(self.take_last());
         out.extend(self.found_outside(now).map(Kept::from));
         out
+    }
+
+    /// The watch which a group was started for.
+    fn watch(&self, group: &Group) -> Option<&Watch> {
+        self.state.nodes(group.id).find_map(Node::watch)
+    }
+
+    /// Say that something is up and what it waits for, unless that was the last
+    /// thing said about it.
+    fn up_lines(&mut self, out: &mut Vec<Kept>) {
+        let quiet = self.options.verbosity == Verbosity::Quiet;
+
+        if self.options.live || self.stopping || quiet {
+            return;
+        }
+
+        for group in self.state.groups() {
+            for node in self.state.nodes(group.id) {
+                let Some(watch) = node.watch().filter(|w| w.is_up()) else {
+                    continue;
+                };
+
+                if node.steps.running() > 0 {
+                    continue;
+                }
+
+                let mut line = columns(UP, NO_TIME, None);
+                line.append(self.title(group, Some(&node.task)));
+                line.append(addresses(watch));
+                line.append(waits_for(watch));
+
+                if self.up.get(&node.id) != Some(&line) {
+                    self.up.insert(node.id, line.clone());
+                    out.push(line.into());
+                }
+            }
+        }
     }
 
     /// The last line for what was found while no group was running, which no
@@ -250,6 +424,11 @@ impl Renderer {
     /// It is told without what a task already failed with, so there are no lines
     /// if that is all of it.
     pub(crate) fn error(&mut self, failure: &Failure) -> Vec<Kept> {
+        let out = self.error_lines(failure);
+        self.end_row(out)
+    }
+
+    fn error_lines(&mut self, failure: &Failure) -> Vec<Kept> {
         let mut out = self.take_last();
 
         let Some((_, new)) = find_told(failure, &self.failures) else {
@@ -271,29 +450,41 @@ impl Renderer {
     pub(crate) fn remind(&mut self, now: Duration) -> Vec<Kept> {
         let mut out = Vec::new();
 
-        if self.options.live || self.options.verbosity == Verbosity::Quiet {
+        if self.options.live {
             return out;
         }
 
+        if let Some(repeated) = &mut self.repeated {
+            let elapsed = now.saturating_sub(repeated.since);
+
+            if elapsed >= repeated.due
+                && let Some(line) = repeated.counted()
+            {
+                repeated.told = repeated.count;
+                repeated.due = next_reminder(repeated.due, elapsed);
+                out.push(line.into());
+            }
+        }
+
+        if self.options.verbosity == Verbosity::Quiet {
+            return out;
+        }
+
+        let is_counted = !out.is_empty();
         let mut reminders = Vec::new();
 
         for group in self.state.groups() {
             for node in self.running(group) {
                 let elapsed = now.saturating_sub(node.started);
                 let due = self.reminders.get(&node.id).copied();
-                let mut due = due.unwrap_or(FIRST_REMINDER);
+                let due = due.unwrap_or(FIRST_REMINDER);
 
-                if elapsed < due {
+                // It is no news that something which is up still is.
+                if elapsed < due || node.watch().is_some_and(Watch::is_up) {
                     continue;
                 }
 
-                while due <= elapsed
-                    && let Some(next) = due.checked_mul(2)
-                {
-                    due = next;
-                }
-
-                reminders.push((node.id, due));
+                reminders.push((node.id, next_reminder(due, elapsed)));
 
                 let line = if node.path.is_empty() && is_single(group) {
                     let mut line = columns(RUNNING, (Role::Dim, &format_duration(elapsed)), None);
@@ -308,10 +499,18 @@ impl Renderer {
             }
         }
 
+        let is_reminded = !reminders.is_empty();
         self.reminders.extend(reminders);
 
         if !out.is_empty() {
             out.splice(..0, self.take_last());
+        }
+
+        // The warning is not the last line anymore.
+        if is_reminded && is_counted {
+            self.repeated = None;
+        } else if is_reminded {
+            out = self.end_row(out);
         }
 
         out
@@ -337,8 +536,12 @@ impl Renderer {
                 }
             }
 
-            last.push(self.last_line(group, columns, now));
+            let line = self.last_line(group, columns, now);
+            last.push((self.watch(group).is_some(), line));
         }
+
+        // What keeps running stays in its place while others come and go.
+        last.sort_by_key(|(is_watch, _)| *is_watch);
 
         let room = rows.saturating_sub(last.len()).min(MAX_RUNNING);
 
@@ -352,7 +555,9 @@ impl Renderer {
         let names = self.names.min(columns / 3);
         let mut out = Vec::new();
 
-        if let Some(mut line) = self.last.clone() {
+        let counted = self.repeated.as_ref().and_then(Repeated::counted);
+
+        for mut line in counted.into_iter().chain(self.last.clone()) {
             line.truncate(columns);
             out.push(line);
         }
@@ -370,7 +575,7 @@ impl Renderer {
             out.push(line);
         }
 
-        out.extend(last);
+        out.extend(last.into_iter().map(|(_, line)| line));
         // NB: The last line is the one to keep.
         out.split_off(out.len().saturating_sub(rows))
     }
@@ -399,12 +604,34 @@ impl Renderer {
         let task = self.state.nodes(group.id).find(|n| n.parent.is_none());
         let single = is_single(group);
         let name = task.or(only.map(|e| &e.node)).filter(|_| single);
+        let watch = task.and_then(Node::watch).filter(|w| w.is_up());
+        let is_busy = task.is_some_and(|t| t.steps.running() > 0);
+
+        let symbol = if watch.is_some() && !is_busy && !self.stopping {
+            UP
+        } else {
+            (Role::Active, *frame)
+        };
 
         let build = |bar: bool| {
-            let mut line = columns((Role::Active, frame), (Role::Dim, &time), None);
+            let mut line = columns(symbol, (Role::Dim, &time), None);
             line.append(self.title(group, name.map(|n| n.task.as_str())));
 
-            if single {
+            if let Some(watch) = watch {
+                line.append(addresses(watch));
+
+                // NB: The line has no room for this and how to stop right away.
+                if !self.stopping {
+                    let builds = self.state.nodes(group.id).filter_map(trigger);
+
+                    if !is_busy {
+                        line.append(waits_for(watch));
+                    } else if let Some(trigger) = builds.last() {
+                        separate(&mut line);
+                        line.push(Role::Dim, trigger);
+                    }
+                }
+            } else if single {
                 if let Some(task) = task
                     && task.steps.running() == 0
                 {
@@ -472,8 +699,15 @@ impl Renderer {
 
     fn node_ended(&mut self, mut ended: Box<EndedNode>, out: &mut Vec<Kept>) {
         ended.outcome = ended.node.settle(&ended.outcome);
+
+        // Being told to stop is how a watch is meant to end.
+        if self.stopping && ended.node.watch().is_some() && ended.outcome == Outcome::Cancelled {
+            ended.outcome = Outcome::Ok;
+        }
+
         let node = &ended.node;
         self.reminders.remove(&node.id);
+        self.up.remove(&node.id);
 
         if let Some(line) = self.streams.remove(&node.id).and_then(|mut s| s.finish()) {
             out.push(Kept::Output(line));
@@ -502,11 +736,30 @@ impl Renderer {
 
     fn step_ended(&mut self, ended: &EndedNode, out: &mut Vec<Kept>) {
         let hints = self.new_hints(ended);
+        let is_build = matches!(ended.node.kind, Kind::Build { .. });
+
+        if is_build {
+            // An error which is passed on ends the watch, with the hints of this.
+            if let Some(shown) = self.tasks.remove(&ended.node.id) {
+                self.tasks.insert(ended.node.task_id, shown);
+            }
+
+            if let Some(failed) = &ended.failed {
+                // NB: The same one can come back with every build.
+                self.failures.retain(|f| *f != failed.failure);
+                self.failures.push(failed.failure.clone());
+            }
+        }
+
         let verbosity = self.options.verbosity;
         let result = ended.node.result.is_some();
         let has_output = has_output(&ended.node);
 
         let has_line = match &ended.outcome {
+            outcome if is_build => {
+                let found = ended.node.found.errors > 0;
+                found || !hints.is_empty() || !self.is_left_out(outcome)
+            }
             // What it is a part of says where that was when it stopped.
             Outcome::Cancelled => false,
             _ if !hints.is_empty() => true,
@@ -517,6 +770,7 @@ impl Renderer {
             _ if verbosity == Verbosity::Quiet => false,
             _ if verbosity >= Verbosity::Verbose => true,
             _ if self.options.live && !is_single(&ended.group) => false,
+            _ if ended.node.build_id.is_some() => false,
             Outcome::Skipped { .. } => true,
             Outcome::Ok => result || ended.took >= WORTH_A_LINE,
         };
@@ -535,6 +789,12 @@ impl Renderer {
 
         line.push(role, ended.node.path.join(" › "));
         line.append(details(ended, &ended.node.found));
+
+        if let Some(trigger) = trigger(&ended.node) {
+            separate(&mut line);
+            line.push(Role::Dim, trigger);
+        }
+
         out.push(line.into());
         self.below(ended, name, &hints, out);
     }
@@ -570,6 +830,15 @@ impl Renderer {
 
     fn group_ended(&mut self, group: &Group, took: Duration, info: GroupInfo, out: &mut Vec<Kept>) {
         let time = format_duration(took);
+
+        if let Some(ended) = &info.only
+            && let Some(watch) = ended.node.watch()
+        {
+            let watch = watch.clone();
+            self.watch_ended(group, ended, &watch, out);
+            return;
+        }
+
         let found = &group.found;
 
         if let Some(mut ended) = info.only {
@@ -592,7 +861,7 @@ impl Renderer {
             let has_output = verbose && has_output(&ended.node);
 
             if went_well && hints.is_empty() && !has_output {
-                self.end_with(line);
+                self.end_with(line, out);
                 return;
             }
 
@@ -653,15 +922,68 @@ impl Renderer {
         line.append(counts(found));
 
         if symbol == OK {
-            self.end_with(line);
+            self.end_with(line, out);
         } else {
             out.push(line.into());
         }
     }
 
+    /// The last line of a watch, which counts its builds. Those told how they went,
+    /// and the watch is fine no matter how that was.
+    fn watch_ended(
+        &mut self,
+        group: &Group,
+        ended: &EndedNode,
+        watch: &Watch,
+        out: &mut Vec<Kept>,
+    ) {
+        let hints = self.new_hints(ended);
+        self.tasks.remove(&ended.node.id);
+
+        if self.is_left_out(&ended.outcome) && hints.is_empty() {
+            return;
+        }
+
+        let nothing = Found::default();
+        let mut line = outcome_columns(ended, &nothing, None);
+        line.append(self.title(group, Some(&ended.node.task)));
+        line.append(details(ended, &nothing));
+
+        // Why it failed is what matters then.
+        let builds = match ended.outcome {
+            Outcome::Failed(..) => Tally::default(),
+            _ => watch.builds,
+        };
+
+        let total = builds.ended();
+
+        if total > 0 {
+            let plural = if total == 1 { "" } else { "s" };
+            separate(&mut line);
+            line.push(Role::Plain, format!("{total} build{plural}"));
+        }
+
+        for (count, role, what) in [
+            (builds.skipped, Role::Skipped, "skipped"),
+            (builds.failed, Role::Failure, "failed"),
+            (builds.cancelled, Role::Cancelled, "cancelled"),
+        ] {
+            if count > 0 {
+                separate(&mut line);
+                line.push(role, format!("{count} {what}"));
+            }
+        }
+
+        out.push(line.into());
+        self.below(ended, None, &hints, out);
+    }
+
     /// End a group which went well with `line`, unless there is a result.
-    fn end_with(&mut self, line: Line) {
-        if !self.ends_with_result() {
+    fn end_with(&mut self, line: Line, out: &mut Vec<Kept>) {
+        // The run goes on for as long as a watch does, so this isn't its end.
+        if self.state.groups().any(|g| self.watch(g).is_some()) {
+            out.push(line.into());
+        } else if !self.ends_with_result() {
             self.last = Some(line);
         }
     }
@@ -696,14 +1018,16 @@ impl Renderer {
         out.extend(hints.iter().map(|h| hint_line(h).into()));
     }
 
-    /// The hints which were not shown for the same task, which they count as
-    /// after this.
+    /// The hints which were not shown for the same task or build, which they count
+    /// as after this.
     fn new_hints(&mut self, ended: &EndedNode) -> Vec<String> {
-        if ended.node.parent.is_some() && ended.outcome == Outcome::Cancelled {
+        let id = ended.node.build_id.unwrap_or(ended.node.task_id);
+
+        if ended.node.id != id && ended.outcome == Outcome::Cancelled {
             return Vec::new();
         }
 
-        let shown = &mut self.tasks.entry(ended.node.task_id).or_default().hints;
+        let shown = &mut self.tasks.entry(id).or_default().hints;
         let failure = ended.failed.iter().flat_map(|f| &f.failure.hints);
         let mut new = Vec::new();
 
@@ -841,6 +1165,53 @@ impl Renderer {
 
         is_named.then_some((node.task.as_str(), self.names))
     }
+}
+
+/// After how long something is mentioned again, which is twice as long each time.
+fn next_reminder(mut due: Duration, elapsed: Duration) -> Duration {
+    while due <= elapsed
+        && let Some(next) = due.checked_mul(2)
+    {
+        due = next;
+    }
+
+    due
+}
+
+/// Why a build was started.
+fn trigger(node: &Node) -> Option<&str> {
+    match &node.kind {
+        Kind::Build { trigger } => trigger.as_deref(),
+        _ => None,
+    }
+}
+
+fn addresses(watch: &Watch) -> Line {
+    let mut line = Line::default();
+
+    for address in &watch.addresses {
+        separate(&mut line);
+        line.push(Role::Plain, address);
+    }
+
+    line
+}
+
+/// What a watch does while nothing is built. Is empty if it isn't known to build
+/// anything.
+fn waits_for(watch: &Watch) -> Line {
+    let mut line = Line::default();
+    let is_serving = !watch.addresses.is_empty();
+
+    if watch.failed && watch.builds.ok > 0 && is_serving {
+        separate(&mut line);
+        line.push(Role::Plain, "serving the last good build");
+    } else if watch.waiting || watch.builds.ended() > 0 {
+        separate(&mut line);
+        line.push(Role::Dim, "waiting for changes");
+    }
+
+    line
 }
 
 fn has_output(node: &Node) -> bool {
@@ -1097,6 +1468,7 @@ fn details(ended: &EndedNode, found: &Found) -> Line {
             line.push(Role::Cancelled, "cancelled");
 
             if let Some(path) = &ended.node.cancelled_in {
+                let path = path.strip_prefix(&*ended.node.path).unwrap_or(path);
                 line.push(Role::Plain, format!(" in {}", path.join(" › ")));
             }
         }

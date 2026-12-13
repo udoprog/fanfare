@@ -102,6 +102,28 @@ pub(crate) enum Change {
         parent: NodeId,
         name: String,
     },
+    /// A task which keeps running until it is told to stop, such as a server. It
+    /// builds something, and does so again whenever that has to change.
+    WatchStarted {
+        id: NodeId,
+        group: GroupId,
+        name: String,
+    },
+    /// A step of a watch, which is its first build or a later one.
+    BuildStarted {
+        id: NodeId,
+        watch: NodeId,
+        name: String,
+        /// Why it was started, such as `docs/install.md changed`.
+        trigger: Option<String>,
+    },
+    /// A watch is up. From then on it waits for a change whenever nothing is
+    /// built.
+    Up {
+        id: NodeId,
+        /// Where it can be reached, which is added to what was told before.
+        address: Option<String>,
+    },
     /// A task or step is over. Steps still running in it are cancelled.
     ///
     /// One which is skipped is started and then ended right away.

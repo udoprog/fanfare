@@ -42,3 +42,4 @@ pub use self::output::{Cell, Diff, List, Table};
 pub use self::parallel::{Interrupt, Outcome, Outcomes, Parallel};
 pub use self::report::{AnyError, Errors, Report};
 pub use self::settings::{Accent, ColorChoice, Flags};
+pub use self::watch::Watch;

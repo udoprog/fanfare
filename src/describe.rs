@@ -423,15 +423,18 @@ impl Group {
     }
 
     fn start_task(&self, name: impl fmt::Display) -> Node {
+        self.start_node(|id, group| Change::TaskStarted {
+            id,
+            group,
+            name: text(name),
+        })
+    }
+
+    /// Start what `change` says, which is a task of this.
+    pub(crate) fn start_node(&self, change: impl FnOnce(NodeId, GroupId) -> Change) -> Node {
         Node::new(self.current.as_ref().map(|current| {
             let id = NodeId::next();
-
-            current.send(Change::TaskStarted {
-                id,
-                group: self.id,
-                name: text(name),
-            });
-
+            current.send(change(id, self.id));
             current.with_node(id)
         }))
     }
@@ -538,7 +541,7 @@ pub struct Task(Node);
 /// [`skip`]: Step::skip
 /// [`run`]: Step::run
 #[must_use = "the step is cancelled if this is dropped"]
-pub struct Step(Node);
+pub struct Step(pub(crate) Node);
 
 impl Step {
     /// Start a step of what is currently going on.
@@ -677,12 +680,7 @@ macro_rules! handle {
             where
                 F: Future,
             {
-                let surroundings = Surroundings {
-                    current: self.0.current.clone(),
-                    dispatch: None,
-                };
-
-                follow(surroundings, future).await
+                self.0.follow(future).await
             }
 
             /// Say what this is on right now, as [`activity()`] does.
@@ -885,14 +883,14 @@ handle!(
 handle!(Step, "step", "let step = Step::start(\"building\");");
 
 /// A task or step, which is cancelled when dropped unless it was ended.
-struct Node {
+pub(crate) struct Node {
     /// This as the current one. `None` once it is over, or if there is nobody to
     /// tell.
-    current: Option<Current>,
+    pub(crate) current: Option<Current>,
     took: Option<Duration>,
     /// The group of a task which is the only one in it. It ends after the task,
     /// since fields are dropped last.
-    group: Option<Group>,
+    pub(crate) group: Option<Group>,
 }
 
 impl Node {
@@ -906,18 +904,37 @@ impl Node {
 
     /// Start a step of `parent`, if that is in a task.
     fn start_step(parent: Option<&Current>, name: impl fmt::Display) -> Self {
+        Self::start_below(parent, |id, parent| Change::StepStarted {
+            id,
+            parent,
+            name: text(name),
+        })
+    }
+
+    /// Start what `change` says, which is a step of `parent`.
+    pub(crate) fn start_below(
+        parent: Option<&Current>,
+        change: impl FnOnce(NodeId, NodeId) -> Change,
+    ) -> Self {
         Self::new(parent.and_then(|current| {
             let parent = current.node()?;
             let id = NodeId::next();
-
-            current.send(Change::StepStarted {
-                id,
-                parent,
-                name: text(name),
-            });
-
+            current.send(change(id, parent));
             Some(current.with_node(id))
         }))
+    }
+
+    /// Make this the current one whenever `future` is polled.
+    pub(crate) async fn follow<F>(&self, future: F) -> F::Output
+    where
+        F: Future,
+    {
+        let surroundings = Surroundings {
+            current: self.current.clone(),
+            dispatch: None,
+        };
+
+        follow(surroundings, future).await
     }
 
     fn tell(&self, feedback: impl FnOnce() -> Feedback) {
@@ -926,11 +943,11 @@ impl Node {
         }
     }
 
-    fn end(mut self, outcome: Outcome) {
+    pub(crate) fn end(mut self, outcome: Outcome) {
         self.finish(outcome);
     }
 
-    fn end_with<T, E, M>(self, result: &Result<T, E>)
+    pub(crate) fn end_with<T, E, M>(self, result: &Result<T, E>)
     where
         E: AnyError<M>,
     {
@@ -940,7 +957,7 @@ impl Node {
         }
     }
 
-    fn fail_with<M>(self, error: &impl AnyError<M>) {
+    pub(crate) fn fail_with<M>(self, error: &impl AnyError<M>) {
         let Some(current) = &self.current else {
             return;
         };

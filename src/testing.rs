@@ -108,6 +108,7 @@ use crate::describe::{inherit_async, text};
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::log::LogLayer;
 use crate::model::record::{self, Record};
+use crate::model::state::Kind;
 use crate::model::{self, Change, Current, Failure, Feedback, Level, LogEvent, Progress, Sink};
 use crate::output::{Cell, Diff, List, Printed, Table};
 use crate::report::Errors;
@@ -370,6 +371,7 @@ struct NodeData {
     /// `None` for a task.
     parent: Option<usize>,
     name: String,
+    kind: Kind,
     outcome: model::Outcome,
     only_skipped: bool,
     activity: Option<String>,
@@ -435,6 +437,7 @@ impl Described {
                         name: node.name().to_owned(),
                         outcome: ended.outcome,
                         only_skipped: node.only_skipped(),
+                        kind: node.kind,
                         activity: node.activity,
                         progress: node.progress,
                         output: node.output,
@@ -1359,6 +1362,104 @@ impl<'a> DescribedNode<'a> {
         )
     }
 
+    /// Whether it is a [`Watch`] which said where it can be reached, or that it
+    /// waits for changes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Watch, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     let watch = Watch::start("watch");
+    ///     watch.waiting();
+    ///     watch.ok();
+    /// });
+    ///
+    /// assert!(described.task("watch").is_up());
+    /// ```
+    ///
+    /// [`Watch`]: crate::Watch
+    pub fn is_up(&self) -> bool {
+        matches!(&self.data.kind, Kind::Watch(watch) if watch.is_up())
+    }
+
+    /// Where a [`Watch`] can be reached, each address once.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Watch, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     let watch = Watch::start("serve");
+    ///     watch.serving("http://127.0.0.1:8080");
+    ///     watch.ok();
+    /// });
+    ///
+    /// assert_eq!(described.task("serve").addresses(), ["http://127.0.0.1:8080"]);
+    /// ```
+    ///
+    /// [`Watch`]: crate::Watch
+    pub fn addresses(&self) -> Vec<&'a str> {
+        match &self.data.kind {
+            Kind::Watch(watch) => watch.addresses.iter().map(String::as_str).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The builds of a [`Watch`], in the order they were started.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::{self, Outcome};
+    /// use fanfare::Watch;
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     let watch = Watch::start("serve");
+    ///     watch.build("build").ok();
+    ///     watch.rebuild("build", "quill.toml changed").fail();
+    ///     watch.ok();
+    /// });
+    ///
+    /// let builds = described.task("serve").builds();
+    /// assert_eq!(builds[0].outcome(), Outcome::Ok);
+    /// assert_eq!(builds[1].outcome(), Outcome::Failed);
+    /// ```
+    ///
+    /// [`Watch`]: crate::Watch
+    pub fn builds(&self) -> Vec<DescribedNode<'a>> {
+        let mut steps = self.steps();
+        steps.retain(|step| matches!(step.data.kind, Kind::Build { .. }));
+        steps
+    }
+
+    /// Why a build was started, see [`Watch::rebuild`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Watch, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     let watch = Watch::start("serve");
+    ///     watch.rebuild("build", "quill.toml changed").ok();
+    ///     watch.ok();
+    /// });
+    ///
+    /// let builds = described.task("serve").builds();
+    /// assert_eq!(builds[0].trigger(), Some("quill.toml changed"));
+    /// ```
+    ///
+    /// [`Watch::rebuild`]: crate::Watch::rebuild
+    pub fn trigger(&self) -> Option<&'a str> {
+        match &self.data.kind {
+            Kind::Build { trigger } => trigger.as_deref(),
+            _ => None,
+        }
+    }
+
     fn kind(&self) -> &'static str {
         match self.data.parent {
             Some(..) => "step",
@@ -1382,6 +1483,21 @@ impl<'a> DescribedNode<'a> {
         }
 
         let indent = &format!("{indent}  ");
+
+        if self.is_up() {
+            match self.addresses()[..] {
+                [] => writeln!(f, "{indent}waiting for changes")?,
+                ref addresses => {
+                    for address in addresses {
+                        entry(f, indent, "serving", address)?;
+                    }
+                }
+            }
+        }
+
+        if let Some(trigger) = self.trigger() {
+            entry(f, indent, "trigger", trigger)?;
+        }
 
         if let Some(error) = self.error() {
             entry(f, indent, "error", error)?;
@@ -2162,7 +2278,7 @@ mod tests {
     use tracing::{info, info_span, trace};
 
     use super::*;
-    use crate::{Group, Parallel, Step};
+    use crate::{Group, Parallel, Step, Watch};
 
     fn panic_of(f: impl FnOnce()) -> String {
         let panic = catch_unwind(AssertUnwindSafe(f)).unwrap_err();
@@ -2290,6 +2406,80 @@ outside of any task
 ";
 
         assert_eq!(panic, expected);
+    }
+
+    #[test]
+    fn a_command_which_keeps_running() {
+        let (_, described) = record(|| {
+            Watch::start("serve").run(|watch| {
+                watch.build("build").run(|| {
+                    crate::result("48 pages");
+                    crate::step("rendering", || io::Result::Ok(()))
+                })?;
+
+                watch.serving("http://127.0.0.1:8080");
+                watch.serving("http://127.0.0.1:8080");
+                crate::step("opening a browser", || io::Result::Ok(()))?;
+                crate::warning("the backend is down");
+
+                let build = watch.rebuild("build", "quill.toml changed");
+                let build = build.run(|| Err::<(), _>(io::Error::other("no theme")));
+                assert!(build.is_err());
+
+                watch.rebuild("build", "a.md changed").skip("not used");
+                io::Result::Ok(())
+            })
+        });
+
+        let task = described.task("serve");
+        assert_eq!(task.outcome(), Outcome::Ok);
+        assert!(task.is_up());
+        assert_eq!(task.warnings(), ["the backend is down"]);
+        assert_eq!(task.steps().len(), 4);
+
+        let builds = task.builds();
+        let builds = builds.iter().map(|b| (b.trigger(), b.outcome()));
+
+        let expected = [
+            (None, Outcome::Ok),
+            (Some("quill.toml changed"), Outcome::Failed),
+            (Some("a.md changed"), Outcome::Skipped("not used")),
+        ];
+
+        assert_eq!(builds.collect::<Vec<_>>(), expected);
+
+        let expected = "\
+group serve (of 1)
+  task serve: ok
+    serving: http://127.0.0.1:8080
+    warning: the backend is down
+    step build: ok
+      result: 48 pages
+      step rendering: ok
+    step opening a browser: ok
+    step build: failed
+      trigger: quill.toml changed
+      error: no theme
+    step build: skipped, not used
+      trigger: a.md changed
+";
+
+        assert_eq!(described.to_string(), expected);
+    }
+
+    #[test]
+    fn a_watch_which_is_not_up() {
+        let (_, described) = record(|| {
+            _ = Watch::start("serve").run(|watch| {
+                watch.build("build").ok();
+                Err::<(), _>(io::Error::other("port 8080 is in use"))
+            });
+        });
+
+        let task = described.task("serve");
+        assert!(!task.is_up());
+        assert!(task.addresses().is_empty());
+        assert_eq!(task.error(), Some("port 8080 is in use"));
     }
 
     #[test]

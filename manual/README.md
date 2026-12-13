@@ -34,6 +34,7 @@ drawn so far, and there is no release.
 | **Group** | A command, and the tasks it is made of. | `upgrade` over 12 repositories |
 | **Task** | A unit which succeeds or fails by itself. | one of the repositories |
 | **Step** | A part of a task. Steps can have steps of their own. | `fetching`, `cargo build` |
+| **Watch** | A command which keeps running, and its builds. Each has a reason to start, other than the first. | `serve`, which builds a site again when a file changes |
 | **Feedback** | What a task or step is on, how far it has come, what a program it runs printed, warnings and hints. | 3 of 10 files |
 | **Outcome** | How a task or step ended: ok, failed, skipped with a reason, or cancelled. A short result can go with it. | skipped, since there is no key |
 | **Result** | What the command was run for, which goes to stdout: a list, a table or a diff. | a table of what was deployed |

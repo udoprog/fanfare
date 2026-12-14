@@ -106,16 +106,7 @@ fn deploy(service: Service) -> Result<(), Error> {
     }
 
     fanfare::step("building", || build(&service))?;
-
-    fanfare::step("uploading", || {
-        for done in (0..24_000_000).step_by(600_000) {
-            fanfare::progress_bytes(done, 24_000_000);
-            work(25)?;
-        }
-
-        Ok::<_, Error>(())
-    })?;
-
+    fanfare::step("uploading", upload)?;
     fanfare::step("switching traffic", || work(500))?;
     fanfare::result(format_args!("revision {}", service.revision));
     Ok(())
@@ -132,6 +123,15 @@ fn build(service: &Service) -> Result<(), Error> {
         return Err(Error::from(Message::Exited { code: 101 })).context(Message::Compiling {
             name: service.name.to_owned(),
         });
+    }
+
+    Ok(())
+}
+
+fn upload() -> Result<(), Error> {
+    for done in (0..24_000_000).step_by(600_000) {
+        fanfare::progress_bytes(done, 24_000_000);
+        work(25)?;
     }
 
     Ok(())

@@ -16,15 +16,19 @@ macro_rules! committed {
 const COMMITTED: [(&str, &str); CASTS.len()] = committed![
     "check",
     "deploy",
+    "deploy_narrow",
     "deploy_plain",
+    "deploy_plain_narrow",
     "deploy_all",
     "deploy_all_narrow",
     "deploy_all_plain",
     "download",
     "logs",
     "results_diff",
+    "results_diff_narrow",
     "results_table",
     "serve",
+    "serve_narrow",
 ];
 
 #[test]

@@ -8,8 +8,10 @@
 // - `.site-band`: a part of the page with a ground of its own, `.site-lead` for
 //   the one which opens it and `.site-strong` for the one which closes it.
 // - `.site-section`: the space around a part of the page.
+// - `.site-parts`: parts of a section, as far apart as sections are.
 // - `.site-split`: two columns, which are stacked when there is no room.
-//   `.site-middle` centres them on each other.
+//   `.site-middle` centres them on each other, `.site-lean` gives the first
+//   one more of the room.
 // - `.site-title`, `.site-heading`, `.site-subheading`, `.site-pitch`,
 //   `.site-quiet`: text.
 // - `.site-terms`, `.site-term`, `.site-meaning`: names and what they mean.
@@ -155,6 +157,12 @@ a {
     scroll-margin-top: calc(var(--site-anchor-room) - var(--space-5));
 }
 
+.site-parts {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--site-space);
+}
+
 .site-split {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -163,6 +171,15 @@ a {
 
     &.site-middle {
         align-items: center;
+    }
+
+    &.site-lean {
+        grid-template-columns: minmax(0, 5fr) minmax(0, 4fr);
+
+        @include p.below("tablet") {
+            grid-template-columns: minmax(0, 1fr);
+            gap: var(--space-6);
+        }
     }
 
     @include p.below("large") {

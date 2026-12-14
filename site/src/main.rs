@@ -5,6 +5,7 @@ mod code;
 mod home;
 mod manual;
 mod route;
+mod scenes;
 
 /// The site's own classes (`style/`), which `trug build` writes.
 #[path = "style.rs"]

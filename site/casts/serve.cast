@@ -1,4 +1,4 @@
-{"version": 2, "width": 80, "height": 24}
+{"version": 2, "width": 80, "height": 11}
 [0.000, "o", "\u001b[?25l\u001b[1;36m⠋\u001b[0m   \u001b[90m0.0s\u001b[0m \u001b[1;36mquill\u001b[0m \u001b[1mserve\u001b[0m\r\n"]
 [0.100, "o", "\u001b[1A\r\u001b[J\u001b[1;36m▸\u001b[0m   \u001b[90m0.1s\u001b[0m build › reading\r\n\u001b[1;36m⠙\u001b[0m   \u001b[90m0.1s\u001b[0m \u001b[1;36mquill\u001b[0m \u001b[1mserve\u001b[0m\r\n"]
 [0.200, "o", "\u001b[2A\r\u001b[J\u001b[1;36m▸\u001b[0m   \u001b[90m0.2s\u001b[0m build\r\n\u001b[1;36m⠹\u001b[0m   \u001b[90m0.2s\u001b[0m \u001b[1;36mquill\u001b[0m \u001b[1mserve\u001b[0m\r\n"]

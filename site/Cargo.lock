@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "avt"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5388f4bc60842cc41e641528a61f70bf7c5c01ac5b9665704d87c1d495a6eedc"
+dependencies = [
+ "unicode-width",
+]
+
+[[package]]
 name = "bincode"
 version = "1.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -632,11 +641,13 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "sockel"
-version = "0.24.2"
+version = "0.24.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff8dc0d6c249349405dac9426c9e94fd9f2bc9e63f79f464c0946c6ceed73ce2"
+checksum = "51288ad6c18f1b9a4676e0a60b5d715479ff64a926543c814c6afd5ec51d8864"
 dependencies = [
+ "avt",
  "js-sys",
+ "serde_json",
  "sockel-core",
  "wasm-bindgen",
  "web-sys",
@@ -645,9 +656,9 @@ dependencies = [
 
 [[package]]
 name = "sockel-core"
-version = "0.24.2"
+version = "0.24.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1d074f8c40121c2f5ae8d7c19ad103c0aebea6c9701ecd92f387493d37c78f9"
+checksum = "72c3783e1be8c74cbeabbe09991baf24f6a042583fb5e94f086a79215b5564d5"
 dependencies = [
  "yew",
 ]
@@ -839,6 +850,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "version_check"

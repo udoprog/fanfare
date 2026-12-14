@@ -1,4 +1,4 @@
-{"version": 2, "width": 80, "height": 24}
+{"version": 2, "width": 64, "height": 14}
 [0.000, "o", "\u001b[?25l"]
 [0.400, "o", "✓   0.4s reading manifests · 3 changed\r\n"]
 [3.200, "o", "✓   2.8s building › compiling · 8 crates\r\n"]

@@ -7,6 +7,7 @@ use sockel::{
 };
 
 use crate::code::Rust;
+use crate::scenes::Scenes;
 use crate::{GITHUB, class};
 
 const CARGO_ADD: &str = "cargo add fanfare --git https://github.com/udoprog/fanfare";
@@ -284,6 +285,10 @@ pub fn Home() -> Html {
                     </div>
                 </section>
             </div>
+
+            <Section title="This is what comes out" id="look">
+                <Scenes />
+            </Section>
 
             <Section title="Your code stays about the work" id="tour">
                 <Demos />

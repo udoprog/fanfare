@@ -21,6 +21,9 @@ pub const HEADING: &str = "site-heading";
 /// `.site-lead`
 pub const LEAD: &str = "site-lead";
 
+/// `.site-lean`
+pub const LEAN: &str = "site-lean";
+
 /// `.site-link`
 pub const LINK: &str = "site-link";
 
@@ -35,6 +38,9 @@ pub const MIDDLE: &str = "site-middle";
 
 /// `.site-page`
 pub const PAGE: &str = "site-page";
+
+/// `.site-parts`
+pub const PARTS: &str = "site-parts";
 
 /// `.site-pitch`
 pub const PITCH: &str = "site-pitch";

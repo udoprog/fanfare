@@ -58,6 +58,16 @@ const PLAIN: Screen = Screen {
     ..TERMINAL
 };
 
+impl Screen {
+    const fn columns(self, columns: u16) -> Self {
+        Self { columns, ..self }
+    }
+
+    const fn rows(self, rows: u16) -> Self {
+        Self { rows, ..self }
+    }
+}
+
 pub struct Cast {
     pub name: &'static str,
     /// The exit code the example ends with.
@@ -88,10 +98,13 @@ macro_rules! cast {
 }
 
 /// Those on the site.
-pub const CASTS: [Cast; 11] = [
+pub const CASTS: [Cast; 15] = [
     cast!("check", TERMINAL, check, 1),
-    cast!("deploy", TERMINAL, deploy, 0),
-    cast!("deploy_plain", PLAIN, deploy, 0),
+    // Two of them fit next to each other.
+    cast!("deploy", TERMINAL.columns(64).rows(14), deploy, 0),
+    cast!("deploy_narrow", NARROW.rows(16), deploy, 0),
+    cast!("deploy_plain", PLAIN.columns(64).rows(14), deploy, 0),
+    cast!("deploy_plain_narrow", PLAIN.columns(44).rows(16), deploy, 0),
     cast!("deploy_all", TERMINAL, deploy_all, 1),
     cast!("deploy_all_narrow", NARROW, deploy_all, 1),
     cast!("deploy_all_plain", PLAIN, deploy_all, 1),
@@ -104,9 +117,11 @@ pub const CASTS: [Cast; 11] = [
         },
     },
     cast!("logs", TERMINAL, logs, 0),
-    cast!("results_diff", TERMINAL, results "diff", 0),
+    cast!("results_diff", TERMINAL.rows(11), results "diff", 0),
+    cast!("results_diff_narrow", NARROW.rows(11), results "diff", 0),
     cast!("results_table", TERMINAL, results "table", 0),
-    cast!("serve", TERMINAL, serve, 0),
+    cast!("serve", TERMINAL.rows(11), serve, 0),
+    cast!("serve_narrow", NARROW.rows(15), serve, 0),
 ];
 
 /// Those which only the manual has the output of.

@@ -111,10 +111,17 @@ everything else to stderr.
   a [`Table`] or a [`Diff`].
 * A **diagnostic** is a finding about something the user can fix, such as that
   of a linter. See [`Diagnostic`].
+* A **question** is for the user to answer: [`Confirm`], [`Input`] or
+  [`Secret`]. Other tasks go on behind it. Without a terminal, such as in CI, it
+  fails and says what to do instead. [`interactive()`] leaves the terminal to a
+  program, such as an editor.
 
-[`App`] ties it all together. It takes in logs, handles Ctrl-C, shows the error
-the program ends with and picks the [exit code][`App`]. Any type of error will
-do, and [`Errors`] is where you add hints and exit codes to yours.
+[`App`] ties it all together. It takes in logs, shows the error the program
+ends with and picks the [exit code][`App`]. Any type of error will do, and
+[`Errors`] is where you add hints and exit codes to yours.
+
+The first Ctrl-C asks your code to stop, which it finds out from [`Interrupt`],
+and what then ends with an error is cancelled. The second one ends the program.
 
 No async runtime is needed, and any will do.
 
@@ -173,6 +180,9 @@ let step = described.task("publishing").step("uploading");
 assert_eq!(step.outcome(), Outcome::Skipped("not public"));
 ```
 
+Where the code asks a question, give the answer with
+[`Recorder::answer`][testing::Recorder::answer].
+
 <br>
 
 ## Features
@@ -199,6 +209,7 @@ laid out for people. There is no colour in any of it, unless that was asked for.
 [`Accent`]: https://docs.rs/fanfare/latest/fanfare/enum.Accent.html
 [`activity()`]: https://docs.rs/fanfare/latest/fanfare/fn.activity.html
 [`App`]: https://docs.rs/fanfare/latest/fanfare/struct.App.html
+[`Confirm`]: https://docs.rs/fanfare/latest/fanfare/struct.Confirm.html
 [`Diagnostic`]: https://docs.rs/fanfare/latest/fanfare/struct.Diagnostic.html
 [`Diff`]: https://docs.rs/fanfare/latest/fanfare/struct.Diff.html
 [`Errors`]: https://docs.rs/fanfare/latest/fanfare/struct.Errors.html
@@ -207,11 +218,15 @@ laid out for people. There is no colour in any of it, unless that was asked for.
 [`hint()`]: https://docs.rs/fanfare/latest/fanfare/fn.hint.html
 [`inherit()`]: https://docs.rs/fanfare/latest/fanfare/fn.inherit.html
 [`inherit_async()`]: https://docs.rs/fanfare/latest/fanfare/fn.inherit_async.html
+[`Input`]: https://docs.rs/fanfare/latest/fanfare/struct.Input.html
+[`interactive()`]: https://docs.rs/fanfare/latest/fanfare/fn.interactive.html
+[`Interrupt`]: https://docs.rs/fanfare/latest/fanfare/struct.Interrupt.html
 [`List`]: https://docs.rs/fanfare/latest/fanfare/struct.List.html
 [`output()`]: https://docs.rs/fanfare/latest/fanfare/fn.output.html
 [`Parallel`]: https://docs.rs/fanfare/latest/fanfare/struct.Parallel.html
 [`progress()`]: https://docs.rs/fanfare/latest/fanfare/fn.progress.html
 [`result()`]: https://docs.rs/fanfare/latest/fanfare/fn.result.html
+[`Secret`]: https://docs.rs/fanfare/latest/fanfare/struct.Secret.html
 [`skip()`]: https://docs.rs/fanfare/latest/fanfare/fn.skip.html
 [`skip_task()`]: https://docs.rs/fanfare/latest/fanfare/fn.skip_task.html
 [`step()`]: https://docs.rs/fanfare/latest/fanfare/fn.step.html
@@ -224,3 +239,4 @@ laid out for people. There is no colour in any of it, unless that was asked for.
 [clap]: https://docs.rs/clap
 [examples]: https://github.com/udoprog/fanfare/tree/main/examples
 [manual]: https://udoprog.github.io/fanfare/#/manual/
+[testing::Recorder::answer]: https://docs.rs/fanfare/latest/fanfare/testing/struct.Recorder.html#method.answer

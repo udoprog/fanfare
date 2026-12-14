@@ -108,10 +108,17 @@
 //!   a [`Table`] or a [`Diff`].
 //! * A **diagnostic** is a finding about something the user can fix, such as that
 //!   of a linter. See [`Diagnostic`].
+//! * A **question** is for the user to answer: [`Confirm`], [`Input`] or
+//!   [`Secret`]. Other tasks go on behind it. Without a terminal, such as in CI, it
+//!   fails and says what to do instead. [`interactive()`] leaves the terminal to a
+//!   program, such as an editor.
 //!
-//! [`App`] ties it all together. It takes in logs, handles Ctrl-C, shows the error
-//! the program ends with and picks the [exit code][`App`]. Any type of error will
-//! do, and [`Errors`] is where you add hints and exit codes to yours.
+//! [`App`] ties it all together. It takes in logs, shows the error the program
+//! ends with and picks the [exit code][`App`]. Any type of error will do, and
+//! [`Errors`] is where you add hints and exit codes to yours.
+//!
+//! The first Ctrl-C asks your code to stop, which it finds out from [`Interrupt`],
+//! and what then ends with an error is cancelled. The second one ends the program.
 //!
 //! No async runtime is needed, and any will do.
 //!
@@ -169,6 +176,9 @@
 //! let step = described.task("publishing").step("uploading");
 //! assert_eq!(step.outcome(), Outcome::Skipped("not public"));
 //! ```
+//!
+//! Where the code asks a question, give the answer with
+//! [`Recorder::answer`][testing::Recorder::answer].
 //!
 //! <br>
 //!

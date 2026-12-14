@@ -59,6 +59,10 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "even
 winapi-util = "0.1.11"
 
 [[example]]
+name = "ask"
+required-features = ["clap"]
+
+[[example]]
 name = "check"
 required-features = ["clap"]
 

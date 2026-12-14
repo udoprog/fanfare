@@ -1,0 +1,91 @@
+//! Logs: what the application and its dependencies say through `tracing` and
+//! `log` is shown with the step it happened in.
+//!
+//! ```sh
+//! cargo run --all-features --example logs
+//! cargo run --all-features --example logs -- --debug
+//! RUST_LOG=registry=trace cargo run --all-features --example logs
+//! ```
+
+use std::io;
+use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
+
+use clap::Parser;
+use fanfare::{App, Flags};
+
+/// Deploy a service, and log what happens.
+#[derive(Parser)]
+struct Args {
+    #[command(flatten)]
+    flags: Flags,
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+
+    // This crate isn't called `ship`, so it has to be named.
+    let app = App::new("ship").crates([env!("CARGO_CRATE_NAME")]);
+
+    app.flags(args.flags).run(|| {
+        tracing::debug!(path = "/srv/shop/ship.toml", "found settings");
+        tracing::info!("using the settings in `ship.toml`");
+
+        fanfare::step("deploy web", || {
+            fanfare::step("pulling", pull)?;
+            fanfare::step("checking health", check_health)
+        })
+    })
+}
+
+fn pull() -> io::Result<()> {
+    let _span = tracing::info_span!("pull", image = "web").entered();
+    tracing::info!(count = 12, "using cached layers");
+
+    for layer in 0..6 {
+        fanfare::progress(layer, 6);
+        registry::fetch(layer);
+        wait(500);
+    }
+
+    Ok(())
+}
+
+fn check_health() -> io::Result<()> {
+    for attempt in 1..=3 {
+        pool::connect(attempt);
+        wait(800);
+    }
+
+    tracing::info!(status = 200, "healthy");
+    Ok(())
+}
+
+/// Stands in for a dependency which uses `tracing`.
+mod registry {
+    pub(crate) fn fetch(layer: usize) {
+        tracing::trace!(target: "registry::client", host = "registry.local", "reusing connection");
+        tracing::debug!(target: "registry::client", layer, "fetched");
+
+        if layer == 3 {
+            tracing::warn!(target: "registry::client", took = "4.1s", "the registry answered slowly");
+        }
+    }
+}
+
+/// Stands in for a dependency which uses `log`.
+mod pool {
+    pub(crate) fn connect(attempt: u32) {
+        log::debug!(target: "pool", "connecting to 10.0.0.7:443");
+
+        if attempt < 3 {
+            log::warn!(target: "pool", "connection refused, trying again");
+        }
+    }
+}
+
+/// Stands in for the actual work.
+fn wait(millis: u64) {
+    thread::sleep(Duration::from_millis(millis));
+}

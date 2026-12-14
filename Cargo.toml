@@ -40,12 +40,42 @@ clap = ["dep:clap"]
 
 [dev-dependencies]
 anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
 log = "0.4.35"
+tokio = { version = "1.54.2", features = ["rt", "macros", "time"] }
 tracing = "0.1.44"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 ctrlc = "3.5.4"
 terminal_size = "0.4.4"
+
+[[example]]
+name = "check"
+required-features = ["clap"]
+
+[[example]]
+name = "deploy"
+required-features = ["clap"]
+
+[[example]]
+name = "deploy_all"
+required-features = ["clap"]
+
+[[example]]
+name = "download"
+required-features = ["clap"]
+
+[[example]]
+name = "logs"
+required-features = ["clap"]
+
+[[example]]
+name = "results"
+required-features = ["clap"]
+
+[[example]]
+name = "serve"
+required-features = ["clap"]
 
 [package.metadata.docs.rs]
 all-features = true

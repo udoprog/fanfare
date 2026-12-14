@@ -221,12 +221,14 @@ impl Terminal {
     /// Write lines which stay, above what is drawn.
     ///
     /// They are not cut off, but left to the terminal to wrap.
+    #[cfg(test)]
     pub(crate) fn keep(&self, lines: impl IntoIterator<Item: Into<Kept>>) {
         self.update(lines, None);
     }
 
     /// Replace the lines which are redrawn. Nothing is written if they are the
     /// same as before.
+    #[cfg(test)]
     pub(crate) fn draw(&self, lines: Vec<Line>) {
         self.update(None::<Kept>, Some(lines));
     }
@@ -238,13 +240,24 @@ impl Terminal {
         kept: impl IntoIterator<Item: Into<Kept>>,
         live: Option<Vec<Line>>,
     ) {
+        self.queue(kept, live);
+        self.flush();
+    }
+
+    /// The same as [`Terminal::update`], but nothing is written until the next
+    /// [`Terminal::flush`].
+    ///
+    /// Anything can happen while writing, such as that something is logged. This
+    /// lets a caller decide on the order of lines with a lock which is gone by
+    /// then.
+    pub(crate) fn queue(&self, kept: impl IntoIterator<Item: Into<Kept>>, live: Option<Vec<Line>>) {
         // NB: This can run anything, so it is done before locking.
         let kept = kept
             .into_iter()
             .map(|line| Item::Kept(line.into()))
             .collect::<Vec<_>>();
 
-        self.change(|state| {
+        self.enqueue(|state| {
             state.items.extend(kept);
 
             if let Some(live) = live
@@ -327,10 +340,21 @@ impl Terminal {
 
     /// Change what is to be written, and write it.
     fn change(&self, f: impl FnOnce(&mut State)) {
-        let current = thread::current().id();
+        self.enqueue(f);
+        self.flush();
+    }
+
+    fn enqueue(&self, f: impl FnOnce(&mut State)) {
         let mut state = self.lock();
         f(&mut state);
         state.changed = true;
+    }
+
+    /// Write everything there is to write. If another thread is doing so already
+    /// this waits for it.
+    pub(crate) fn flush(&self) {
+        let current = thread::current().id();
+        let mut state = self.lock();
 
         while let Some(writer) = state.writer {
             if writer == current {
@@ -384,6 +408,7 @@ pub(crate) struct Suspended<'a> {
     terminal: &'a Terminal,
 }
 
+#[cfg_attr(not(test), expect(dead_code, reason = "nothing asks the user yet"))]
 impl Suspended<'_> {
     /// Write a line to stderr right away.
     pub(crate) fn line(&self, line: Line) {
@@ -667,7 +692,7 @@ pub(crate) fn clean_output(line: &[u8], coloured: bool) -> String {
 
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicU16, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, OnceLock, Weak};
@@ -679,20 +704,20 @@ mod tests {
 
     /// What was written, to one or both of stderr and stdout.
     #[derive(Clone, Default)]
-    struct Buf(Arc<Mutex<Vec<u8>>>);
+    pub(crate) struct Buf(Arc<Mutex<Vec<u8>>>);
 
     impl Buf {
-        fn text(&self) -> String {
+        pub(crate) fn text(&self) -> String {
             String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
         }
 
         /// What was written since the last time.
-        fn take(&self) -> String {
+        pub(crate) fn take(&self) -> String {
             String::from_utf8(mem::take(&mut *self.0.lock().unwrap())).unwrap()
         }
 
         /// What a terminal shows, which wraps lines that are too long for it.
-        fn shown(&self, columns: usize) -> String {
+        pub(crate) fn shown(&self, columns: usize) -> String {
             let text = self.text();
             let mut chars = text.chars();
             let mut rows = vec![String::new()];

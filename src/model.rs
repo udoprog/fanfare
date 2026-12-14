@@ -30,6 +30,7 @@ use std::time::Duration;
 
 use crate::diagnostic::Diagnostic;
 use crate::output::Printed;
+use crate::parallel::Interrupt;
 use crate::report::Errors;
 
 /// Identifies a group. No two in a process are the same.
@@ -74,6 +75,11 @@ pub(crate) trait Sink: Send + Sync {
 
     /// What the application knows about its errors, if it said so.
     fn errors(&self) -> Option<&Errors> {
+        None
+    }
+
+    /// What is set once the user wants the run to stop, if there is a way to.
+    fn interrupt(&self) -> Option<&Interrupt> {
         None
     }
 }
@@ -317,6 +323,10 @@ impl Current {
     /// What the application knows about its errors, if it said so.
     pub(crate) fn errors(&self) -> Option<&Errors> {
         self.sink.errors()
+    }
+
+    pub(crate) fn interrupt(&self) -> Option<&Interrupt> {
+        self.sink.interrupt()
     }
 
     /// Tell something about the current task or step.

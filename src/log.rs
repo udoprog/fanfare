@@ -306,6 +306,14 @@ impl Filter {
             invalid,
         }
     }
+
+    /// What takes in the events which are let through, and the directives which
+    /// make no sense.
+    pub(crate) fn into_dispatch(self) -> (Dispatch, Vec<String>) {
+        let subscriber = Registry::default().with(self.targets).with(LogLayer::new());
+
+        (subscriber.into(), self.invalid)
+    }
 }
 
 /// Filtering by span or by pattern, as `EnvFilter` and `env_logger` can, is not
@@ -361,11 +369,8 @@ fn is_none(dispatch: &Dispatch) -> bool {
 ///
 /// Errors if the process has a subscriber or a logger already.
 pub(crate) fn install(filter: Filter) -> Result<(), Error> {
-    let Filter { targets, invalid } = filter;
-
-    let subscriber = Registry::default().with(targets).with(LogLayer::new());
-
-    dispatcher::set_global_default(subscriber.into()).context(Message::InstallSubscriber)?;
+    let (dispatch, invalid) = filter.into_dispatch();
+    dispatcher::set_global_default(dispatch).context(Message::InstallSubscriber)?;
 
     // NB: The level is only known once the subscriber is in place.
     LogTracer::builder()
@@ -411,10 +416,7 @@ mod tests {
     }
 
     fn dispatch(filter: Filter) -> Dispatch {
-        Registry::default()
-            .with(filter.targets)
-            .with(LogLayer::new())
-            .into()
+        filter.into_dispatch().0
     }
 
     /// Everything logged by `f`, with a filter.

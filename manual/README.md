@@ -24,8 +24,35 @@ fn deploy(services: &[&str]) -> io::Result<()> {
 This says what happens and nothing about how it looks. There is no layout, style
 or symbol to pick, which is what makes applications built with fanfare alike.
 
-It is early days: applications can describe what they do, but nothing of it is
-drawn so far, and there is no release.
+It is early days, and there is no release.
+
+## An application
+
+`App` takes care of a run from setup to exit code, and goes in `main`:
+
+```rust
+use std::process::ExitCode;
+
+use fanfare::App;
+
+fn main() -> ExitCode {
+    App::new("ship").run(|| deploy(&["api", "web"]))
+}
+```
+
+What is described is shown on stderr, live in a terminal and as plain lines
+anywhere else, together with what is logged through `tracing` and `log`. Results
+go to stdout once everything else is over.
+
+The error the body returns is shown, unless a task already failed with it. The
+exit code is then 1, or one the application has picked for that type of error.
+
+The first Ctrl-C asks the application to stop, and the second one ends it right
+away. An error after the first one gives the exit code 130. However a run ends, a
+panic included, nothing which was being drawn is left on the terminal.
+
+There is no async runtime in fanfare. One can be started in the body, and
+`run_async` is for a `main` which is run by one already.
 
 ## Concepts
 

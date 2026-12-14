@@ -22,6 +22,20 @@ pub struct Error {
     source: Option<Box<Source>>,
 }
 
+impl Error {
+    /// Whether this is only about what the user has seen already.
+    pub(crate) fn is_told(&self) -> bool {
+        matches!(
+            self.message,
+            Message::TasksFailed { .. } | Message::Interrupted
+        )
+    }
+
+    pub(crate) fn is_interrupted(&self) -> bool {
+        matches!(self.message, Message::Interrupted)
+    }
+}
+
 #[derive(because::Message)]
 pub(crate) enum Message {
     #[message("Installing the tracing subscriber")]

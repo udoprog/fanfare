@@ -1,10 +1,13 @@
 //! Running many tasks at once.
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::future;
 use std::iter::Enumerate;
 use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::task::{Poll, Waker};
 use std::thread;
 use std::vec;
 
@@ -12,6 +15,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::describe::{Group, Task, text};
 use crate::error::{Error, Message};
+use crate::model::Current;
 use crate::report::AnyError;
 
 /// Run the same thing for many items, each as a task of one group.
@@ -68,7 +72,7 @@ impl Parallel {
             name: text(name),
             at_once: thread::available_parallelism().map_or(4, NonZero::get),
             stop_on_failure: false,
-            interrupt: DEFAULT.get().cloned(),
+            interrupt: Some(Interrupt::current()),
         }
     }
 
@@ -539,10 +543,60 @@ impl<T, E> IntoIterator for Outcomes<T, E> {
 /// assert!(matches!(outcomes.next(), Some(Outcome::NotStarted)));
 /// ```
 #[derive(Clone, Debug, Default)]
-pub struct Interrupt(Arc<AtomicBool>);
+pub struct Interrupt(Arc<State>);
 
-/// The one which Ctrl-C sets.
-static DEFAULT: OnceLock<Interrupt> = OnceLock::new();
+#[derive(Debug, Default)]
+struct State {
+    is_set: AtomicBool,
+    waiting: Mutex<Waiting>,
+    /// Notified once it is set.
+    changed: Condvar,
+}
+
+/// The futures which wait for it, by an id of their own.
+#[derive(Debug, Default)]
+struct Waiting {
+    next: u64,
+    wakers: BTreeMap<u64, Waker>,
+}
+
+impl State {
+    fn waiting(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Forgets about a future which no longer waits.
+struct Registered<'a> {
+    state: &'a State,
+    id: Option<u64>,
+}
+
+impl Registered<'_> {
+    fn register(&mut self, waker: &Waker) -> Poll<()> {
+        let mut waiting = self.state.waiting();
+
+        // NB: It is set before whoever waits is looked for, so this has to be
+        // asked while nobody can.
+        if self.state.is_set.load(Ordering::Relaxed) {
+            return Poll::Ready(());
+        }
+
+        let id = *self.id.get_or_insert(waiting.next);
+        waiting.next = waiting.next.max(id.saturating_add(1));
+        waiting.wakers.insert(id, waker.clone());
+        Poll::Pending
+    }
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            let waker = self.state.waiting().wakers.remove(&id);
+            drop(waker);
+        }
+    }
+}
 
 impl Interrupt {
     /// Make one which isn't set.
@@ -554,6 +608,35 @@ impl Interrupt {
     /// ```
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The one which is set once the user presses Ctrl-C, when running in an
+    /// [`App`].
+    ///
+    /// This is for applications with a scheduler of their own. [`Parallel`] uses
+    /// it by itself. Outside of an [`App`] this is one which nothing else sets.
+    ///
+    /// [`App`]: crate::App
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Interrupt;
+    ///
+    /// let interrupt = Interrupt::current();
+    ///
+    /// for name in ["api", "web"] {
+    ///     if interrupt.is_set() {
+    ///         break;
+    ///     }
+    ///
+    ///     fanfare::activity(name);
+    /// }
+    /// ```
+    pub fn current() -> Self {
+        Current::get()
+            .and_then(|current| current.interrupt().cloned())
+            .unwrap_or_default()
     }
 
     /// Set this, for good.
@@ -568,7 +651,12 @@ impl Interrupt {
     /// assert!(interrupt.is_set());
     /// ```
     pub fn set(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.is_set.store(true, Ordering::Relaxed);
+
+        // NB: A waker can run anything, so the lock must be gone by then.
+        let wakers = std::mem::take(&mut self.0.waiting().wakers);
+        self.0.changed.notify_all();
+        wakers.into_values().for_each(Waker::wake);
     }
 
     /// Whether this was set.
@@ -591,13 +679,80 @@ impl Interrupt {
     /// assert!(wait_for(&Interrupt::new(), || true));
     /// ```
     pub fn is_set(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.is_set.load(Ordering::Relaxed)
     }
 
-    /// Use this for every [`Parallel`] which isn't given another. Returns `false`
-    /// if there is a default already, which is then kept.
-    pub(crate) fn set_default(&self) -> bool {
-        DEFAULT.set(self.clone()).is_ok()
+    /// Block until this is set.
+    ///
+    /// # Examples
+    ///
+    /// A scheduler which waits for events can be told by one more of them:
+    ///
+    /// ```
+    /// use std::sync::mpsc;
+    /// use std::thread;
+    ///
+    /// use fanfare::Interrupt;
+    ///
+    /// enum Event {
+    ///     Interrupted,
+    /// }
+    ///
+    /// let interrupt = Interrupt::new();
+    /// let (sender, events) = mpsc::channel();
+    ///
+    /// thread::spawn({
+    ///     let interrupt = interrupt.clone();
+    ///
+    ///     move || {
+    ///         interrupt.wait();
+    ///         _ = sender.send(Event::Interrupted);
+    ///     }
+    /// });
+    ///
+    /// interrupt.set();
+    /// assert!(matches!(events.recv(), Ok(Event::Interrupted)));
+    /// ```
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    pub fn wait(&self) {
+        let mut waiting = self.0.waiting();
+
+        while !self.is_set() {
+            waiting = self
+                .0
+                .changed
+                .wait(waiting)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Wait until this is set, with any async runtime.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::pin::pin;
+    ///
+    /// use fanfare::Interrupt;
+    /// use futures_util::future::{Either, select};
+    ///
+    /// /// Returns `None` if it was interrupted.
+    /// async fn unless_interrupted<T>(work: impl Future<Output = T>) -> Option<T> {
+    ///     let interrupt = Interrupt::current();
+    ///
+    ///     match select(pin!(work), pin!(interrupt.wait_async())).await {
+    ///         Either::Left((output, _)) => Some(output),
+    ///         Either::Right(..) => None,
+    ///     }
+    /// }
+    /// ```
+    pub async fn wait_async(&self) {
+        let mut registered = Registered {
+            state: &self.0,
+            id: None,
+        };
+
+        future::poll_fn(|cx| registered.register(cx.waker())).await;
     }
 }
 
@@ -741,6 +896,47 @@ mod tests {
         F: Future,
     {
         future.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    #[test]
+    fn waiting_for_an_interrupt() {
+        struct Count(AtomicUsize);
+
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let interrupt = Interrupt::new();
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        let mut first = pin!(interrupt.wait_async());
+        let mut second = Box::pin(interrupt.wait_async());
+        let mut dropped = Box::pin(interrupt.wait_async());
+
+        for _ in 0..2 {
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            assert!(second.as_mut().poll(&mut cx).is_pending());
+            assert!(dropped.as_mut().poll(&mut cx).is_pending());
+        }
+
+        drop(dropped);
+        assert_eq!(interrupt.0.waiting().wakers.len(), 2);
+
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| interrupt.wait());
+            interrupt.set();
+            waiting.join().unwrap();
+        });
+
+        assert_eq!(count.0.load(Ordering::Relaxed), 2);
+        assert!(first.as_mut().poll(&mut cx).is_ready());
+        assert!(second.as_mut().poll(&mut cx).is_ready());
+        assert!(poll(pin!(interrupt.wait_async())).is_ready());
+        interrupt.wait();
     }
 
     /// Is pending the first time it is polled.

@@ -10,27 +10,20 @@ mod app;
 mod describe;
 mod diagnostic;
 mod error;
-#[allow(dead_code)]
 mod line;
-#[allow(dead_code)]
 mod log;
-#[allow(dead_code)]
 mod model;
-#[allow(dead_code)]
 mod output;
-#[allow(dead_code)]
 mod parallel;
 mod prompt;
-#[allow(dead_code)]
 mod render;
 mod report;
-#[allow(dead_code)]
 mod settings;
-#[allow(dead_code)]
 mod terminal;
 pub mod testing;
 mod watch;
 
+pub use self::app::App;
 pub use self::describe::{
     Group, Step, Task, activity, hint, inherit, inherit_async, output, progress, progress_bytes,
     result, skip, step, step_async, warning,

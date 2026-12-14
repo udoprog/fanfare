@@ -45,6 +45,7 @@ tracing = "0.1.44"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 ctrlc = "3.5.4"
+terminal_size = "0.4.4"
 
 [package.metadata.docs.rs]
 all-features = true

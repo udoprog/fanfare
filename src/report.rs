@@ -179,6 +179,7 @@ impl Errors {
 pub struct Report {
     failure: Failure,
     shown: bool,
+    exit_code: Option<u8>,
 }
 
 impl Report {
@@ -287,6 +288,38 @@ impl Report {
     /// ```
     pub fn is_shown(&self) -> bool {
         self.shown
+    }
+
+    /// Pick the exit code of an [`App`](crate::App) which ends with this error,
+    /// instead of 1.
+    ///
+    /// The last one which is picked counts, so the innermost cause decides.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::num::ParseIntError;
+    ///
+    /// let errors = fanfare::Errors::new()
+    ///     .on(|_: &ParseIntError, report| report.exit_with(2));
+    ///
+    /// let report = errors.report(&"http".parse::<u16>().unwrap_err());
+    /// assert_eq!(report.exit_code(), Some(2));
+    /// ```
+    pub fn exit_with(&mut self, code: u8) {
+        self.exit_code = Some(code);
+    }
+
+    /// The exit code picked with [`Report::exit_with`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let report = fanfare::Errors::new().report(&std::fmt::Error);
+    /// assert_eq!(report.exit_code(), None);
+    /// ```
+    pub fn exit_code(&self) -> Option<u8> {
+        self.exit_code
     }
 
     fn push(&mut self, message: &str) {

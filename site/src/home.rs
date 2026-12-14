@@ -277,8 +277,7 @@ pub fn Home() -> Html {
                                 <Button variant={ButtonVariant::Ghost} href="#/manual/">{ "Read the manual" }</Button>
                             </Cluster>
                             <p class={class::QUIET}>
-                                { "These are early days: applications can describe what they do, \
-                                   but nothing of it is drawn so far, and there is no release." }
+                                { "These are early days, and there is no release." }
                             </p>
                         </Stack>
                         <Rust code={EXAMPLE} />

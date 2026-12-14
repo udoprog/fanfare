@@ -445,6 +445,15 @@ impl Renderer {
         out
     }
 
+    /// What can be done about an error which was shown already, other than what
+    /// was said when a task failed with it.
+    pub(crate) fn hints(&mut self, hints: &[String]) -> Vec<Kept> {
+        let mut out = self.take_last();
+        let is_new = |hint: &&String| !self.failures.iter().any(|f| f.hints.contains(hint));
+        out.extend(hints.iter().filter(is_new).map(|h| hint_line(h).into()));
+        self.end_row(out)
+    }
+
     /// The lines of what has been running for long, for plain output. This is to
     /// be asked for every now and then, such as once each second.
     pub(crate) fn remind(&mut self, now: Duration) -> Vec<Kept> {
@@ -885,9 +894,12 @@ impl Renderer {
 
         let tasks = &group.tasks;
 
+        // NB: If everything was started by then it went as it would have anyway.
+        let is_stopped = self.stopping && group.waiting() != Some(0);
+
         let symbol = if tasks.failed > 0 || found.errors > 0 {
             FAILED
-        } else if tasks.cancelled > 0 || self.stopping {
+        } else if tasks.cancelled > 0 || is_stopped {
             CANCELLED
         } else if self.options.verbosity == Verbosity::Quiet {
             return;

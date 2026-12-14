@@ -6,7 +6,6 @@
 //! ```
 
 use std::process::ExitCode;
-use std::thread;
 use std::time::Duration;
 
 use because::Context;
@@ -138,11 +137,10 @@ fn build(service: &Service) -> Result<(), Error> {
 
 /// Stands in for the actual work, which ends early after Ctrl-C.
 fn work(millis: u64) -> Result<(), Error> {
-    if Interrupt::current().is_set() {
+    if Interrupt::current().wait_timeout(Duration::from_millis(millis)) {
         return Err(Error::from(Message::Interrupted));
     }
 
-    thread::sleep(Duration::from_millis(millis));
     Ok(())
 }
 

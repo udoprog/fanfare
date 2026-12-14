@@ -7,7 +7,6 @@
 //! ```
 
 use std::process::ExitCode;
-use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -98,15 +97,5 @@ fn find_theme(name: &str) -> Result<()> {
 
 /// Wait for a change, or for work to be done. Returns `false` after Ctrl-C.
 fn wait(millis: u64) -> bool {
-    let interrupt = Interrupt::current();
-
-    for _ in 0..millis.div_ceil(25) {
-        if interrupt.is_set() {
-            return false;
-        }
-
-        thread::sleep(Duration::from_millis(25));
-    }
-
-    true
+    !Interrupt::current().wait_timeout(Duration::from_millis(millis))
 }

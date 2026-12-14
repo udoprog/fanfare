@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
 use std::thread;
+use std::time::Duration;
 use std::vec;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -731,6 +732,51 @@ impl Interrupt {
         }
     }
 
+    /// Block until this is set, but no longer than `timeout`. Returns whether it
+    /// was set.
+    ///
+    /// Nothing can block in a browser, where this returns right away.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use fanfare::Interrupt;
+    ///
+    /// /// Look for something every now and then. Returns `None` if it was
+    /// /// interrupted.
+    /// fn poll<T>(mut look: impl FnMut() -> Option<T>) -> Option<T> {
+    ///     let interrupt = Interrupt::current();
+    ///
+    ///     loop {
+    ///         if let Some(found) = look() {
+    ///             return Some(found);
+    ///         }
+    ///
+    ///         if interrupt.wait_timeout(Duration::from_millis(10)) {
+    ///             return None;
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// let mut answers = [None, Some(42)].into_iter();
+    /// assert_eq!(poll(|| answers.next()?), Some(42));
+    /// ```
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        // NB: There is no clock in a browser, and asking for the time panics.
+        if !cfg!(all(target_family = "wasm", target_os = "unknown")) {
+            let waiting = self.0.waiting();
+
+            _ = self
+                .0
+                .changed
+                .wait_timeout_while(waiting, timeout, |_| !self.is_set());
+        }
+
+        self.is_set()
+    }
+
     /// Wait until this is set, with any async runtime.
     ///
     /// # Examples
@@ -810,7 +856,6 @@ mod tests {
     use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
     use std::task::{Context, Poll, Waker};
-    use std::time::Duration;
 
     use super::*;
     use crate::model::record::{Described, Record};
@@ -1315,6 +1360,30 @@ mod tests {
                 .await
                 .into_result()
         });
+    }
+
+    #[test]
+    fn waiting_for_a_limited_time() {
+        let interrupt = Interrupt::new();
+        assert!(!interrupt.wait_timeout(Duration::ZERO));
+        assert!(!interrupt.wait_timeout(Duration::from_millis(1)));
+
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| interrupt.wait_timeout(Duration::MAX));
+
+            // Being woken up is not enough.
+            for _ in 0..100 {
+                interrupt.0.changed.notify_all();
+                thread::yield_now();
+            }
+
+            assert!(!waiting.is_finished());
+            interrupt.set();
+            assert!(waiting.join().unwrap());
+        });
+
+        assert!(interrupt.wait_timeout(Duration::ZERO));
+        assert!(interrupt.wait_timeout(Duration::MAX));
     }
 
     #[test]

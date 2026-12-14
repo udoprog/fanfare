@@ -123,10 +123,9 @@ fn upload_image() -> Result<()> {
 
 /// Stands in for the actual work, which ends early after Ctrl-C.
 fn work(millis: u64) -> Result<()> {
-    if Interrupt::current().is_set() {
+    if Interrupt::current().wait_timeout(Duration::from_millis(millis)) {
         bail!("interrupted");
     }
 
-    thread::sleep(Duration::from_millis(millis));
     Ok(())
 }

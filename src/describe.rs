@@ -1099,7 +1099,7 @@ impl Node {
     }
 
     pub(crate) fn fail_with<M>(self, error: &impl AnyError<M>) {
-        self.fail_or_cancel(error, false);
+        self.fail_or_cancel(error);
     }
 
     /// End this because of `error`, which most likely came from an interrupt if
@@ -1107,16 +1107,12 @@ impl Node {
     /// and other work can only stop early by returning an error.
     ///
     /// Returns whether this was cancelled, and didn't fail.
-    pub(crate) fn fail_or_cancel<M>(
-        self,
-        error: &impl AnyError<M>,
-        mut is_interrupted: bool,
-    ) -> bool {
+    pub(crate) fn fail_or_cancel<M>(self, error: &impl AnyError<M>) -> bool {
         let Some(current) = &self.current else {
-            return is_interrupted;
+            return false;
         };
 
-        is_interrupted |=
+        let is_interrupted =
             current.interrupt().is_some_and(Interrupt::is_set) || was_interrupted(error.as_error());
 
         let report = match current.errors() {

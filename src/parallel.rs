@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future;
-use std::iter::Enumerate;
+use std::iter::{self, Enumerate};
 use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::task::{Poll, Waker};
+use std::task::{Poll, Wake, Waker};
 use std::thread;
 use std::time::Duration;
 use std::vec;
@@ -78,7 +78,7 @@ impl Parallel {
             name: text(name),
             at_once: thread::available_parallelism().map_or(4, NonZero::get),
             stop_on_failure: false,
-            interrupt: Some(Interrupt::current()),
+            interrupt: Current::get().and_then(|current| current.interrupt().cloned()),
         }
     }
 
@@ -123,16 +123,36 @@ impl Parallel {
         self
     }
 
-    /// Start nothing new once `interrupt` is set, instead of once the user
-    /// presses Ctrl-C.
+    /// Start nothing new once `interrupt` is set as well, and not only once the
+    /// user presses Ctrl-C.
+    ///
+    /// In the tasks, [`Interrupt::current`] is then set by either of the two, and
+    /// what ends with an error after that is cancelled. The same goes for groups
+    /// inside of them.
+    ///
+    /// Setting `interrupt` stops nothing outside of the group, and neither does
+    /// setting the current one in a task, which sets `interrupt`. Ctrl-C doesn't
+    /// set `interrupt` itself, so ask the current one whether to stop.
     ///
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Interrupt, Parallel};
+    /// use std::io;
+    ///
+    /// use fanfare::{Interrupt, Outcome, Parallel};
     ///
     /// let interrupt = Interrupt::new();
-    /// let upgrade = Parallel::new("upgrade").interrupt(&interrupt);
+    ///
+    /// let outcomes = Parallel::new("upgrade")
+    ///     .interrupt(&interrupt)
+    ///     .run([("kick", ())], |()| {
+    ///         interrupt.set();
+    ///         assert!(Interrupt::current().is_set());
+    ///         Err::<(), _>(io::Error::other("stopped"))
+    ///     });
+    ///
+    /// assert!(matches!(outcomes.into_iter().next(), Some(Outcome::Cancelled(..))));
+    /// assert!(!Interrupt::current().is_set());
     /// ```
     pub fn interrupt(mut self, interrupt: &Interrupt) -> Self {
         self.interrupt = Some(interrupt.clone());
@@ -268,7 +288,8 @@ impl Parallel {
                     };
 
                     running.push(async move {
-                        let result = task.scope_async(body(item)).await;
+                        let future = task.scope(|| body(item));
+                        let result = task.scope_async(future).await;
                         (at, run.end(task, result))
                     });
                 }
@@ -292,10 +313,21 @@ impl Parallel {
         let items = items.collect::<Vec<_>>();
         let total = items.len();
 
+        let current = Current::get().unwrap_or_else(Current::nobody);
+        let parent = current.node();
+
+        // NB: Where this runs can be in another group than where it was made.
+        let interrupt = match (self.interrupt, current.interrupt()) {
+            (Some(own), Some(around)) => own.within(around),
+            (own, around) => own.or_else(|| around.cloned()).unwrap_or_default(),
+        };
+
+        let current = current.with_interrupt(interrupt.clone());
+
         let run = Run {
-            group: Group::start(self.name, total),
+            group: Group::start_in(Some(current), parent, self.name, Some(total)),
             waiting: Mutex::new(items.into_iter().enumerate()),
-            interrupt: self.interrupt.unwrap_or_default(),
+            interrupt,
             stop_on_failure: self.stop_on_failure,
             stopped: AtomicBool::new(false),
         };
@@ -358,7 +390,7 @@ impl<I> Run<I> {
                     self.stop();
                 }
 
-                if task.0.fail_or_cancel(&error, self.interrupt.is_set()) {
+                if task.0.fail_or_cancel(&error) {
                     Outcome::Cancelled(error)
                 } else {
                     Outcome::Failed(error)
@@ -547,17 +579,20 @@ impl<T, E> IntoIterator for Outcomes<T, E> {
 /// assert!(matches!(outcomes.next(), Some(Outcome::NotStarted)));
 /// ```
 #[derive(Clone, Debug, Default)]
-pub struct Interrupt(Arc<State>);
+pub struct Interrupt {
+    /// What setting this sets.
+    own: Arc<State>,
+    /// Those of what this is used in, any of which sets this too.
+    around: Arc<[Arc<State>]>,
+}
 
 #[derive(Debug, Default)]
 struct State {
     is_set: AtomicBool,
     waiting: Mutex<Waiting>,
-    /// Notified once it is set.
-    changed: Condvar,
 }
 
-/// The futures which wait for it, by an id of their own.
+/// Those who wait for it, by an id of their own.
 #[derive(Debug, Default)]
 struct Waiting {
     next: u64,
@@ -570,7 +605,27 @@ impl State {
     }
 }
 
-/// Forgets about a future which no longer waits.
+/// Wakes up a thread which is blocked.
+#[derive(Default)]
+struct Signal {
+    is_woken: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Signal {
+    fn is_woken(&self) -> MutexGuard<'_, bool> {
+        self.is_woken.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        *self.is_woken() = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Forgets about one who no longer waits.
 struct Registered<'a> {
     state: &'a State,
     id: Option<u64>,
@@ -591,6 +646,15 @@ impl Registered<'_> {
         waiting.wakers.insert(id, waker.clone());
         Poll::Pending
     }
+}
+
+/// Have `waker` woken by any of them, unless one is set already.
+fn register(registered: &mut [Registered<'_>], waker: &Waker) -> Poll<()> {
+    if registered.iter_mut().any(|r| r.register(waker).is_ready()) {
+        return Poll::Ready(());
+    }
+
+    Poll::Pending
 }
 
 impl Drop for Registered<'_> {
@@ -617,11 +681,18 @@ impl Interrupt {
     /// The one which is set once the user presses Ctrl-C, when running in an
     /// [`App`].
     ///
+    /// In a task of a group with [one of its own], that sets it as well. Threads
+    /// and futures which run by themselves take part through [`inherit`] and
+    /// [`inherit_async`].
+    ///
     /// This is for applications with a scheduler of their own. [`Parallel`] uses
     /// it by itself. In a test, [`testing`] has one for what it records. Outside
     /// of both this is one which nothing else sets.
     ///
     /// [`App`]: crate::App
+    /// [`inherit`]: crate::inherit
+    /// [`inherit_async`]: crate::inherit_async
+    /// [one of its own]: Parallel::interrupt
     /// [`testing`]: crate::testing#ctrl-c
     ///
     /// # Examples
@@ -645,6 +716,31 @@ impl Interrupt {
             .unwrap_or_default()
     }
 
+    /// This one, which `around` sets as well. Setting it leaves `around` alone.
+    fn within(&self, around: &Self) -> Self {
+        let mut states = self.around.to_vec();
+
+        for state in around.states() {
+            if !self.states().any(|own| Arc::ptr_eq(own, state)) {
+                states.push(state.clone());
+            }
+        }
+
+        Self {
+            own: self.own.clone(),
+            around: states.into(),
+        }
+    }
+
+    fn states(&self) -> impl Iterator<Item = &Arc<State>> {
+        iter::once(&self.own).chain(self.around.iter())
+    }
+
+    fn registered(&self) -> Vec<Registered<'_>> {
+        let states = self.states();
+        states.map(|state| Registered { state, id: None }).collect()
+    }
+
     /// Set this, for good.
     ///
     /// # Examples
@@ -657,11 +753,10 @@ impl Interrupt {
     /// assert!(interrupt.is_set());
     /// ```
     pub fn set(&self) {
-        self.0.is_set.store(true, Ordering::Relaxed);
+        self.own.is_set.store(true, Ordering::Relaxed);
 
         // NB: A waker can run anything, so the lock must be gone by then.
-        let wakers = std::mem::take(&mut self.0.waiting().wakers);
-        self.0.changed.notify_all();
+        let wakers = std::mem::take(&mut self.own.waiting().wakers);
         wakers.into_values().for_each(Waker::wake);
     }
 
@@ -685,7 +780,8 @@ impl Interrupt {
     /// assert!(wait_for(&Interrupt::new(), || true));
     /// ```
     pub fn is_set(&self) -> bool {
-        self.0.is_set.load(Ordering::Relaxed)
+        self.states()
+            .any(|state| state.is_set.load(Ordering::Relaxed))
     }
 
     /// Block until this is set.
@@ -721,14 +817,14 @@ impl Interrupt {
     /// ```
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     pub fn wait(&self) {
-        let mut waiting = self.0.waiting();
+        let signal = Arc::new(Signal::default());
+        let mut registered = self.registered();
 
-        while !self.is_set() {
-            waiting = self
-                .0
+        if register(&mut registered, &signal.clone().into()).is_pending() {
+            let woken = signal
                 .changed
-                .wait(waiting)
-                .unwrap_or_else(PoisonError::into_inner);
+                .wait_while(signal.is_woken(), |is_woken| !*is_woken);
+            drop(woken);
         }
     }
 
@@ -766,12 +862,16 @@ impl Interrupt {
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
         // NB: There is no clock in a browser, and asking for the time panics.
         if !cfg!(all(target_family = "wasm", target_os = "unknown")) {
-            let waiting = self.0.waiting();
+            let signal = Arc::new(Signal::default());
+            let mut registered = self.registered();
 
-            _ = self
-                .0
-                .changed
-                .wait_timeout_while(waiting, timeout, |_| !self.is_set());
+            if register(&mut registered, &signal.clone().into()).is_pending() {
+                let woken =
+                    signal
+                        .changed
+                        .wait_timeout_while(signal.is_woken(), timeout, |is_woken| !*is_woken);
+                drop(woken);
+            }
         }
 
         self.is_set()
@@ -798,12 +898,8 @@ impl Interrupt {
     /// }
     /// ```
     pub async fn wait_async(&self) {
-        let mut registered = Registered {
-            state: &self.0,
-            id: None,
-        };
-
-        future::poll_fn(|cx| registered.register(cx.waker())).await;
+        let mut registered = self.registered();
+        future::poll_fn(|cx| register(&mut registered, cx.waker())).await;
     }
 }
 
@@ -974,7 +1070,7 @@ mod tests {
         }
 
         drop(dropped);
-        assert_eq!(interrupt.0.waiting().wakers.len(), 2);
+        assert_eq!(interrupt.own.waiting().wakers.len(), 2);
 
         thread::scope(|scope| {
             let waiting = scope.spawn(|| interrupt.wait());
@@ -1133,6 +1229,174 @@ mod tests {
             };
 
             both(parallel, &["a", "b"], body, check);
+        }
+    }
+
+    /// The steps of a task stop once `set` was called in them, on any thread.
+    fn steps_are_stopped(interrupt: &Interrupt, set: impl Fn() + Sync) {
+        let mut outcomes = Vec::new();
+
+        let described = describe(|| {
+            let group = parallel(1).interrupt(interrupt);
+
+            let ended = group.run(items(["a", "b"]), |_| {
+                crate::step("step", || {
+                    assert!(!Interrupt::current().is_set());
+                    set();
+
+                    let inherited = crate::inherit(|| {
+                        assert!(Interrupt::current().is_set());
+                        crate::step("inherited", || Err::<(), _>(io::Error::other("stopped")))
+                    });
+
+                    thread::scope(|scope| scope.spawn(inherited).join().unwrap())
+                })
+            });
+
+            outcomes = ended.into_iter().collect();
+            assert!(!Interrupt::current().is_set());
+        });
+
+        check_stopped(&outcomes, &described);
+    }
+
+    fn check_stopped(outcomes: &[Outcome<(), io::Error>], described: &Described) {
+        assert!(
+            matches!(outcomes, [Outcome::Cancelled(..), Outcome::NotStarted]),
+            "{outcomes:?}"
+        );
+
+        let cancelled = &model::Outcome::Cancelled;
+        let expected = ["a", "step", "inherited"].map(|name| (name, cancelled));
+        assert_eq!(ended(described), expected);
+    }
+
+    #[test]
+    fn steps_are_cancelled_by_the_interrupt_of_the_group() {
+        let interrupt = Interrupt::new();
+        steps_are_stopped(&interrupt, || interrupt.set());
+    }
+
+    #[test]
+    fn steps_set_the_interrupt_of_the_group() {
+        let interrupt = Interrupt::new();
+        steps_are_stopped(&interrupt, || Interrupt::current().set());
+        assert!(interrupt.is_set());
+    }
+
+    #[test]
+    fn futures_carry_the_interrupt_of_the_group() {
+        let interrupt = &Interrupt::new();
+        let mut outcomes = Vec::new();
+
+        let described = describe(|| {
+            let group = parallel(1).interrupt(interrupt);
+
+            // It isn't only there once the future is polled.
+            let future = group.run_async(items(["a", "b"]), |_| {
+                let current = Interrupt::current();
+
+                crate::step_async("step", async move {
+                    pause().await;
+                    interrupt.set();
+                    current.wait_async().await;
+
+                    let inherited = crate::inherit_async(async {
+                        pause().await;
+                        assert!(Interrupt::current().is_set());
+                        crate::step("inherited", || Err::<(), _>(io::Error::other("stopped")))
+                    });
+
+                    thread::scope(|s| s.spawn(|| block_on(inherited)).join().unwrap())
+                })
+            });
+
+            outcomes = block_on(future).into_iter().collect();
+            assert!(!Interrupt::current().is_set());
+        });
+
+        check_stopped(&outcomes, &described);
+    }
+
+    #[test]
+    fn groups_use_the_interrupt_around_them() {
+        for own in [false, true] {
+            let (around, inner) = (Interrupt::new(), Interrupt::new());
+
+            let outcomes = parallel(1).interrupt(&around).run([("a", ())], |()| {
+                let mut group = parallel(1);
+
+                if own {
+                    group = group.interrupt(&inner);
+                }
+
+                let outcomes = group.run(items(["b", "c"]), |_| {
+                    around.set();
+                    crate::step("step", || Err::<(), _>(io::Error::other("stopped")))
+                });
+
+                outcomes.into_result().map(drop)
+            });
+
+            let outcomes = outcomes.into_iter().collect::<Vec<_>>();
+            assert!(matches!(outcomes[..], [Outcome::Cancelled(..)]));
+            assert!(!inner.is_set());
+        }
+    }
+
+    #[test]
+    fn an_interrupt_stays_in_its_group() {
+        let (around, inner) = (Interrupt::new(), Interrupt::new());
+
+        let outcomes = parallel(1).interrupt(&around).run(items(["a", "b"]), |_| {
+            let group = parallel(1).interrupt(&inner);
+
+            _ = group.run([("c", ())], |()| {
+                Interrupt::current().set();
+                io::Result::Ok(())
+            });
+
+            assert!(!Interrupt::current().is_set());
+            Err::<(), _>(io::Error::other("no"))
+        });
+
+        let outcomes = outcomes.into_iter().collect::<Vec<_>>();
+        assert!(matches!(
+            outcomes[..],
+            [Outcome::Failed(..), Outcome::Failed(..)]
+        ));
+        assert!(inner.is_set());
+        assert!(!around.is_set());
+    }
+
+    #[test]
+    fn waiting_for_the_interrupt_around() {
+        for sets_own in [false, true] {
+            let (own, around) = (Interrupt::new(), Interrupt::new());
+            let both = own.within(&around).within(&around);
+            assert_eq!(both.states().count(), 2);
+
+            let mut future = pin!(both.wait_async());
+            assert!(poll(future.as_mut()).is_pending());
+            assert!(!both.wait_timeout(Duration::from_millis(1)));
+
+            thread::scope(|scope| {
+                let waiting = [
+                    scope.spawn(|| both.wait()),
+                    scope.spawn(|| assert!(both.wait_timeout(Duration::MAX))),
+                ];
+
+                if sets_own { &own } else { &around }.set();
+
+                for thread in waiting {
+                    thread.join().unwrap();
+                }
+            });
+
+            assert!(poll(future).is_ready());
+            assert_eq!((own.is_set(), around.is_set()), (sets_own, !sets_own));
+            assert!(own.own.waiting().wakers.is_empty());
+            assert!(around.own.waiting().wakers.is_empty());
         }
     }
 
@@ -1371,13 +1635,6 @@ mod tests {
         thread::scope(|scope| {
             let waiting = scope.spawn(|| interrupt.wait_timeout(Duration::MAX));
 
-            // Being woken up is not enough.
-            for _ in 0..100 {
-                interrupt.0.changed.notify_all();
-                thread::yield_now();
-            }
-
-            assert!(!waiting.is_finished());
             interrupt.set();
             assert!(waiting.join().unwrap());
         });

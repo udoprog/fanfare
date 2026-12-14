@@ -547,6 +547,30 @@ printed before
     );
 }
 
+#[test]
+fn ctrl_c_stops_a_group_with_an_interrupt_of_its_own() {
+    let fake = Fake::terminal().env("NO_COLOR", "1");
+    let own = Interrupt::new();
+
+    let code = fake.run(app(), |presenter| {
+        Parallel::new("deploy")
+            .at_once(1)
+            .interrupt(&own)
+            .run([("api", ()), ("web", ())], |()| {
+                crate::step("building", || {
+                    presenter.interrupt().set();
+                    assert!(Interrupt::current().is_set());
+                    Err::<(), _>(error("killed"))
+                })
+            })
+            .into_result()
+            .map(drop)
+    });
+
+    assert_eq!(code, ExitCode::from(130));
+    assert!(!own.is_set());
+}
+
 /// Two steps which are stopped by an error, as in work which can't be dropped.
 fn stopped() -> Result<(), anyhow::Error> {
     crate::step("deploy web", || {
@@ -962,6 +986,27 @@ fn interrupting_a_question() {
 ■   0.0s ship removing old images · cancelled
 ",
     );
+}
+
+#[test]
+fn the_interrupt_of_a_group_ends_its_question() {
+    let (fake, user) = Fake::attended();
+    let own = Interrupt::new();
+
+    let code = fake.run(app(), |presenter| {
+        let interrupt = own.clone();
+        user.meanwhile(move || interrupt.set());
+        user.act([Act::Wait]);
+
+        let group = Parallel::new("deploy").interrupt(&own);
+        let outcomes = group.run([("web", ())], |()| delete_images());
+        let outcomes = outcomes.into_iter().collect::<Vec<_>>();
+        assert!(matches!(outcomes[..], [crate::Outcome::Cancelled(..)]));
+        assert!(!presenter.interrupt().is_set());
+        ok()
+    });
+
+    assert_eq!(code, ExitCode::SUCCESS);
 }
 
 #[test]

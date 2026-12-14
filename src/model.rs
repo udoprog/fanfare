@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use crate::app;
 use crate::diagnostic::Diagnostic;
 use crate::error::Error;
 use crate::output::Printed;
@@ -313,6 +314,24 @@ pub(crate) struct Current {
     /// Whether the terminal was left to this already, so that there is no need to
     /// wait for a turn.
     has_terminal: bool,
+    /// That of the group it runs in, used instead of the one of the sink.
+    interrupt: Option<Interrupt>,
+}
+
+/// There is nobody to tell, but there is still something to carry along.
+struct Nobody;
+
+impl Sink for Nobody {
+    fn send(&self, _: Change) {}
+
+    // NB: The user is still there.
+    fn ask(&self, asking: &Asking<'_>) -> Result<String, Error> {
+        app::alone().sink.ask(asking)
+    }
+
+    fn waits_for_answers(&self) -> bool {
+        app::alone().sink.waits_for_answers()
+    }
 }
 
 impl Current {
@@ -321,7 +340,12 @@ impl Current {
             sink,
             node,
             has_terminal: false,
+            interrupt: None,
         }
+    }
+
+    pub(crate) fn nobody() -> Self {
+        Self::new(Arc::new(Nobody), None)
     }
 
     /// What was last entered on this thread and not left, or else the default
@@ -380,6 +404,14 @@ impl Current {
         }
     }
 
+    /// The same, with what stops the work which is done in it.
+    pub(crate) fn with_interrupt(self, interrupt: Interrupt) -> Self {
+        Self {
+            interrupt: Some(interrupt),
+            ..self
+        }
+    }
+
     pub(crate) fn node(&self) -> Option<NodeId> {
         self.node
     }
@@ -394,7 +426,7 @@ impl Current {
     }
 
     pub(crate) fn interrupt(&self) -> Option<&Interrupt> {
-        self.sink.interrupt()
+        self.interrupt.as_ref().or_else(|| self.sink.interrupt())
     }
 
     /// Whether a step of the current task or step failed with this already.
@@ -409,11 +441,14 @@ impl Current {
         question: &Question,
         is_dropped: &dyn Fn() -> bool,
     ) -> Result<String, Error> {
+        // NB: The sink only knows about its own interrupt.
+        let is_interrupted = || self.interrupt.as_ref().is_some_and(Interrupt::is_set);
+
         self.sink.ask(&Asking {
             question,
             node: self.node,
             has_terminal: self.has_terminal,
-            is_dropped,
+            is_dropped: &|| is_dropped() || is_interrupted(),
         })
     }
 

@@ -2,3 +2,7 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
+
+[[disallowed-macros]]
+path = "std::thread_local"
+reason = "state belongs to a handle which is passed around"

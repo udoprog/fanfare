@@ -781,12 +781,13 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Failure, Level, LogEvent, Unit};
+    use super::super::{Failure, Ids, Level, LogEvent, Unit};
     use super::*;
 
     /// A state where time only passes when told to.
     struct Run {
         state: State,
+        ids: Ids,
         now: Duration,
     }
 
@@ -794,6 +795,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 state: State::default(),
+                ids: Ids::default(),
                 now: Duration::ZERO,
             }
         }
@@ -807,7 +809,7 @@ mod tests {
         }
 
         fn group(&mut self, name: &str, total: Option<u64>) -> GroupId {
-            let id = GroupId::next();
+            let id = self.ids.group();
             let name = name.to_owned();
             self.group_in(None, id, name, total);
             id
@@ -831,14 +833,14 @@ mod tests {
         }
 
         fn task(&mut self, group: GroupId, name: &str) -> NodeId {
-            let id = NodeId::next();
+            let id = self.ids.node();
             let name = name.to_owned();
             assert_eq!(self.apply(Change::TaskStarted { id, group, name }), []);
             id
         }
 
         fn step(&mut self, parent: NodeId, name: &str) -> NodeId {
-            let id = NodeId::next();
+            let id = self.ids.node();
             let name = name.to_owned();
             assert_eq!(self.apply(Change::StepStarted { id, parent, name }), []);
             id
@@ -1193,7 +1195,7 @@ mod tests {
 
         let task = run.task(group, "another");
         let step = run.step(task, "step");
-        let id = GroupId::next();
+        let id = run.ids.group();
         run.group_in(Some(step), id, String::from("inner"), None);
         let nested = run.task(id, "nested");
         let inner = run.step(nested, "step");
@@ -1205,12 +1207,12 @@ mod tests {
         assert_eq!(run.end_one(step, Outcome::Ok).outcome, Outcome::Ok);
         assert_eq!(run.end_one(task, Outcome::Ok).outcome, Outcome::Ok);
 
-        let watch = NodeId::next();
+        let watch = run.ids.node();
         let name = String::from("serve");
         let id = watch;
         run.apply(Change::WatchStarted { id, group, name });
 
-        let build = NodeId::next();
+        let build = run.ids.node();
         run.apply(Change::BuildStarted {
             id: build,
             watch,
@@ -1303,7 +1305,7 @@ mod tests {
     fn builds_of_a_watch() {
         let mut run = Run::new();
         let group = run.group("serve", Some(1));
-        let watch = NodeId::next();
+        let watch = run.ids.node();
 
         run.apply(Change::WatchStarted {
             id: watch,
@@ -1312,7 +1314,7 @@ mod tests {
         });
 
         let build = |run: &mut Run, watch, outcome| {
-            let id = NodeId::next();
+            let id = run.ids.node();
 
             run.apply(Change::BuildStarted {
                 id,
@@ -1358,7 +1360,7 @@ mod tests {
         let before = run.state.nodes.clone();
 
         run.apply(Change::BuildStarted {
-            id: NodeId::next(),
+            id: run.ids.node(),
             watch: task,
             name: String::from("build"),
             trigger: None,
@@ -1406,7 +1408,7 @@ mod tests {
         let task = run.task(outer, "task");
         let step = run.step(task, "step");
         let start = |run: &mut Run, parent, name: &str, total| {
-            let id = GroupId::next();
+            let id = run.ids.group();
             run.group_in(Some(parent), id, name.to_owned(), total);
             id
         };
@@ -1472,7 +1474,7 @@ mod tests {
         let mut run = Run::new();
         let outer = run.group("outer", None);
         let task = run.task(outer, "task");
-        let inner = GroupId::next();
+        let inner = run.ids.group();
         run.group_in(Some(task), inner, String::from("inner"), None);
         run.task(inner, "a");
         let ended = run.state.end_all(run.now);
@@ -1503,13 +1505,13 @@ mod tests {
             spans: Vec::new(),
         };
 
-        for id in [ended, NodeId::next()] {
+        for id in [ended, run.ids.node()] {
             run.step(id, "ignored");
             run.tell(id, Feedback::Result(name()));
             assert_eq!(run.end(id, Outcome::Ok), []);
         }
 
-        for id in [over, GroupId::next()] {
+        for id in [over, run.ids.group()] {
             run.task(id, "ignored");
             assert_eq!(run.apply(Change::GroupTotal { id, total: 9 }), []);
             assert_eq!(run.apply(Change::GroupEnded { id }), []);

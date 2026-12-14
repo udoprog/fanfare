@@ -17,7 +17,6 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use crate::describe::{Group, Scope, Task, text};
 use crate::error::{Error, Message};
 use crate::host::Host;
-use crate::model::Current;
 use crate::report::AnyError;
 
 /// Run the same thing for many items, each as a task of one group.
@@ -59,8 +58,8 @@ use crate::report::AnyError;
 #[derive(Debug)]
 #[must_use = "nothing is done until this is run"]
 pub struct Parallel {
-    /// What it is a part of, or `None` for what is current where it is run.
-    scope: Option<Scope>,
+    /// What it is a part of.
+    scope: Scope,
     name: String,
     at_once: usize,
     stop_on_failure: bool,
@@ -68,35 +67,13 @@ pub struct Parallel {
 }
 
 impl Parallel {
-    /// Name what is done, such as `upgrade`.
-    ///
-    /// It is a part of what is currently going on where it is run. Use
-    /// [`Scope::parallel`] to say what it is a part of.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use fanfare::Parallel;
-    ///
-    /// let upgrade = Parallel::new("upgrade");
-    /// ```
-    pub fn new(name: impl fmt::Display) -> Self {
-        let interrupt = Current::get().and_then(|current| current.interrupt().cloned());
-        Self::with(None, name, interrupt)
-    }
-
-    /// One which is a part of `scope`.
-    pub(crate) fn new_in(scope: &Scope, name: impl fmt::Display) -> Self {
-        Self::with(Some(scope.clone()), name, None)
-    }
-
-    fn with(scope: Option<Scope>, name: impl fmt::Display, interrupt: Option<Interrupt>) -> Self {
+    pub(crate) fn new(scope: &Scope, name: impl fmt::Display) -> Self {
         Self {
-            scope,
+            scope: scope.clone(),
             name: text(name),
             at_once: thread::available_parallelism().map_or(4, NonZero::get),
             stop_on_failure: false,
-            interrupt,
+            interrupt: None,
         }
     }
 
@@ -223,7 +200,8 @@ impl Parallel {
     {
         use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-        use crate::describe::inherit_in;
+        use crate::host;
+        use crate::log::Logs;
 
         let at_once = self.at_once;
         let (run, total, scope) = self.start(items);
@@ -232,7 +210,7 @@ impl Parallel {
             let mut ended = Vec::new();
 
             while let Some(Next { at, task, item }) = run.next() {
-                let result = catch_unwind(AssertUnwindSafe(|| task.enter(|| body(&task, item))));
+                let result = catch_unwind(AssertUnwindSafe(|| body(&task, item)));
 
                 let result = result.unwrap_or_else(|panic| {
                     run.stop();
@@ -245,19 +223,25 @@ impl Parallel {
             ended
         };
 
+        // NB: A subscriber can be there for this thread alone, such as in a test.
+        let logs = Logs::current();
+
         let ended = thread::scope(|threads| {
             // The tasks are left to fewer threads if there can't be as many.
             let spawned = (1..at_once.min(total))
                 .map_while(|_| {
-                    thread::Builder::new()
-                        .spawn_scoped(threads, inherit_in(&scope, work))
-                        .ok()
+                    let work = host::thread(&scope, || {
+                        let _entered = logs.enter();
+                        work()
+                    });
+
+                    thread::Builder::new().spawn_scoped(threads, work).ok()
                 })
                 .collect::<Vec<_>>();
 
             let mut ended = work();
 
-            if let Some(host) = scope.0.as_ref().and_then(Current::host) {
+            if let Some(host) = scope.host() {
                 host.join();
             }
 
@@ -322,8 +306,7 @@ impl Parallel {
                     };
 
                     running.push(async move {
-                        let future = task.enter(|| body(Scope::clone(&task), item));
-                        let result = task.follow(future).await;
+                        let result = body(Scope::clone(&task), item).await;
                         (at, run.end(task, result))
                     });
                 }
@@ -348,21 +331,17 @@ impl Parallel {
         let items = items.collect::<Vec<_>>();
         let total = items.len();
 
-        let scope = self.scope.unwrap_or_else(Scope::current);
-        let current = scope.0.unwrap_or_else(Current::nobody);
-        let parent = current.node();
+        let parent = self.scope.node();
 
-        // NB: Where this runs can be in another group than where it was made.
-        let interrupt = match (self.interrupt, current.interrupt()) {
+        let interrupt = match (self.interrupt, self.scope.stopped_by()) {
             (Some(own), Some(around)) => own.within(around),
             (own, around) => own.or_else(|| around.cloned()).unwrap_or_default(),
         };
 
-        let current = current.with_interrupt(interrupt.clone());
-        let scope = Scope(Some(current.clone()));
+        let scope = self.scope.with_interrupt(interrupt.clone());
 
         let run = Run {
-            group: Group::start_in(Some(current), parent, self.name, Some(total)),
+            group: Group::start_in(&scope, parent, self.name, Some(total)),
             waiting: Mutex::new(items.into_iter().enumerate()),
             interrupt,
             stop_on_failure: self.stop_on_failure,
@@ -737,42 +716,6 @@ impl Interrupt {
         Self::default()
     }
 
-    /// The one which is set once the user presses Ctrl-C, when running in an
-    /// [`App`].
-    ///
-    /// In a task of a group with [one of its own], that sets it as well. Threads
-    /// and futures which run by themselves take part through [`inherit`] and
-    /// [`inherit_async`].
-    ///
-    /// This is for applications with a scheduler of their own. [`Parallel`] uses
-    /// it by itself. In a test, [`testing`] has one for what it records. Outside
-    /// of both this is one which nothing else sets.
-    ///
-    /// [`App`]: crate::App
-    /// [`inherit`]: crate::inherit
-    /// [`inherit_async`]: crate::inherit_async
-    /// [one of its own]: Parallel::interrupt
-    /// [`testing`]: crate::testing#ctrl-c
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use fanfare::Interrupt;
-    ///
-    /// let interrupt = Interrupt::current();
-    ///
-    /// for name in ["api", "web"] {
-    ///     if interrupt.is_set() {
-    ///         break;
-    ///     }
-    ///
-    ///     fanfare::activity(name);
-    /// }
-    /// ```
-    pub fn current() -> Self {
-        Scope::current().interrupt()
-    }
-
     /// The same, which is waited for in `host`.
     pub(crate) fn in_host(self, host: Option<Arc<dyn Host>>) -> Self {
         Self { host, ..self }
@@ -1013,26 +956,29 @@ mod tests {
 
     use super::*;
     use crate::model::record::{Described, Record};
-    use crate::model::{self, Change, Current, Sink};
+    use crate::model::{self, Change, Ids, Sink};
+    use crate::testing::Recorder;
 
     #[derive(Default)]
-    struct TestSink(Mutex<Record>);
+    struct TestSink {
+        record: Mutex<Record>,
+        ids: Ids,
+    }
 
     impl Sink for TestSink {
         fn send(&self, change: Change) {
-            self.0.lock().unwrap().apply(change, Duration::ZERO);
+            self.record.lock().unwrap().apply(change, Duration::ZERO);
+        }
+
+        fn ids(&self) -> &Ids {
+            &self.ids
         }
     }
 
-    fn describe(f: impl FnOnce()) -> Described {
+    fn describe(f: impl FnOnce(&Scope)) -> Described {
         let sink = Arc::new(TestSink::default());
-
-        {
-            let _entered = Current::new(sink.clone(), None).enter();
-            f();
-        }
-
-        let record = std::mem::take(&mut *sink.0.lock().unwrap());
+        f(&Scope::new(sink.clone()));
+        let record = std::mem::take(&mut *sink.record.lock().unwrap());
         record.finish(Duration::ZERO)
     }
 
@@ -1040,15 +986,15 @@ mod tests {
         names.map(|name| (name, name))
     }
 
-    fn parallel(at_once: usize) -> Parallel {
-        Parallel::new("group").at_once(at_once)
+    fn parallel(scope: &Scope, at_once: usize) -> Parallel {
+        scope.parallel("group").at_once(at_once)
     }
 
     /// Run with both threads and futures, which are to do the same.
     fn both(
-        parallel: impl Fn() -> Parallel,
+        parallel: impl Fn(&Scope) -> Parallel,
         names: &[&'static str],
-        body: impl Fn(&str) -> io::Result<usize> + Sync,
+        body: impl Fn(&Scope, &str) -> io::Result<usize> + Sync,
         check: impl Fn(Vec<Outcome<usize, String>>, Described),
     ) {
         fn outcomes(outcomes: Outcomes<usize, io::Error>) -> Vec<Outcome<usize, String>> {
@@ -1065,16 +1011,15 @@ mod tests {
         let items = || names.iter().map(|name| (name, *name));
         let mut result = Vec::new();
 
-        let described =
-            describe(|| result = outcomes(parallel().run(items(), |_, name| body(name))));
+        let described = describe(|scope| result = outcomes(parallel(scope).run(items(), &body)));
         check(result, described);
 
         let mut result = Vec::new();
 
-        let described = describe(|| {
-            let future = parallel().run_async(items(), async |_, name| {
+        let described = describe(|scope| {
+            let future = parallel(scope).run_async(items(), async |scope, name| {
                 pause().await;
-                body(name)
+                body(&scope, name)
             });
 
             result = outcomes(block_on(future));
@@ -1131,8 +1076,8 @@ mod tests {
         drop(dropped);
         assert_eq!(interrupt.own.waiting().wakers.len(), 2);
 
-        thread::scope(|scope| {
-            let waiting = scope.spawn(|| interrupt.wait());
+        thread::scope(|threads| {
+            let waiting = threads.spawn(|| interrupt.wait());
             interrupt.set();
             waiting.join().unwrap();
         });
@@ -1179,7 +1124,12 @@ mod tests {
         };
 
         let names = ["ccc", "a", "bb"];
-        both(|| parallel(2), &names, |name| Ok(name.len()), check);
+        both(
+            |scope| parallel(scope, 2),
+            &names,
+            |_, name| Ok(name.len()),
+            check,
+        );
     }
 
     #[test]
@@ -1189,12 +1139,12 @@ mod tests {
             assert_eq!(described.groups[0].group.total, Some(0));
         };
 
-        both(|| parallel(2), &[], |_| Ok(0), check);
+        both(|scope| parallel(scope, 2), &[], |_, _| Ok(0), check);
     }
 
     #[test]
     fn goes_on_after_a_failure() {
-        let body = |name: &str| match name {
+        let body = |_: &Scope, name: &str| match name {
             "b" => Err(io::Error::other("no")),
             _ => Ok(1),
         };
@@ -1211,14 +1161,14 @@ mod tests {
             assert_eq!(not_started(&described), Some(0));
         };
 
-        both(|| parallel(1), &["a", "b", "c"], body, check);
+        both(|scope| parallel(scope, 1), &["a", "b", "c"], body, check);
     }
 
     #[test]
     fn skipped_tasks_return_as_usual() {
-        let body = |name: &str| {
+        let body = |scope: &Scope, name: &str| {
             if name == "b" {
-                crate::skip_task("not needed");
+                scope.skip_task("not needed");
             }
 
             Ok(1)
@@ -1236,7 +1186,7 @@ mod tests {
             assert_eq!(described.groups[0].group.tasks.skipped, 1);
         };
 
-        both(|| parallel(1), &["a", "b"], body, check);
+        both(|scope| parallel(scope, 1), &["a", "b"], body, check);
     }
 
     #[test]
@@ -1248,8 +1198,8 @@ mod tests {
             assert_eq!(not_started(&described), Some(2));
         };
 
-        let parallel = || parallel(1).stop_on_failure();
-        let body = |_: &str| Err(io::Error::other("no"));
+        let parallel = |scope: &Scope| parallel(scope, 1).stop_on_failure();
+        let body = |_: &Scope, _: &str| Err(io::Error::other("no"));
         both(parallel, &["a", "b", "c"], body, check);
     }
 
@@ -1258,13 +1208,13 @@ mod tests {
         for fails in [false, true] {
             let interrupt = Mutex::new(Interrupt::new());
 
-            let parallel = || {
+            let parallel = |scope: &Scope| {
                 let mut interrupt = interrupt.lock().unwrap();
                 *interrupt = Interrupt::new();
-                parallel(1).interrupt(&interrupt)
+                parallel(scope, 1).interrupt(&interrupt)
             };
 
-            let body = |_: &str| {
+            let body = |_: &Scope, _: &str| {
                 interrupt.lock().unwrap().set();
 
                 if fails {
@@ -1292,28 +1242,29 @@ mod tests {
     }
 
     /// The steps of a task stop once `set` was called in them, on any thread.
-    fn steps_are_stopped(interrupt: &Interrupt, set: impl Fn() + Sync) {
+    fn steps_are_stopped(interrupt: &Interrupt, set: impl Fn(&Scope) + Sync) {
         let mut outcomes = Vec::new();
 
-        let described = describe(|| {
-            let group = parallel(1).interrupt(interrupt);
+        let described = describe(|scope| {
+            let group = parallel(scope, 1).interrupt(interrupt);
 
-            let ended = group.run(items(["a", "b"]), |_, _| {
-                crate::step("step", || {
-                    assert!(!Interrupt::current().is_set());
-                    set();
+            let ended = group.run(items(["a", "b"]), |scope, _| {
+                scope.step("step").run(|scope| {
+                    assert!(!scope.interrupt().is_set());
+                    set(scope);
 
-                    let inherited = crate::inherit(|| {
-                        assert!(Interrupt::current().is_set());
-                        crate::step("inherited", || Err::<(), _>(io::Error::other("stopped")))
-                    });
+                    let inside = || {
+                        assert!(scope.interrupt().is_set());
+                        let step = scope.step("inside");
+                        step.run(|_| Err::<(), _>(io::Error::other("stopped")))
+                    };
 
-                    thread::scope(|scope| scope.spawn(inherited).join().unwrap())
+                    thread::scope(|threads| threads.spawn(inside).join().unwrap())
                 })
             });
 
             outcomes = ended.into_iter().collect();
-            assert!(!Interrupt::current().is_set());
+            assert!(!scope.interrupt().is_set());
         });
 
         check_stopped(&outcomes, &described);
@@ -1326,20 +1277,20 @@ mod tests {
         );
 
         let cancelled = &model::Outcome::Cancelled;
-        let expected = ["a", "step", "inherited"].map(|name| (name, cancelled));
+        let expected = ["a", "step", "inside"].map(|name| (name, cancelled));
         assert_eq!(ended(described), expected);
     }
 
     #[test]
     fn steps_are_cancelled_by_the_interrupt_of_the_group() {
         let interrupt = Interrupt::new();
-        steps_are_stopped(&interrupt, || interrupt.set());
+        steps_are_stopped(&interrupt, |_| interrupt.set());
     }
 
     #[test]
     fn steps_set_the_interrupt_of_the_group() {
         let interrupt = Interrupt::new();
-        steps_are_stopped(&interrupt, || Interrupt::current().set());
+        steps_are_stopped(&interrupt, |scope| scope.interrupt().set());
         assert!(interrupt.is_set());
     }
 
@@ -1348,30 +1299,29 @@ mod tests {
         let interrupt = &Interrupt::new();
         let mut outcomes = Vec::new();
 
-        let described = describe(|| {
-            let group = parallel(1).interrupt(interrupt);
+        let described = describe(|scope| {
+            let group = parallel(scope, 1).interrupt(interrupt);
 
-            // It isn't only there once the future is polled.
-            let future = group.run_async(items(["a", "b"]), |_, _| {
-                let current = Interrupt::current();
-
-                crate::step_async("step", async move {
+            let future = group.run_async(items(["a", "b"]), async |scope, _| {
+                let step = scope.step("step").run_async(async |scope| {
                     pause().await;
                     interrupt.set();
-                    current.wait_async().await;
+                    scope.interrupt().wait_async().await;
 
-                    let inherited = crate::inherit_async(async {
+                    let inside = scope.step("inside").run_async(async |scope| {
                         pause().await;
-                        assert!(Interrupt::current().is_set());
-                        crate::step("inherited", || Err::<(), _>(io::Error::other("stopped")))
+                        assert!(scope.interrupt().is_set());
+                        Err::<(), _>(io::Error::other("stopped"))
                     });
 
-                    thread::scope(|s| s.spawn(|| block_on(inherited)).join().unwrap())
-                })
+                    thread::scope(|s| s.spawn(|| block_on(inside)).join().unwrap())
+                });
+
+                step.await
             });
 
             outcomes = block_on(future).into_iter().collect();
-            assert!(!Interrupt::current().is_set());
+            assert!(!scope.interrupt().is_set());
         });
 
         check_stopped(&outcomes, &described);
@@ -1382,16 +1332,21 @@ mod tests {
         for own in [false, true] {
             let (around, inner) = (Interrupt::new(), Interrupt::new());
 
-            let outcomes = parallel(1).interrupt(&around).run([("a", ())], |_, ()| {
-                let mut group = parallel(1);
+            let recorder = Recorder::new();
+            let group = parallel(&recorder, 1).interrupt(&around);
+
+            let outcomes = group.run([("a", ())], |scope, ()| {
+                let mut group = parallel(scope, 1);
 
                 if own {
                     group = group.interrupt(&inner);
                 }
 
-                let outcomes = group.run(items(["b", "c"]), |_, _| {
+                let outcomes = group.run(items(["b", "c"]), |scope, _| {
                     around.set();
-                    crate::step("step", || Err::<(), _>(io::Error::other("stopped")))
+                    scope
+                        .step("step")
+                        .run(|_| Err::<(), _>(io::Error::other("stopped")))
                 });
 
                 outcomes.into_result().map(drop)
@@ -1407,19 +1362,20 @@ mod tests {
     fn an_interrupt_stays_in_its_group() {
         let (around, inner) = (Interrupt::new(), Interrupt::new());
 
-        let outcomes = parallel(1)
-            .interrupt(&around)
-            .run(items(["a", "b"]), |_, _| {
-                let group = parallel(1).interrupt(&inner);
+        let outcomes =
+            parallel(&Recorder::new(), 1)
+                .interrupt(&around)
+                .run(items(["a", "b"]), |scope, _| {
+                    let group = parallel(scope, 1).interrupt(&inner);
 
-                _ = group.run([("c", ())], |_, ()| {
-                    Interrupt::current().set();
-                    io::Result::Ok(())
+                    _ = group.run([("c", ())], |scope, ()| {
+                        scope.interrupt().set();
+                        io::Result::Ok(())
+                    });
+
+                    assert!(!scope.interrupt().is_set());
+                    Err::<(), _>(io::Error::other("no"))
                 });
-
-                assert!(!Interrupt::current().is_set());
-                Err::<(), _>(io::Error::other("no"))
-            });
 
         let outcomes = outcomes.into_iter().collect::<Vec<_>>();
         assert!(matches!(
@@ -1441,10 +1397,10 @@ mod tests {
             assert!(poll(future.as_mut()).is_pending());
             assert!(!both.wait_timeout(Duration::from_millis(1)));
 
-            thread::scope(|scope| {
+            thread::scope(|threads| {
                 let waiting = [
-                    scope.spawn(|| both.wait()),
-                    scope.spawn(|| assert!(both.wait_timeout(Duration::MAX))),
+                    threads.spawn(|| both.wait()),
+                    threads.spawn(|| assert!(both.wait_timeout(Duration::MAX))),
                 ];
 
                 if sets_own { &own } else { &around }.set();
@@ -1465,8 +1421,8 @@ mod tests {
     fn what_runs_is_left_to_end() {
         let interrupt = Interrupt::new();
 
-        let described = describe(|| {
-            let parallel = parallel(2).interrupt(&interrupt);
+        let described = describe(|scope| {
+            let parallel = parallel(scope, 2).interrupt(&interrupt);
 
             let future = parallel.run_async(items(["a", "b", "c"]), async |_, name| {
                 if name == "a" {
@@ -1492,7 +1448,7 @@ mod tests {
         let barrier = Barrier::new(3);
         let running = AtomicUsize::new(0);
 
-        let outcomes = parallel(3).run((0..9).map(|n| (n, n)), |_, _| {
+        let outcomes = parallel(&Recorder::new(), 3).run((0..9).map(|n| (n, n)), |_, _| {
             let others = running.fetch_add(1, Ordering::SeqCst);
             barrier.wait();
             running.fetch_sub(1, Ordering::SeqCst);
@@ -1508,13 +1464,14 @@ mod tests {
         let running = AtomicUsize::new(0);
         let most = AtomicUsize::new(0);
 
-        let future = parallel(3).run_async((0..9).map(|n| (n, n)), async |_, _| {
-            let others = running.fetch_add(1, Ordering::SeqCst);
-            most.fetch_max(others + 1, Ordering::SeqCst);
-            pause().await;
-            running.fetch_sub(1, Ordering::SeqCst);
-            io::Result::Ok(())
-        });
+        let future =
+            parallel(&Recorder::new(), 3).run_async((0..9).map(|n| (n, n)), async |_, _| {
+                let others = running.fetch_add(1, Ordering::SeqCst);
+                most.fetch_max(others + 1, Ordering::SeqCst);
+                pause().await;
+                running.fetch_sub(1, Ordering::SeqCst);
+                io::Result::Ok(())
+            });
 
         assert_eq!(block_on(future).into_result().unwrap().len(), 9);
         assert_eq!(most.into_inner(), 3);
@@ -1523,18 +1480,18 @@ mod tests {
     #[test]
     fn at_least_one_at_once() {
         both(
-            || parallel(0),
+            |scope| parallel(scope, 0),
             &["a"],
-            |_| Ok(1),
+            |_, _| Ok(1),
             |outcomes, _| assert_eq!(outcomes, [Outcome::Ok(1)]),
         );
     }
 
     #[test]
     fn feedback_is_about_the_task() {
-        let body = |name: &str| {
-            crate::result(name);
-            crate::step("step", || io::Result::Ok(1))
+        let body = |scope: &Scope, name: &str| {
+            scope.result(name);
+            scope.step("step").run(|_| io::Result::Ok(1))
         };
 
         let check = |_: Vec<_>, described: Described| {
@@ -1545,7 +1502,7 @@ mod tests {
             }
         };
 
-        both(|| parallel(2), &["a", "b"], body, check);
+        both(|scope| parallel(scope, 2), &["a", "b"], body, check);
     }
 
     #[test]
@@ -1554,11 +1511,11 @@ mod tests {
         for at_once in [1, 2] {
             let barrier = Barrier::new(at_once);
 
-            let described = describe(|| {
+            let described = describe(|scope| {
                 let names = items(["a", "b", "c", "d"]);
 
                 let panic = catch_unwind(AssertUnwindSafe(|| {
-                    parallel(at_once).run(names, |_, name| {
+                    parallel(scope, at_once).run(names, |_, name| {
                         // Both threads are busy, so any of them can get `a`.
                         if at_once == 1 || name == "a" || name == "b" {
                             barrier.wait();
@@ -1585,10 +1542,10 @@ mod tests {
 
     #[test]
     fn panics_of_futures_are_passed_on() {
-        let described = describe(|| {
+        let described = describe(|scope| {
             let panic = catch_unwind(AssertUnwindSafe(|| {
                 block_on(
-                    parallel(2).run_async(items(["a", "b", "c"]), async |_, name| {
+                    parallel(scope, 2).run_async(items(["a", "b", "c"]), async |_, name| {
                         if name == "b" {
                             panic!("on purpose");
                         }
@@ -1599,7 +1556,6 @@ mod tests {
             }));
 
             assert!(panic.is_err());
-            assert!(Current::get().unwrap().node().is_none());
         });
 
         let cancelled = &model::Outcome::Cancelled;
@@ -1608,8 +1564,8 @@ mod tests {
 
     #[test]
     fn dropping_the_future_cancels() {
-        let described = describe(|| {
-            let future = parallel(2).run_async(items(["a", "b", "c"]), async |_, _| {
+        let described = describe(|scope| {
+            let future = parallel(scope, 2).run_async(items(["a", "b", "c"]), async |_, _| {
                 future::pending::<io::Result<()>>().await
             });
 
@@ -1625,7 +1581,9 @@ mod tests {
     fn futures_can_be_spawned() {
         fn check(_: impl Send + 'static) {}
 
-        check(parallel(1).run_async([("a", 1)], async |_, n| {
+        let scope = Recorder::new();
+
+        check(parallel(&scope, 1).run_async([("a", 1)], async |_, n| {
             pause().await;
             anyhow::Ok(n)
         }));
@@ -1633,7 +1591,7 @@ mod tests {
         let names = vec![String::from("a")];
         let items = names.into_iter().map(|name| (name.clone(), name));
 
-        check(parallel(1).run_async(items, |_, name| async move {
+        check(parallel(&scope, 1).run_async(items, |_, name| async move {
             pause().await;
             io::Result::Ok(name)
         }));
@@ -1682,7 +1640,7 @@ mod tests {
             let urls = [String::from("url")];
             let (client, items) = (&client, urls.iter().map(|url| (url, url)));
 
-            parallel(2)
+            parallel(&Recorder::new(), 2)
                 .run_async(items, |_, url| async move { fetch(client, url).await })
                 .await
                 .into_result()
@@ -1695,8 +1653,8 @@ mod tests {
         assert!(!interrupt.wait_timeout(Duration::ZERO));
         assert!(!interrupt.wait_timeout(Duration::from_millis(1)));
 
-        thread::scope(|scope| {
-            let waiting = scope.spawn(|| interrupt.wait_timeout(Duration::MAX));
+        thread::scope(|threads| {
+            let waiting = threads.spawn(|| interrupt.wait_timeout(Duration::MAX));
 
             interrupt.set();
             assert!(waiting.join().unwrap());
@@ -1776,6 +1734,10 @@ mod tests {
             self.record.send(change);
         }
 
+        fn ids(&self) -> &Ids {
+            self.record.ids()
+        }
+
         fn interrupt(&self) -> Option<&Interrupt> {
             Some(&self.interrupt)
         }
@@ -1785,43 +1747,36 @@ mod tests {
         }
     }
 
-    /// Like [`describe`], where nothing is entered and all there is is the scope.
-    fn describe_scope(f: impl FnOnce(&Scope)) -> Described {
-        let sink = Arc::new(TestSink::default());
-        f(&Scope(Some(Current::new(sink.clone(), None))));
-        let record = std::mem::take(&mut *sink.0.lock().unwrap());
-        record.finish(Duration::ZERO)
-    }
-
     #[test]
     fn belongs_to_its_scope_wherever_it_is_run() {
-        let described = describe_scope(|scope| {
+        let described = describe(|scope| {
             let step = scope.step("outer");
             let threads = step.parallel("threads").at_once(2);
             let futures = step.parallel("futures").at_once(2);
 
-            // What is current where they run doesn't matter.
-            let elsewhere = describe(|| {
-                let outcomes = threads.run(items(["a", "b"]), |scope, name| {
-                    scope.step("step").run(|scope| {
-                        scope.result(name);
-                        io::Result::Ok(())
-                    })
+            // Where they are run doesn't matter.
+            thread::scope(|all| {
+                all.spawn(|| {
+                    let outcomes = threads.run(items(["a", "b"]), |scope, name| {
+                        scope.step("step").run(|scope| {
+                            scope.result(name);
+                            io::Result::Ok(())
+                        })
+                    });
+
+                    outcomes.into_result().unwrap();
+
+                    let future =
+                        futures.run_async(items(["c", "d"]), async |scope: Scope, name| {
+                            pause().await;
+                            scope.result(name);
+                            io::Result::Ok(())
+                        });
+
+                    block_on(future).into_result().unwrap();
                 });
-
-                outcomes.into_result().unwrap();
-
-                let future = futures.run_async(items(["c", "d"]), async |scope: Scope, name| {
-                    pause().await;
-                    scope.result(name);
-                    io::Result::Ok(())
-                });
-
-                block_on(future).into_result().unwrap();
             });
 
-            assert!(elsewhere.nodes.is_empty());
-            assert!(elsewhere.groups.is_empty());
             step.ok();
         });
 
@@ -1839,7 +1794,7 @@ mod tests {
 
     #[test]
     fn the_scope_of_a_task_can_be_sent() {
-        let described = describe_scope(|scope| {
+        let described = describe(|scope| {
             let future = scope
                 .parallel("group")
                 .run_async([("a", ())], |scope, ()| async move {
@@ -1856,7 +1811,7 @@ mod tests {
     #[test]
     fn scopes_have_the_interrupt_of_their_group() {
         let sink = Arc::new(HostedSink::default());
-        let scope = Scope(Some(Current::new(sink.clone(), None)));
+        let scope = Scope::new(sink.clone());
         let own = Interrupt::new();
 
         let outcomes = scope.parallel("group").at_once(1).interrupt(&own).run(
@@ -1904,7 +1859,7 @@ mod tests {
             ..HostedSink::default()
         });
 
-        let scope = Scope(Some(Current::new(sink, None)));
+        let scope = Scope::new(sink);
         let interrupt = scope.interrupt();
 
         // It is carried along, so this can be anywhere.
@@ -1928,8 +1883,8 @@ mod tests {
         assert!(outcomes.into_result().is_ok());
         assert_eq!(host.counts(), [4, 2, 2, 2, 1]);
 
-        // Itself it has none, also where one is current.
-        scope.enter(|| assert!(!own.wait_timeout(Duration::from_millis(1))));
+        // Itself it has none.
+        assert!(!own.wait_timeout(Duration::from_millis(1)));
         assert_eq!(host.counts(), [4, 2, 2, 2, 1]);
 
         own.set();

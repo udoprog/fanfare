@@ -10,7 +10,6 @@ use std::ops::Range;
 
 use similar::{Algorithm, DiffTag};
 
-use crate::describe::Scope;
 use crate::line::{Line, Role, format_bytes};
 
 /// How many lines around a change are part of a diff.
@@ -73,6 +72,8 @@ pub(crate) mod sealed {
 ///     }
 /// }
 /// ```
+///
+/// [`Scope::print`]: crate::Scope::print
 pub trait Printable: sealed::Seal {}
 
 macro_rules! printable {
@@ -125,17 +126,6 @@ impl List {
         Self {
             items: items.into_iter().map(Into::into).collect(),
         }
-    }
-
-    /// Print the list to stdout.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// fanfare::List::new(["api", "web"]).print();
-    /// ```
-    pub fn print(self) {
-        Scope::current().print(self);
     }
 
     pub(crate) fn items(&self) -> &[String] {
@@ -235,19 +225,6 @@ impl Table {
     /// ```
     pub fn row(&mut self, cells: impl IntoIterator<Item: Into<Cell>>) {
         self.rows.push(cells.into_iter().map(Into::into).collect());
-    }
-
-    /// Print the table to stdout.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut table = fanfare::Table::new().column("service");
-    /// table.row(["api"]);
-    /// table.print();
-    /// ```
-    pub fn print(self) {
-        Scope::current().print(self);
     }
 
     pub(crate) fn headings(&self) -> impl Iterator<Item = &str> {
@@ -490,17 +467,6 @@ impl Diff {
             old: Some(old.into()),
             new: None,
         }
-    }
-
-    /// Print the diff to stdout.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// fanfare::Diff::created("worker.toml", "replicas = 1\n").print();
-    /// ```
-    pub fn print(self) {
-        Scope::current().print(self);
     }
 
     pub(crate) fn path(&self) -> &str {
@@ -798,10 +764,7 @@ mod tests {
     #[cfg(unix)]
     use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
-    use std::sync::{Arc, Mutex};
-
     use super::*;
-    use crate::model::{Change, Current, Sink};
     use crate::settings::Accent;
 
     fn render(printed: &Printed, columns: Option<usize>, accent: Option<Accent>) -> String {
@@ -839,36 +802,6 @@ mod tests {
         }
 
         table
-    }
-
-    #[test]
-    fn printing_tells_the_current_sink() {
-        #[derive(Default)]
-        struct Changes(Mutex<Vec<Change>>);
-
-        impl Sink for Changes {
-            fn send(&self, change: Change) {
-                self.0.lock().unwrap().push(change);
-            }
-        }
-
-        let changes = Arc::new(Changes::default());
-        let entered = Current::new(changes.clone(), None).enter();
-        services().print();
-        List::new(["a"]).print();
-        Diff::created("a", "b").print();
-        drop(entered);
-
-        let expected = [
-            Printed::Table(services()),
-            Printed::List(List::new(["a"])),
-            Printed::Diff(Diff::created("a", "b")),
-        ];
-
-        assert_eq!(
-            *changes.0.lock().unwrap(),
-            expected.map(Change::Printed).as_slice()
-        );
     }
 
     #[test]

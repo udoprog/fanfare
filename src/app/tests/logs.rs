@@ -7,33 +7,40 @@ use super::*;
 use crate::Table;
 
 /// What an application does, without anything about how it is shown.
-fn deploy(fake: &Fake, presenter: &Presenter, look: impl Fn() + Sync) -> Result<(), Error> {
+fn deploy(
+    fake: &Fake,
+    scope: &Scope,
+    presenter: &Presenter,
+    look: impl Fn() + Sync,
+) -> Result<(), Error> {
     info!(target: "ship::config", file = "ship.toml", "found settings");
     debug!(target: "ship::config", "not shown");
     info!(target: "registry", "not shown either");
 
     let mut table = Table::new().column("service").number("revision");
     table.row(["api", "118"]);
-    table.print();
+    scope.print(table);
 
-    Parallel::new("deploy")
+    scope
+        .parallel("deploy")
         .at_once(1)
-        .run([("api", 118), ("web", 42)], |_, revision| {
-            crate::step("building", || {
-                crate::progress(1, 3);
+        .run([("api", 118), ("web", 42)], |scope, revision| {
+            scope.step("building").run(|scope| {
+                scope.progress(1, 3);
                 fake.pass(1500);
                 presenter.tick();
                 look();
+                let _logs = scope.span().entered();
                 warn!(target: "registry", "answered slowly");
                 ok()
             })?;
 
             if revision == 42 {
-                crate::hint("run `ship logs web`");
+                scope.hint("run `ship logs web`");
                 return Err(error("no replicas"));
             }
 
-            crate::result(format_args!("revision {revision}"));
+            scope.result(format_args!("revision {revision}"));
             ok()
         })
         .into_result()?;
@@ -44,7 +51,9 @@ fn deploy(fake: &Fake, presenter: &Presenter, look: impl Fn() + Sync) -> Result<
 #[test]
 fn everything_piped() {
     let fake = Fake::piped();
-    let code = fake.run(app(), |presenter| deploy(&fake, presenter, || ()));
+    let code = fake.run(app(), |scope, presenter| {
+        deploy(&fake, scope, presenter, || ())
+    });
     assert_eq!(code, ExitCode::FAILURE);
 
     fake.assert_shown(
@@ -74,8 +83,8 @@ fn everything_on_a_terminal() {
     let fake = Fake::terminal().env("NO_COLOR", "1");
     let drawn = Mutex::new(Vec::new());
 
-    let code = fake.run(app(), |presenter| {
-        deploy(&fake, presenter, || {
+    let code = fake.run(app(), |scope, presenter| {
+        deploy(&fake, scope, presenter, || {
             let shown = fake.stderr.shown(usize::from(COLUMNS));
             drawn.lock().unwrap().push(shown);
         })
@@ -113,10 +122,10 @@ api           118
 
 #[test]
 fn flags_and_environment() {
-    let body = |_: &Presenter| {
+    let body = |scope: &Scope, _: &Presenter| {
         debug!(target: "ship_image", "from a crate of the application");
         warn!(target: "registry", "from somewhere else");
-        crate::step("building", ok)
+        scope.step("building").run(|_| ok())
     };
 
     let app = || app().crates(["ship-image"]).accent(Accent::Magenta);
@@ -182,10 +191,10 @@ fn anything_passed_in_can_log() {
         let fake = Fake::terminal().env("NO_COLOR", "1");
         let outside = replace(fake.outside(), Logged::new("from within"));
 
-        let code = fake.run_in(app(), outside, |_| {
-            crate::step("building", || {
+        let code = fake.run_in(app(), outside, |scope, _| {
+            scope.step("building").run(|scope| {
                 fake.pass(1000);
-                crate::progress(1, 3);
+                scope.progress(1, 3);
                 ok()
             })
         });

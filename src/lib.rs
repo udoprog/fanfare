@@ -269,17 +269,14 @@ pub mod testing;
 mod watch;
 
 pub use self::app::{App, AppBuilder};
-pub use self::describe::{
-    Group, Scope, Step, Task, Warning, activity, bytes, hint, inherit, inherit_async, output,
-    progress, progress_bytes, result, skip, skip_task, step, step_async, warning,
-};
+pub use self::describe::{Group, Scope, Step, Task, Warning, bytes};
 pub use self::diagnostic::{Diagnostic, Severity};
 pub use self::error::Error;
 #[cfg(feature = "tracing01")]
 pub use self::log::LogLayer;
 pub use self::output::{Cell, Diff, List, Printable, Table};
 pub use self::parallel::{Interrupt, Outcome, Outcomes, Parallel};
-pub use self::prompt::{Confirm, Input, Interactive, Secret, interactive, interactive_async};
+pub use self::prompt::{Confirm, Input, Interactive, Secret};
 pub use self::report::{AnyError, Errors, Report};
 pub use self::settings::{Accent, ColorChoice, Flags};
 pub use self::watch::Watch;

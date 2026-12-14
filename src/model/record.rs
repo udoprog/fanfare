@@ -123,7 +123,7 @@ impl Record {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Level, Outcome, Warning};
+    use super::super::{Ids, Level, Outcome, Warning};
     use super::*;
 
     fn log(message: &str) -> LogEvent {
@@ -140,8 +140,9 @@ mod tests {
     fn everything_is_there_in_order() {
         let now = Duration::ZERO;
         let mut record = Record::default();
-        let group = GroupId::next();
-        let [one, two, step, unknown] = [(); 4].map(|()| NodeId::next());
+        let ids = Ids::default();
+        let group = ids.group();
+        let [one, two, step, unknown] = [(); 4].map(|()| ids.node());
         let outside = Feedback::Warning(Warning::new("outside"));
 
         let skipped = Outcome::Skipped {

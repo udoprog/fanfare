@@ -10,7 +10,7 @@ use futures_util::future::BoxFuture;
 use super::{AppBuilder, Outside, SizeFn};
 use crate::error::Error;
 use crate::host::Host;
-use crate::model::{Change, Failure, Feedback, NodeId, Outcome, Sink};
+use crate::model::{Change, Failure, Feedback, Ids, NodeId, Outcome, Sink};
 use crate::output::Printed;
 use crate::parallel::Interrupt;
 use crate::prompt::{Asking, Desk, Stage};
@@ -34,6 +34,7 @@ pub(super) struct Presenter {
     errors: Errors,
     interrupt: Interrupt,
     host: Option<Arc<dyn Host>>,
+    ids: Ids,
     state: Mutex<State>,
 }
 
@@ -68,6 +69,7 @@ impl Presenter {
             errors: app.errors,
             interrupt: Interrupt::new(),
             host: outside.host,
+            ids: Ids::default(),
             state: Mutex::new(State {
                 renderer,
                 printed: Vec::new(),
@@ -224,6 +226,10 @@ impl Sink for Presenter {
 
             state.renderer.apply(change, now)
         });
+    }
+
+    fn ids(&self) -> &Ids {
+        &self.ids
     }
 
     fn errors(&self) -> Option<&Errors> {

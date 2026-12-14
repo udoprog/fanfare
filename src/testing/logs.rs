@@ -70,10 +70,7 @@ impl Recorder {
         let layer = self.logs.get_or_init(|| {
             let layer = LogLayer::for_threads();
 
-            if let Some(current) = &self.scope.0 {
-                layer.connect(Arc::downgrade(current.sink()));
-            }
-
+            layer.connect(Arc::downgrade(self.scope.sink()));
             layer
         });
 
@@ -295,7 +292,8 @@ mod tests {
     use std::thread;
     use std::{future, mem};
 
-    use tracing::instrument::WithSubscriber;
+    use tracing::dispatcher::{self, Dispatch};
+    use tracing::instrument::{Instrument, WithSubscriber};
     use tracing::subscriber::with_default;
     use tracing::{info, info_span};
     use tracing_subscriber::prelude::*;
@@ -303,8 +301,7 @@ mod tests {
     use super::super::tests::{panic_of, upgrade};
     use super::super::{Outcome, Scope};
     use super::*;
-    use crate::model::Current;
-    use crate::{Errors, Parallel, Step};
+    use crate::Errors;
 
     /// As [`record`], along with what is logged.
     fn record_logs<T>(f: impl FnOnce(&Scope) -> T) -> (T, Described) {
@@ -315,8 +312,8 @@ mod tests {
 
     #[test]
     fn failure_shows_everything() {
-        let (_, described) = record_logs(|_| {
-            upgrade(|step| {
+        let (_, described) = record_logs(|scope| {
+            upgrade(scope, |step| {
                 step.span().in_scope(|| {
                     info_span!("request", id = 7).in_scope(|| info!(target: "app", n = 1, "hi"));
                 });
@@ -358,10 +355,10 @@ outside of any task
         let barrier = Barrier::new(2);
 
         let run = |name: &'static str| {
-            let (_, described) = record_logs(|_| {
-                let step = Step::start(name);
+            let (_, described) = record_logs(|scope| {
+                let step = scope.step(name);
                 barrier.wait();
-                step.enter(|| info!("{name}"));
+                step.span().in_scope(|| info!("{name}"));
                 barrier.wait();
                 step.ok();
             });
@@ -371,9 +368,9 @@ outside of any task
             assert_eq!(described.task(name).logs()[0].message(), name);
         };
 
-        thread::scope(|scope| {
-            scope.spawn(|| run("one"));
-            scope.spawn(|| run("two"));
+        thread::scope(|threads| {
+            threads.spawn(|| run("one"));
+            threads.spawn(|| run("two"));
         });
     }
 
@@ -463,28 +460,37 @@ outside of any task
 
     #[test]
     fn threads_take_part() {
-        let (handle, described) = record_logs(|_| {
-            let step = Step::start("copying");
+        let (handle, described) = record_logs(|scope| {
+            let step = scope.step("copying");
 
-            step.enter(|| {
-                thread::spawn(crate::inherit(|| {
-                    crate::warning("from a thread");
-                    info!("from a closure");
-                }))
-                .join()
-                .unwrap();
+            thread::scope(|threads| {
+                threads.spawn(|| {
+                    step.warning("from a thread");
+                    info!("not seen");
+                });
             });
 
-            step.enter(|| {
-                let future = crate::inherit_async(async { info!("from a future") });
+            // A thread is given the subscriber like any other code.
+            let subscriber = dispatcher::get_default(Dispatch::clone);
 
-                thread::spawn(|| {
+            thread::scope(|threads| {
+                threads.spawn(|| {
+                    dispatcher::with_default(&subscriber, || {
+                        step.span().in_scope(|| info!("from a closure"));
+                    });
+                });
+            });
+
+            let future = async { info!("from a future") }
+                .instrument(step.span())
+                .with_current_subscriber();
+
+            thread::scope(|threads| {
+                threads.spawn(|| {
                     let mut cx = Context::from_waker(Waker::noop());
                     assert!(pin!(future).poll(&mut cx).is_ready());
                     info!("not seen");
-                })
-                .join()
-                .unwrap();
+                });
             });
 
             step
@@ -509,10 +515,11 @@ outside of any task
         let names = ["a", "b", "c"];
         let barrier = Barrier::new(names.len());
 
-        let (_, described) = record_logs(|_| {
-            Parallel::new("upgrade").at_once(names.len()).run(
+        let (_, described) = record_logs(|scope| {
+            scope.parallel("upgrade").at_once(names.len()).run(
                 names.map(|name| (name, name)),
-                |_, name| {
+                |scope, name| {
+                    let _logs = scope.span().entered();
                     // Each is on a thread of its own.
                     barrier.wait();
                     info!("{name}");
@@ -528,13 +535,13 @@ outside of any task
 
     #[test]
     fn groups_in_steps_log() {
-        let (_, described) = record_logs(|_| {
-            crate::step("building", || {
-                let images = Parallel::new("images").at_once(2);
+        let (_, described) = record_logs(|scope| {
+            scope.step("building").run(|scope| {
+                let images = scope.parallel("images").at_once(2);
 
-                let pulled = images.run([("api", "api"), ("web", "web")], |_, name| {
-                    crate::step("pulling", || {
-                        info!("{name}");
+                let pulled = images.run([("api", "api"), ("web", "web")], |scope, name| {
+                    scope.step("pulling").run(|scope| {
+                        scope.span().in_scope(|| info!("{name}"));
                         io::Result::Ok(())
                     })
                 });
@@ -558,23 +565,26 @@ outside of any task
             let recorder = Recorder::new();
             let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
 
-            let recording = recorder.record_async(|_| {
-                crate::step_async(name, async {
-                    let mut paused = false;
+            let recording = recorder.record_async(async |scope| {
+                scope
+                    .step(name)
+                    .run_async(async |scope| {
+                        let mut paused = false;
 
-                    future::poll_fn(|_| {
-                        if mem::replace(&mut paused, true) {
-                            Poll::Ready(())
-                        } else {
-                            Poll::Pending
-                        }
+                        future::poll_fn(|_| {
+                            if mem::replace(&mut paused, true) {
+                                Poll::Ready(())
+                            } else {
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+
+                        scope.span().in_scope(|| info!("{name}"));
+                        scope.result(name);
+                        Ok(())
                     })
-                    .await;
-
-                    info!("{name}");
-                    crate::result(name);
-                    Ok(())
-                })
+                    .await
             });
 
             recording.with_subscriber(subscriber).await
@@ -591,7 +601,6 @@ outside of any task
         let mut two = pin!(run("two"));
         assert!(poll(one.as_mut()).is_pending());
         assert!(poll(two.as_mut()).is_pending());
-        assert!(Current::get().is_none());
 
         for (future, name) in [(one, "one"), (two, "two")] {
             let Poll::Ready((result, described)) = poll(future) else {

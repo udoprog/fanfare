@@ -31,12 +31,17 @@ impl Logs {
         Self(())
     }
 
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     pub(crate) fn current() -> Self {
         Self(())
     }
 
     pub(crate) fn enter(&self) -> Entered {
         Entered
+    }
+
+    pub(crate) fn follow<F>(&self, future: F) -> F {
+        future
     }
 }
 

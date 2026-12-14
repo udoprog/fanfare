@@ -26,12 +26,12 @@ use futures_util::future::{Either, select};
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use self::keyboard::keyboard;
-use crate::app;
-use crate::describe::{Scope, inherit_async, text};
+use crate::describe::{Scope, text};
 use crate::error::{Error, Message};
 use crate::host::Host;
 use crate::line::{Line, Role};
-use crate::model::{Current, NodeId};
+use crate::model::NodeId;
+use crate::parallel::Interrupt;
 use crate::render::{meanwhile_line, refused_line, separate};
 use crate::terminal::{Suspended, Terminal};
 
@@ -92,27 +92,6 @@ const INTERVAL: Duration = Duration::from_millis(50);
 pub struct Confirm(Question);
 
 impl Confirm {
-    /// Ask `question`, where `instead` says what to do where nobody can answer,
-    /// such as ``pass `--yes` to agree to it``.
-    ///
-    /// Enter alone means no.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use fanfare::Confirm;
-    ///
-    /// let confirm = Confirm::new("delete 14 images?", "pass `--yes` to agree to it");
-    /// # drop(confirm);
-    /// ```
-    pub fn new(question: impl fmt::Display, instead: impl fmt::Display) -> Self {
-        Self(Question::new(
-            question,
-            instead,
-            Kind::Confirm { default: false },
-        ))
-    }
-
     /// Have Enter alone mean yes, for what does no harm.
     ///
     /// # Examples
@@ -212,27 +191,6 @@ impl Confirm {
 pub struct Input(Question);
 
 impl Input {
-    /// Ask `question`, where `instead` says what to do where nobody can answer,
-    /// such as ``pass `--version` ``.
-    ///
-    /// Something has to be typed, so Enter alone asks again.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use fanfare::Input;
-    ///
-    /// let input = Input::new("which version?", "pass `--version`");
-    /// # drop(input);
-    /// ```
-    pub fn new(question: impl fmt::Display, instead: impl fmt::Display) -> Self {
-        Self(Question::new(
-            question,
-            instead,
-            Kind::Input { default: None },
-        ))
-    }
-
     /// Set what Enter alone means, which is shown with the question.
     ///
     /// This can be empty, for an answer which can be left out.
@@ -328,23 +286,6 @@ impl Input {
 pub struct Secret(Question);
 
 impl Secret {
-    /// Ask `question`, where `instead` says what to do where nobody can answer,
-    /// such as ``set `REGISTRY_PASSWORD` ``.
-    ///
-    /// Something has to be typed, so Enter alone asks again.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use fanfare::Secret;
-    ///
-    /// let secret = Secret::new("password for example.com?", "set `REGISTRY_PASSWORD`");
-    /// # drop(secret);
-    /// ```
-    pub fn new(question: impl fmt::Display, instead: impl fmt::Display) -> Self {
-        Self(Question::new(question, instead, Kind::Secret))
-    }
-
     /// Ask, and block until there is an answer, which is exactly what was typed.
     ///
     /// In a future use [`Secret::ask_async`], or nothing else which is polled by
@@ -392,65 +333,12 @@ impl Secret {
     }
 }
 
-/// Leave the terminal to a program which needs it for itself, such as an editor,
-/// `ssh` or `sudo`.
-///
-/// Returns what `f` does, which is to run the program and wait for it. What is
-/// running makes way and goes on behind it, as with a [question](Confirm). It
-/// also waits for its turn like one, while a question which is asked by `f` does
-/// not.
-///
-/// This doesn't fail without a terminal, since most programs can do without.
-/// Outside of an [`App`](crate::App) there is nothing to make way, so this only
-/// calls `f`.
-///
-/// # Examples
-///
-/// ```
-/// use std::io;
-/// use std::path::Path;
-/// use std::process::Command;
-///
-/// fn edit(path: &Path) -> io::Result<()> {
-///     let status = fanfare::interactive(|| Command::new("vi").arg(path).status())?;
-///
-///     if !status.success() {
-///         return Err(io::Error::other(format!("`vi` ended with {status}")));
-///     }
-///
-///     Ok(())
-/// }
-/// ```
-pub fn interactive<T>(f: impl FnOnce() -> T) -> T {
-    let _held = Scope::current().interactive();
-    f()
-}
-
-/// Leave the terminal to a program while a future waits for it.
-///
-/// This is [`interactive`] for a future. Any async runtime will do.
-///
-/// # Examples
-///
-/// ```
-/// use std::io;
-///
-/// async fn edit(editor: impl Future<Output = io::Result<()>>) -> io::Result<()> {
-///     fanfare::interactive_async(editor).await
-/// }
-/// ```
-pub async fn interactive_async<F>(future: F) -> F::Output
-where
-    F: Future,
-{
-    let _held = Scope::current().interactive_async().await;
-    inherit_async(future).await
-}
-
 /// Questions, and programs which need the terminal.
 impl Scope {
     /// Make a question which is answered with yes or no, where `instead` says what
     /// to do where nobody can answer.
+    ///
+    /// Enter alone means no, unless [`Confirm::default_yes`] is called.
     ///
     /// It is asked with [`Confirm::ask`] or [`Confirm::ask_async`], and fails once
     /// the task or step this belongs to is over.
@@ -472,12 +360,15 @@ impl Scope {
     /// }
     /// ```
     pub fn confirm(&self, question: impl fmt::Display, instead: impl fmt::Display) -> Confirm {
-        let Confirm(question) = Confirm::new(question, instead);
-        Confirm(question.within(self))
+        let kind = Kind::Confirm { default: false };
+        Confirm(Question::new(self, question, instead, kind))
     }
 
     /// Make a question which is answered by typing something, where `instead` says
     /// what to do where nobody can answer.
+    ///
+    /// Something has to be typed, so Enter alone asks again, unless
+    /// [`Input::default`] is called.
     ///
     /// It is asked with [`Input::ask`] or [`Input::ask_async`], and fails once the
     /// task or step this belongs to is over.
@@ -493,12 +384,14 @@ impl Scope {
     /// }
     /// ```
     pub fn input(&self, question: impl fmt::Display, instead: impl fmt::Display) -> Input {
-        let Input(question) = Input::new(question, instead);
-        Input(question.within(self))
+        let kind = Kind::Input { default: None };
+        Input(Question::new(self, question, instead, kind))
     }
 
     /// Make a question which is answered with something nobody should see, where
     /// `instead` says what to do where nobody can answer.
+    ///
+    /// Something has to be typed, so Enter alone asks again.
     ///
     /// It is asked with [`Secret::ask`] or [`Secret::ask_async`], and fails once
     /// the task or step this belongs to is over.
@@ -514,8 +407,7 @@ impl Scope {
     /// }
     /// ```
     pub fn secret(&self, question: impl fmt::Display, instead: impl fmt::Display) -> Secret {
-        let Secret(question) = Secret::new(question, instead);
-        Secret(question.within(self))
+        Secret(Question::new(self, question, instead, Kind::Secret))
     }
 
     /// Leave the terminal to a program which needs it for itself, such as an
@@ -554,9 +446,9 @@ impl Scope {
     /// }
     /// ```
     pub fn interactive(&self) -> Interactive {
-        Interactive(self.staged().map(|(current, stage)| {
-            let id = stage.hold(current.path());
-            (current.clone(), id)
+        Interactive(self.stage().map(|stage| {
+            let id = stage.hold(self.path());
+            (self.clone(), id)
         }))
     }
 
@@ -580,17 +472,16 @@ impl Scope {
     /// }
     /// ```
     pub async fn interactive_async(&self) -> Interactive {
-        let Some((current, stage)) = self.staged() else {
+        let Some(stage) = self.stage() else {
             return Interactive(None);
         };
 
-        let id = stage.hold_async(current.path()).await;
-        Interactive(Some((current.clone(), id)))
+        let id = stage.hold_async(self.path()).await;
+        Interactive(Some((self.clone(), id)))
     }
 
-    fn staged(&self) -> Option<(&Current, Stage<'_>)> {
-        let current = self.0.as_ref()?;
-        Some((current, current.stage()?))
+    fn stage(&self) -> Option<Stage<'_>> {
+        self.sink().stage()
     }
 }
 
@@ -624,13 +515,13 @@ impl Scope {
 pub struct Interactive(
     /// Who has the terminal and which turn that is, or `None` if there is nothing
     /// to make way.
-    Option<(Current, u64)>,
+    Option<(Scope, u64)>,
 );
 
 impl Drop for Interactive {
     fn drop(&mut self) {
-        if let Some((current, id)) = &self.0
-            && let Some(stage) = current.stage()
+        if let Some((scope, id)) = &self.0
+            && let Some(stage) = scope.stage()
         {
             stage.end(*id);
         }
@@ -651,12 +542,12 @@ const NOTHING_TYPED: &str = "this needs an answer";
 
 #[derive(Clone, Debug)]
 pub(crate) struct Question {
+    /// Where it is asked.
+    scope: Scope,
     text: String,
     /// What to do where nobody can answer.
     instead: String,
     kind: Kind,
-    /// Where it is asked, or `None` for wherever that turns out to be.
-    scope: Option<Scope>,
 }
 
 #[derive(Clone, Debug)]
@@ -667,19 +558,17 @@ enum Kind {
 }
 
 impl Question {
-    fn new(question: impl fmt::Display, instead: impl fmt::Display, kind: Kind) -> Self {
+    fn new(
+        scope: &Scope,
+        question: impl fmt::Display,
+        instead: impl fmt::Display,
+        kind: Kind,
+    ) -> Self {
         Self {
+            scope: scope.clone(),
             text: text(question),
             instead: text(instead),
             kind,
-            scope: None,
-        }
-    }
-
-    fn within(self, scope: &Scope) -> Self {
-        Self {
-            scope: Some(scope.clone()),
-            ..self
         }
     }
 
@@ -771,50 +660,57 @@ impl Question {
         line
     }
 
-    fn current(&self) -> Current {
-        let scope = self.scope.clone().unwrap_or_else(Scope::current);
-        scope.0.unwrap_or_else(app::alone)
+    fn asking(&self) -> Asking<'_> {
+        Asking {
+            question: self,
+            node: self.scope.node(),
+            path: self.scope.path(),
+        }
     }
 
     fn ask(&self) -> Result<String, Error> {
-        self.ask_in(&self.current(), &|| false)
+        self.ask_unless(&|| false)
     }
 
-    /// Ask in `current`, and give up on it once `is_dropped`.
-    fn ask_in(&self, current: &Current, is_dropped: &dyn Fn() -> bool) -> Result<String, Error> {
-        if current.is_over() {
-            return Err(self.given_up(current));
+    /// Ask, and give up on it once `is_dropped`.
+    fn ask_unless(&self, is_dropped: &dyn Fn() -> bool) -> Result<String, Error> {
+        let scope = &self.scope;
+
+        if scope.is_over() {
+            return Err(self.given_up());
         }
 
-        let answer = current.ask(self, is_dropped);
-        self.answered_in(current, answer)
+        // NB: The sink only knows about its own interrupt.
+        let is_interrupted = || scope.stopped_by().is_some_and(Interrupt::is_set);
+        let is_over = || is_dropped() || is_interrupted() || scope.is_over();
+        self.answered(scope.sink().ask(self.asking(), &is_over))
     }
 
     async fn ask_async(self) -> Result<String, Error> {
-        let current = self.current();
+        let scope = &self.scope;
 
-        if current.is_over() {
-            return Err(self.given_up(&current));
+        if scope.is_over() {
+            return Err(self.given_up());
         }
 
-        if let Some(answer) = current.ask_async(&self) {
-            let interrupt = current.interrupt().cloned().unwrap_or_default();
+        if let Some(answer) = scope.sink().ask_async(self.asking()) {
+            let interrupt = scope.stopped_by().cloned().unwrap_or_default();
 
             return match select(pin!(interrupt.wait_async()), answer).await {
                 Either::Left(_) => Err(Error::from(Message::Interrupted)),
-                Either::Right((answer, _)) => self.answered_in(&current, answer),
+                Either::Right((answer, _)) => self.answered(answer),
             };
         }
 
-        if !current.waits_for_answers() {
-            return self.ask_in(&current, &|| false);
+        if !scope.sink().waits_for_answers() {
+            return self.ask();
         }
 
         let (sender, answer) = oneshot::channel();
 
         // NB: No runtime is known which could wait for what is typed in a terminal.
         let asking = move || {
-            let answer = self.ask_in(&current, &|| sender.is_canceled());
+            let answer = self.ask_unless(&|| sender.is_canceled());
             _ = sender.send(answer);
         };
 
@@ -828,24 +724,18 @@ impl Question {
             .unwrap_or_else(|_| Err(Error::from(Message::NoAnswer)))
     }
 
-    /// Tell a question which was given up on since `current` is over apart from
+    /// Tell a question which was given up on since its scope is over apart from
     /// one which was interrupted. Only the latter ends the run as Ctrl-C does.
-    fn answered_in(
-        &self,
-        current: &Current,
-        answer: Result<String, Error>,
-    ) -> Result<String, Error> {
+    fn answered(&self, answer: Result<String, Error>) -> Result<String, Error> {
         match answer {
-            Err(error) if error.is_interrupted() && current.is_over() => {
-                Err(self.given_up(current))
-            }
+            Err(error) if error.is_interrupted() && self.scope.is_over() => Err(self.given_up()),
             answer => answer,
         }
     }
 
     /// The error for a question in something which is over.
-    fn given_up(&self, current: &Current) -> Error {
-        if current.is_stopped() {
+    fn given_up(&self) -> Error {
+        if self.scope.is_stopped() {
             return Error::from(Message::Interrupted);
         }
 
@@ -1134,7 +1024,7 @@ struct Waiting {
 
 struct Place {
     id: u64,
-    /// Whose it is, as [`Current::path`] has it.
+    /// Whose it is, as [`Scope::path`] has it.
     path: Arc<[NodeId]>,
     usage: Use,
     has_turn: bool,

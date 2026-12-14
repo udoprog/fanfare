@@ -17,10 +17,8 @@ use futures_util::future::BoxFuture;
 
 use super::*;
 use crate::terminal::tests::Buf;
-use crate::{
-    Confirm, Diagnostic, Group, Input, Interrupt, List, Parallel, Report, Scope, Secret, Watch,
-    prompt,
-};
+use crate::testing::Recorder;
+use crate::{Diagnostic, Interrupt, List, Report, Scope, prompt};
 
 const COLUMNS: u16 = 60;
 
@@ -195,7 +193,7 @@ impl Fake {
     fn run<T, E, M>(
         &self,
         app: AppBuilder,
-        body: impl FnOnce(&Presenter) -> Result<T, E>,
+        body: impl FnOnce(&Scope, &Presenter) -> Result<T, E>,
     ) -> ExitCode
     where
         T: Termination,
@@ -208,7 +206,7 @@ impl Fake {
         &self,
         app: AppBuilder,
         outside: Outside,
-        body: impl FnOnce(&Presenter) -> Result<T, E>,
+        body: impl FnOnce(&Scope, &Presenter) -> Result<T, E>,
     ) -> ExitCode
     where
         T: Termination,
@@ -217,7 +215,7 @@ impl Fake {
         let (mut app, filter) = App::new(app, outside);
         let presenter = app.presenter.clone();
         app.logs = Logs::new(filter.unwrap(), Arc::downgrade(&presenter) as _);
-        app.run(|_| body(&presenter))
+        app.run(|scope| body(scope, &presenter))
     }
 
     #[track_caller]
@@ -253,10 +251,10 @@ fn error(message: &str) -> io::Error {
 fn a_result_ends_a_run_which_went_well() {
     let fake = Fake::terminal();
 
-    let code = fake.run(app(), |_| {
-        crate::step("listing", || {
-            List::new(["api"]).print();
-            crate::warning("one was left out");
+    let code = fake.run(app(), |scope, _| {
+        scope.step("listing").run(|scope| {
+            scope.print(List::new(["api"]));
+            scope.warning("one was left out");
             // Not before everything else is over.
             assert!(!fake.stderr.text().contains("api"));
             ok()
@@ -269,7 +267,7 @@ fn a_result_ends_a_run_which_went_well() {
 
 #[test]
 fn errors_are_told_once() {
-    let told = |body: &dyn Fn() -> Result<(), anyhow::Error>| {
+    let told = |body: &dyn Fn(&Scope) -> Result<(), anyhow::Error>| {
         let fake = Fake::piped();
 
         let errors = Errors::new().on(|error: &io::Error, report: &mut Report| {
@@ -280,37 +278,40 @@ fn errors_are_told_once() {
             }
         });
 
-        let code = fake.run(app().errors(errors), |_| body());
+        let code = fake.run(app().errors(errors), |scope, _| body(scope));
         assert_eq!(code, ExitCode::FAILURE);
         fake.stderr.text()
     };
 
-    let failing =
-        |message: &'static str| crate::step("building", move || Err::<(), _>(error(message)));
+    let failing = |scope: &Scope, message| {
+        let step = scope.step("building");
+        step.run(|_| Err::<(), _>(error(message)))
+    };
 
-    let outside = told(&|| Err(anyhow::Error::from(error("no disk")).context("Starting")));
+    let outside = told(&|_| Err(anyhow::Error::from(error("no disk")).context("Starting")));
     assert_text(
         &outside,
         "✗  error Starting\n   cause no disk\nHint: try again\n",
     );
 
     let by_a_task = "✗   0.0s ship building · no disk\nHint: try again\n";
-    assert_text(&told(&|| Ok(failing("no disk")?)), by_a_task);
+    assert_text(&told(&|scope| Ok(failing(scope, "no disk")?)), by_a_task);
 
-    let with_context =
-        told(&|| failing("no disk").map_err(|e| anyhow::Error::from(e).context("Starting")));
+    let with_context = told(&|scope| {
+        failing(scope, "no disk").map_err(|e| anyhow::Error::from(e).context("Starting"))
+    });
     assert_text(&with_context, &format!("{by_a_task}✗  error Starting\n"));
 
     // What the application says was shown only leaves hints, each once.
-    let shown = told(&|| Err(error("seen already").into()));
+    let shown = told(&|_| Err(error("seen already").into()));
     assert_text(&shown, "Hint: try again\n");
 
-    let shown = told(&|| Ok(failing("seen already")?));
+    let shown = told(&|scope| Ok(failing(scope, "seen already")?));
     assert_text(&shown, "✗   0.0s ship building · failed\nHint: try again\n");
 
-    let found = told(&|| {
-        crate::step("checking", || {
-            Diagnostic::error("unknown key `tiemout`").emit();
+    let found = told(&|scope| {
+        scope.step("checking").run(|scope| {
+            scope.emit(Diagnostic::error("unknown key `tiemout`"));
             ok()
         })?;
 
@@ -331,8 +332,10 @@ Hint: try again
 fn failed_tasks_are_not_told_again() {
     let fake = Fake::piped();
 
-    let code = fake.run(app(), |_| {
-        let outcomes = Parallel::new("check").run([("api", ())], |_, ()| Err::<(), _>(error("no")));
+    let code = fake.run(app(), |scope, _| {
+        let outcomes = scope
+            .parallel("check")
+            .run([("api", ())], |_, ()| Err::<(), _>(error("no")));
 
         outcomes
             .into_result()
@@ -346,7 +349,7 @@ fn failed_tasks_are_not_told_again() {
 
 #[test]
 fn exit_codes() {
-    let code = |body: &dyn Fn(&Presenter) -> io::Result<ExitCode>| {
+    let code = |body: &dyn Fn(&Scope, &Presenter) -> io::Result<ExitCode>| {
         let errors = Errors::new().on(|error: &io::Error, report| {
             if error.kind() == io::ErrorKind::NotFound {
                 report.exit_with(2);
@@ -358,23 +361,23 @@ fn exit_codes() {
 
     let not_found = || Err(io::Error::from(io::ErrorKind::NotFound));
 
-    assert_eq!(code(&|_| Ok(ExitCode::SUCCESS)), ExitCode::SUCCESS);
-    assert_eq!(code(&|_| Ok(ExitCode::from(7))), ExitCode::from(7));
-    assert_eq!(code(&|_| Err(error("no"))), ExitCode::FAILURE);
-    assert_eq!(code(&|_| not_found()), ExitCode::from(2));
+    assert_eq!(code(&|_, _| Ok(ExitCode::SUCCESS)), ExitCode::SUCCESS);
+    assert_eq!(code(&|_, _| Ok(ExitCode::from(7))), ExitCode::from(7));
+    assert_eq!(code(&|_, _| Err(error("no"))), ExitCode::FAILURE);
+    assert_eq!(code(&|_, _| not_found()), ExitCode::from(2));
 
     // What went wrong after an interrupt most likely did because of it, while
     // it is up to the application whether it ended well.
     let interrupt = |presenter: &Presenter| presenter.interrupt().set();
 
-    let interrupted = code(&|presenter| {
+    let interrupted = code(&|_, presenter| {
         interrupt(presenter);
         not_found()
     });
 
     assert_eq!(interrupted, ExitCode::from(130));
 
-    let interrupted = code(&|presenter| {
+    let interrupted = code(&|_, presenter| {
         interrupt(presenter);
         Ok(ExitCode::SUCCESS)
     });
@@ -387,14 +390,15 @@ fn interrupted() {
     let fake = Fake::terminal().env("NO_COLOR", "1");
     let drawn = Mutex::new(String::new());
 
-    let code = fake.run(app(), |presenter| {
-        List::new(["printed before"]).print();
+    let code = fake.run(app(), |scope, presenter| {
+        scope.print(List::new(["printed before"]));
 
-        Parallel::new("deploy")
+        scope
+            .parallel("deploy")
             .at_once(1)
-            .run([("api", ()), ("web", ())], |_, ()| {
-                crate::step("building", || {
-                    Interrupt::current().set();
+            .run([("api", ()), ("web", ())], |scope, ()| {
+                scope.step("building").run(|scope| {
+                    scope.interrupt().set();
                     fake.pass(1000);
                     presenter.tick();
                     *drawn.lock().unwrap() = fake.stderr.shown(usize::from(COLUMNS));
@@ -425,14 +429,15 @@ fn ctrl_c_stops_a_group_with_an_interrupt_of_its_own() {
     let fake = Fake::terminal().env("NO_COLOR", "1");
     let own = Interrupt::new();
 
-    let code = fake.run(app(), |presenter| {
-        Parallel::new("deploy")
+    let code = fake.run(app(), |scope, presenter| {
+        scope
+            .parallel("deploy")
             .at_once(1)
             .interrupt(&own)
-            .run([("api", ()), ("web", ())], |_, ()| {
-                crate::step("building", || {
+            .run([("api", ()), ("web", ())], |scope, ()| {
+                scope.step("building").run(|scope| {
                     presenter.interrupt().set();
-                    assert!(Interrupt::current().is_set());
+                    assert!(scope.interrupt().is_set());
                     Err::<(), _>(error("killed"))
                 })
             })
@@ -445,22 +450,26 @@ fn ctrl_c_stops_a_group_with_an_interrupt_of_its_own() {
 }
 
 /// Two steps which are stopped by an error, as in work which can't be dropped.
-fn stopped() -> Result<(), anyhow::Error> {
-    crate::step("deploy web", || {
-        crate::step("building", || {
-            crate::step("compiling", || {
-                Interrupt::current().set();
-                Err::<(), _>(error("interrupted"))
+fn stopped(scope: &Scope) -> Result<(), anyhow::Error> {
+    scope.step("deploy web").run(|scope| {
+        scope
+            .step("building")
+            .run(|scope| {
+                scope.step("compiling").run(|scope| {
+                    scope.interrupt().set();
+                    Err::<(), _>(error("interrupted"))
+                })
             })
-        })
-        .map_err(|e| anyhow::Error::from(e).context("cannot build"))
+            .map_err(|e| anyhow::Error::from(e).context("cannot build"))
     })
 }
 
 #[test]
 fn errors_after_an_interrupt_cancel() {
     for fake in [Fake::piped(), Fake::terminal().env("NO_COLOR", "1")] {
-        let code = fake.run(app(), |_| stopped().map_err(|e| e.context("Deploying")));
+        let code = fake.run(app(), |scope, _| {
+            stopped(scope).map_err(|e| e.context("Deploying"))
+        });
         assert_eq!(code, ExitCode::from(130));
         fake.assert_shown("■   0.0s ship deploy web · cancelled in building › compiling\n");
     }
@@ -471,7 +480,7 @@ fn errors_after_an_interrupt_cancel() {
     };
 
     let fake = Fake::piped();
-    let code = fake.run(app().flags(verbose), |_| stopped());
+    let code = fake.run(app().flags(verbose), |scope, _| stopped(scope));
     assert_eq!(code, ExitCode::from(130));
 
     fake.assert_shown(
@@ -485,7 +494,7 @@ fn errors_after_an_interrupt_cancel() {
     // Nothing else says what went wrong here.
     let fake = Fake::piped();
 
-    let code = fake.run(app(), |presenter| {
+    let code = fake.run(app(), |_, presenter| {
         presenter.interrupt().set();
         Err::<(), _>(error("no disk"))
     });
@@ -498,9 +507,11 @@ fn errors_after_an_interrupt_cancel() {
 fn what_failed_before_an_interrupt_stays_failed() {
     let fake = Fake::piped();
 
-    let code = fake.run(app(), |presenter| {
-        crate::step("deploy web", || {
-            let built = crate::step("building", || Err::<(), _>(error("no disk")));
+    let code = fake.run(app(), |scope, presenter| {
+        scope.step("deploy web").run(|scope| {
+            let built = scope
+                .step("building")
+                .run(|_| Err::<(), _>(error("no disk")));
             presenter.interrupt().set();
             built
         })
@@ -520,8 +531,8 @@ fn a_watch_ends_well_with_an_error_after_an_interrupt() {
             ..Flags::default()
         };
 
-        let code = fake.run(app().flags(flags), |presenter| {
-            Watch::start("serve").run(|watch| {
+        let code = fake.run(app().flags(flags), |scope, presenter| {
+            scope.watch("serve").run(|watch| {
                 watch.build("build").run(|_| {
                     presenter.interrupt().set();
                     Err::<(), _>(error("interrupted"))
@@ -546,8 +557,9 @@ fn a_watch_ends_well_with_an_error_after_an_interrupt() {
 fn interrupted_once_everything_was_started() {
     let fake = Fake::piped();
 
-    let code = fake.run(app(), |presenter| {
-        Parallel::new("deploy")
+    let code = fake.run(app(), |scope, presenter| {
+        scope
+            .parallel("deploy")
             .at_once(1)
             .run([("api", false), ("web", true)], |_, is_last| {
                 if is_last {
@@ -569,8 +581,8 @@ fn interrupted_once_everything_was_started() {
 fn interrupting_is_how_a_watch_ends() {
     let fake = Fake::piped();
 
-    let code = fake.run(app(), |presenter| {
-        Watch::start("serve").run(|watch| {
+    let code = fake.run(app(), |scope, presenter| {
+        scope.watch("serve").run(|watch| {
             watch.build("build").run(|_| ok())?;
             watch.serving("http://127.0.0.1:8080");
             presenter.interrupt().set();
@@ -590,8 +602,8 @@ fn interrupting_is_how_a_watch_ends() {
     let fake = Fake::piped();
     let mut left = None;
 
-    let code = fake.run(app(), |presenter| {
-        let watch = Watch::start("serve");
+    let code = fake.run(app(), |scope, presenter| {
+        let watch = scope.watch("serve");
         watch.build("build").ok();
         watch.serving("http://127.0.0.1:8080");
         left = Some(watch);
@@ -622,9 +634,9 @@ printed before
 
     let fake = Fake::terminal().env("NO_COLOR", "1");
 
-    let code = fake.run(app(), |presenter| {
-        crate::step("building", || {
-            List::new(["printed before"]).print();
+    let code = fake.run(app(), |scope, presenter| {
+        scope.step("building").run(|scope| {
+            scope.print(List::new(["printed before"]));
             fake.pass(1000);
             presenter.tick();
             panics(&fake, presenter);
@@ -639,8 +651,10 @@ printed before
     let (app, _) = App::new(app(), fake.outside());
     let presenter = app.presenter.clone();
 
-    let body = crate::step_async("building", async {
-        List::new(["printed before"]).print();
+    let step = app.step("building");
+
+    let body = step.run_async(async |scope| {
+        scope.print(List::new(["printed before"]));
         pause().await;
         fake.pass(1000);
         presenter.tick();
@@ -656,18 +670,18 @@ printed before
 
 const IMAGES: &str = "delete 14 images older than 90 days?";
 
-fn delete_images() -> Result<bool, Error> {
-    crate::step("removing old images", || {
-        Confirm::new(IMAGES, "pass `--yes` to agree to it").ask()
-    })
+fn delete_images(scope: &Scope) -> Result<bool, Error> {
+    scope
+        .step("removing old images")
+        .run(|scope| scope.confirm(IMAGES, "pass `--yes` to agree to it").ask())
 }
 
 #[test]
 fn asking_while_tasks_run() {
     let (fake, user) = Fake::attended();
 
-    let code = fake.run(app(), |presenter| {
-        let group = Group::start("deploy", 5);
+    let code = fake.run(app(), |scope, presenter| {
+        let group = scope.group("deploy", 5);
         group.task("status").ok();
         let api = group.task("api");
         let web = group.task("web");
@@ -680,7 +694,7 @@ fn asking_while_tasks_run() {
         });
 
         user.act([Act::Type("y")]);
-        let answer = web.enter(delete_images)?;
+        let answer = delete_images(&web)?;
         assert!(answer);
         web.ok();
         Ok::<_, Error>(())
@@ -713,13 +727,14 @@ fn asking_in_a_nested_task() {
     let (fake, user) = Fake::attended();
     user.act([Act::Type("y")]);
 
-    let code = fake.run(app(), |_| {
-        crate::step("building", || {
-            Parallel::new("images")
+    let code = fake.run(app(), |scope, _| {
+        scope.step("building").run(|scope| {
+            scope
+                .parallel("images")
                 .at_once(1)
-                .run([("api", false), ("web", true)], |_, asks| {
+                .run([("api", false), ("web", true)], |scope, asks| {
                     if asks {
-                        delete_images()?;
+                        delete_images(scope)?;
                     }
 
                     Ok::<_, Error>(())
@@ -741,7 +756,7 @@ fn asking_in_a_nested_task() {
 
 #[test]
 fn asking_for_something_typed() {
-    let body = |user: &User| {
+    let body = |scope: &Scope, user: &User| {
         user.act([
             Act::Type("1.8.3 "),
             Act::Type(""),
@@ -750,17 +765,20 @@ fn asking_for_something_typed() {
             Act::Type("hunter2"),
         ]);
 
-        let version = Input::new("which version?", "pass `--version`");
+        let version = scope.input("which version?", "pass `--version`");
         assert_eq!(version.clone().ask()?, "1.8.3");
         assert_eq!(version.default("2.0.0").ask()?, "2.0.0");
-        assert!(!Confirm::new("sure?", "pass `--yes`").ask()?);
-        let secret = Secret::new("password for registry.example.com?", "set `PASSWORD`");
+        assert!(!scope.confirm("sure?", "pass `--yes`").ask()?);
+        let secret = scope.secret("password for registry.example.com?", "set `PASSWORD`");
         assert_eq!(secret.ask()?, "hunter2");
         Ok::<_, Error>(())
     };
 
     let (fake, user) = Fake::attended();
-    assert_eq!(fake.run(app(), |_| body(&user)), ExitCode::SUCCESS);
+    assert_eq!(
+        fake.run(app(), |scope, _| body(scope, &user)),
+        ExitCode::SUCCESS
+    );
     assert!(!fake.stderr.text().contains("hunter2"));
 
     fake.assert_shown(
@@ -775,7 +793,10 @@ fn asking_for_something_typed() {
     // Nothing is taken back in plain output.
     let (fake, user) = Fake::attended();
     let fake = fake.env("SHIP_PLAIN", "1");
-    assert_eq!(fake.run(app(), |_| body(&user)), ExitCode::SUCCESS);
+    assert_eq!(
+        fake.run(app(), |scope, _| body(scope, &user)),
+        ExitCode::SUCCESS
+    );
     assert!(!fake.stderr.text().contains('\x1b'));
 
     fake.assert_shown(
@@ -792,19 +813,17 @@ fn asking_for_something_typed() {
 
 #[test]
 fn a_refused_answer_says_what_is_wanted() {
-    let body = |user: &User| {
-        let group = Group::start("deploy", 2);
+    let body = |scope: &Scope, user: &User| {
+        let group = scope.group("deploy", 2);
         let api = group.task("api");
         let web = group.task("web");
 
-        web.enter(|| {
-            user.act(["maybe", "perhaps", "y"].map(Act::Type));
-            assert!(Confirm::new("sure?", "pass `--yes`").ask()?);
-            user.act(["  ", "1.8.3"].map(Act::Type));
-            Input::new("which version?", "pass `--version`").ask()?;
-            user.act(["", "hunter2"].map(Act::Type));
-            Secret::new("password?", "set `PASSWORD`").ask()
-        })?;
+        user.act(["maybe", "perhaps", "y"].map(Act::Type));
+        assert!(web.confirm("sure?", "pass `--yes`").ask()?);
+        user.act(["  ", "1.8.3"].map(Act::Type));
+        web.input("which version?", "pass `--version`").ask()?;
+        user.act(["", "hunter2"].map(Act::Type));
+        web.secret("password?", "set `PASSWORD`").ask()?;
 
         api.ok();
         web.ok();
@@ -812,7 +831,10 @@ fn a_refused_answer_says_what_is_wanted() {
     };
 
     let (fake, user) = Fake::attended();
-    assert_eq!(fake.run(app(), |_| body(&user)), ExitCode::SUCCESS);
+    assert_eq!(
+        fake.run(app(), |scope, _| body(scope, &user)),
+        ExitCode::SUCCESS
+    );
     let seen = user.seen();
 
     assert_text(
@@ -866,7 +888,10 @@ fn a_refused_answer_says_what_is_wanted() {
     // It is written each time in plain output, and stays.
     let (fake, user) = Fake::attended();
     let fake = fake.env("SHIP_PLAIN", "1");
-    assert_eq!(fake.run(app(), |_| body(&user)), ExitCode::SUCCESS);
+    assert_eq!(
+        fake.run(app(), |scope, _| body(scope, &user)),
+        ExitCode::SUCCESS
+    );
     assert!(!fake.stderr.text().contains("hunter2"));
     let shown = fake.stderr.text();
     assert_eq!(shown.matches("answer `y` or `n`\n").count(), 2);
@@ -878,10 +903,10 @@ fn a_long_answer_is_taken_back() {
     let (fake, user) = Fake::attended();
     let name = "a-name-which-is-a-lot-longer-than-what-is-left-of-the-line-it-is-on";
 
-    _ = fake.run(app(), |_| {
-        crate::warning("stays");
+    _ = fake.run(app(), |scope, _| {
+        scope.warning("stays");
         user.act([Act::Type(name)]);
-        Input::new("what is it called?", "pass `--name`").ask()?;
+        scope.input("what is it called?", "pass `--name`").ask()?;
         Ok::<_, Error>(())
     });
 
@@ -896,9 +921,10 @@ fn a_long_answer_is_taken_back() {
 fn asking_without_a_terminal() {
     let fake = Fake::piped();
 
-    let code = fake.run(app(), |_| {
-        Parallel::new("deploy")
-            .run([("web", ())], |_, ()| delete_images())
+    let code = fake.run(app(), |scope, _| {
+        scope
+            .parallel("deploy")
+            .run([("web", ())], |scope, ()| delete_images(scope))
             .into_result()
             .map(drop)
     });
@@ -921,14 +947,14 @@ Hint: pass `--yes` to agree to it
 fn interrupting_a_question() {
     let (fake, user) = Fake::attended();
 
-    let code = fake.run(app(), |presenter| {
+    let code = fake.run(app(), |scope, presenter| {
         let interrupt = presenter.interrupt().clone();
         user.meanwhile(move || interrupt.set());
         user.act([Act::Wait]);
-        let error = delete_images().unwrap_err();
+        let error = delete_images(scope).unwrap_err();
 
         // Nothing more is asked.
-        assert!(delete_images().is_err());
+        assert!(delete_images(scope).is_err());
         assert_eq!(user.seen().len(), 1);
         Err::<(), _>(error)
     });
@@ -950,13 +976,13 @@ fn the_interrupt_of_a_group_ends_its_question() {
     let (fake, user) = Fake::attended();
     let own = Interrupt::new();
 
-    let code = fake.run(app(), |presenter| {
+    let code = fake.run(app(), |scope, presenter| {
         let interrupt = own.clone();
         user.meanwhile(move || interrupt.set());
         user.act([Act::Wait]);
 
-        let group = Parallel::new("deploy").interrupt(&own);
-        let outcomes = group.run([("web", ())], |_, ()| delete_images());
+        let group = scope.parallel("deploy").interrupt(&own);
+        let outcomes = group.run([("web", ())], |scope, ()| delete_images(scope));
         let outcomes = outcomes.into_iter().collect::<Vec<_>>();
         assert!(matches!(outcomes[..], [crate::Outcome::Cancelled(..)]));
         assert!(!presenter.interrupt().is_set());
@@ -970,7 +996,7 @@ fn the_interrupt_of_a_group_ends_its_question() {
 fn nothing_more_to_read() {
     let (fake, user) = Fake::attended();
     user.act([Act::End]);
-    let code = fake.run(app(), |_| delete_images().map(drop));
+    let code = fake.run(app(), |scope, _| delete_images(scope).map(drop));
     assert_eq!(code, ExitCode::FAILURE);
 
     fake.assert_shown(
@@ -987,9 +1013,9 @@ Hint: pass `--yes` to agree to it
 fn a_question_is_asked_again_after_what_gets_in_its_way() {
     let (fake, user) = Fake::attended();
 
-    _ = fake.run(app(), |presenter| {
+    _ = fake.run(app(), |scope, presenter| {
         // Such as a panic of another task.
-        thread::scope(|scope| {
+        thread::scope(|threads| {
             let (asked, is_asked) = std::sync::mpsc::channel();
             let (go_on, may_go_on) = std::sync::mpsc::channel();
 
@@ -1001,14 +1027,14 @@ fn a_question_is_asked_again_after_what_gets_in_its_way() {
             user.act([Act::Stop, Act::Type("y")]);
             let screen = user.screen.clone();
 
-            scope.spawn(move || {
+            threads.spawn(move || {
                 is_asked.recv().unwrap();
                 let mut stderr = screen;
                 presenter.aside(|| io::Write::write_all(&mut stderr, b"panicked: boom\n").unwrap());
                 go_on.send(()).unwrap();
             });
 
-            Confirm::new("sure?", "pass `--yes`").ask()
+            scope.confirm("sure?", "pass `--yes`").ask()
         })?;
 
         Ok::<_, Error>(())
@@ -1028,22 +1054,21 @@ panicked: boom
 fn a_program_has_the_terminal() {
     let (fake, user) = Fake::attended();
 
-    _ = fake.run(app(), |presenter| {
-        crate::step("editing", || {
+    _ = fake.run(app(), |scope, presenter| {
+        scope.step("editing").run(|scope| {
             presenter.tick();
 
-            crate::interactive(|| {
-                let mut stderr = fake.stderr.clone();
-                io::Write::write_all(&mut stderr, b"an editor\n")?;
-                crate::warning("held back");
-                // It is not its own turn which this would wait for.
-                user.act([Act::Type("y")]);
-                Confirm::new("save?", "pass `--save`").ask().unwrap();
-                io::Result::Ok(())
-            })?;
+            let terminal = scope.interactive();
+            let mut stderr = fake.stderr.clone();
+            io::Write::write_all(&mut stderr, b"an editor\n")?;
+            scope.warning("held back");
+            // It is not its own turn which this would wait for.
+            user.act([Act::Type("y")]);
+            scope.confirm("save?", "pass `--save`").ask().unwrap();
+            drop(terminal);
 
             assert!(user.restored.load(Ordering::Relaxed) > 0);
-            crate::result("saved");
+            scope.result("saved");
             ok()
         })
     });
@@ -1081,8 +1106,8 @@ fn who_has_the_terminal_does_not_wait_for_it() {
         let (fake, user) = (fake.clone(), user.clone());
 
         move || {
-            fake.run(app(), |_| {
-                let task = Scope::current().step("editing");
+            fake.run(app(), |scope, _| {
+                let task = scope.step("editing");
                 let terminal = task.interactive();
 
                 // The same one, and one which is started in it.
@@ -1100,7 +1125,7 @@ fn who_has_the_terminal_does_not_wait_for_it() {
                 let group = step.group("files", 1);
                 let file = group.task("file");
                 let asking = || file.secret("thread?", "set `SECRET`").ask();
-                let answer = thread::scope(|scope| scope.spawn(asking).join().unwrap());
+                let answer = thread::scope(|threads| threads.spawn(asking).join().unwrap());
                 assert_eq!(answer?, "b");
 
                 drop(terminal);
@@ -1122,8 +1147,7 @@ fn others_wait_until_the_terminal_is_taken_back() {
         let (fake, user) = (fake.clone(), user.clone());
 
         move || {
-            fake.run(app(), |_| {
-                let scope = Scope::current();
+            fake.run(app(), |scope, _| {
                 let group = scope.group("deploy", 2);
                 let (api, web) = (group.task("api"), group.task("web"));
                 let terminal = web.interactive();
@@ -1175,8 +1199,8 @@ fn a_question_is_given_up_on_once_what_asks_is_over() {
         let (fake, user) = (fake.clone(), user.clone());
 
         move || {
-            fake.run(app(), |_| {
-                let step = Scope::current().step("publishing");
+            fake.run(app(), |scope, _| {
+                let step = scope.step("publishing");
                 let scope = Scope::clone(&step);
                 user.meanwhile(move || step.ok());
                 user.act([Act::Wait]);
@@ -1205,11 +1229,11 @@ fn interrupting_a_question_of_a_scope() {
         let (fake, user) = (fake.clone(), user.clone());
 
         move || {
-            fake.run(app(), |_| {
-                let step = Scope::current().step("publishing");
+            fake.run(app(), |scope, _| {
+                let step = scope.step("publishing");
                 let interrupt = step.interrupt();
                 let terminal = step.interactive();
-                let other = Scope::current();
+                let other = scope.clone();
 
                 user.meanwhile(move || interrupt.set());
                 user.act([Act::Wait]);
@@ -1236,14 +1260,14 @@ fn asking_in_a_future() {
     let body = {
         let user = user.clone();
 
-        async move {
+        async move |scope: Scope| {
             for act in [Act::Wait, Act::Type("y")] {
                 let is_answered = matches!(act, Act::Type(..));
                 let asked = asked.clone();
                 user.meanwhile(move || asked.send(()).unwrap());
                 user.act([act]);
 
-                let mut question = Box::pin(Confirm::new("sure?", "pass `--yes`").ask_async());
+                let mut question = Box::pin(scope.confirm("sure?", "pass `--yes`").ask_async());
 
                 if is_answered {
                     assert!(question.await?);
@@ -1258,7 +1282,7 @@ fn asking_in_a_future() {
         }
     };
 
-    let mut future = pin!(app.run_async(|_| body));
+    let mut future = pin!(app.run_async(body));
     assert!(poll(future.as_mut()).is_pending());
     is_asked.recv().unwrap();
 
@@ -1340,23 +1364,23 @@ fn asking_in_a_host() {
 
     let app = app().host(page.clone()).start();
 
-    let mut future = pin!(app.run_async(async |_| {
-        let deploy = Parallel::new("deploy").at_once(3);
+    let mut future = pin!(app.run_async(async |scope| {
+        let deploy = scope.parallel("deploy").at_once(3);
         let names = ["api", "web", "status"].map(|name| (name, name));
 
-        let outcomes = deploy.run_async(names, async |_, name| {
+        let outcomes = deploy.run_async(names, async |scope, name| {
             if name == "status" {
                 pause().await;
             } else {
-                let version = Input::new("which version?", "pass `--version`");
-                crate::result(version.ask_async().await?);
+                let version = scope.input("which version?", "pass `--version`");
+                scope.result(version.ask_async().await?);
             }
 
             Ok::<_, Error>(())
         });
 
         outcomes.await.into_result()?;
-        let secret = Secret::new("password?", "set `PASSWORD`").ask_async();
+        let secret = scope.secret("password?", "set `PASSWORD`").ask_async();
         assert_eq!(secret.await?, "hunter2");
         Ok::<_, Error>(())
     }));
@@ -1438,8 +1462,8 @@ fn giving_up_on_a_question_in_a_host() {
 
     let app = app().host(page.clone()).start();
 
-    let mut future = pin!(app.run_async(async |_| {
-        let confirm = Confirm::new("sure?", "pass `--yes`");
+    let mut future = pin!(app.run_async(async |scope| {
+        let confirm = scope.confirm("sure?", "pass `--yes`");
 
         // It is taken back once nobody waits for it.
         let mut dropped = Box::pin(confirm.clone().ask_async());
@@ -1456,7 +1480,7 @@ fn giving_up_on_a_question_in_a_host() {
 
         let mut interrupted = pin!(confirm.clone().ask_async());
         assert!(poll(interrupted.as_mut()).is_pending());
-        Interrupt::current().set();
+        scope.interrupt().set();
         let error = interrupted.await.unwrap_err();
 
         // Nothing more is asked.
@@ -1473,9 +1497,7 @@ fn giving_up_on_a_question_in_a_host() {
 fn a_future_which_asks_can_be_sent() {
     fn is_send(_: impl Send) {}
 
-    is_send(Confirm::new("sure?", "pass `--yes`").ask_async());
-
-    let scope = Scope::current();
+    let scope = Recorder::new();
     is_send(scope.confirm("sure?", "pass `--yes`").ask_async());
     is_send(scope.interactive_async());
     is_send(scope.interactive());
@@ -1508,7 +1530,7 @@ fn dropping_a_future_ends_the_run() {
     let fake = Fake::terminal().env("NO_COLOR", "1");
     let (app, _) = App::new(app(), fake.outside());
 
-    let body = crate::step_async("building", async {
+    let body = app.step("building").run_async(async |_| {
         pause().await;
         ok()
     });
@@ -1527,8 +1549,8 @@ fn nothing_is_shown_once_it_is_over() {
     let fake = Fake::terminal();
     let mut left = None;
 
-    let code = fake.run(app(), |_| {
-        let group = Group::start("deploy", 2);
+    let code = fake.run(app(), |scope, _| {
+        let group = scope.group("deploy", 2);
         left = Some((group.task("api"), group));
         ok()
     });
@@ -1645,11 +1667,6 @@ fn what_is_reported_to_an_app_which_is_over_is_ignored() {
 
         scope.print(List::new(["api"]));
         scope.emit(Diagnostic::error("unknown key"));
-
-        scope.enter(|| {
-            List::new(["api"]).print();
-            Diagnostic::error("unknown key").emit();
-        });
     }
 
     assert_eq!(fake.stderr.text(), shown);
@@ -1661,11 +1678,11 @@ fn a_question_to_an_app_which_is_over_fails() {
     let (fake, user) = Fake::attended();
 
     for scope in outlived(&fake) {
-        let confirm = Confirm::new("sure?", "pass `--yes`");
-        let error = scope.enter(|| confirm.clone().ask()).unwrap_err();
+        let confirm = scope.confirm("sure?", "pass `--yes`");
+        let error = confirm.clone().ask().unwrap_err();
         assert!(error.is_interrupted());
 
-        let mut asked = pin!(scope.follow(confirm.ask_async()));
+        let mut asked = pin!(confirm.ask_async());
 
         let answer = loop {
             if let Poll::Ready(answer) = poll(asked.as_mut()) {
@@ -1684,8 +1701,8 @@ fn a_question_to_an_app_which_is_over_fails() {
     drop(app);
 
     page.type_lines([Some("y")]);
-    let confirm = Confirm::new("sure?", "pass `--yes`");
-    let answer = poll(pin!(scope.follow(confirm.ask_async())));
+    let confirm = scope.confirm("sure?", "pass `--yes`");
+    let answer = poll(pin!(confirm.ask_async()));
     assert!(matches!(answer, Poll::Ready(Err(_))));
 
     assert!(user.seen().is_empty());
@@ -1701,7 +1718,7 @@ fn a_question_is_given_up_on_once_the_app_is_over() {
     user.meanwhile(move || asked.send(()).unwrap());
     user.act([Act::Wait]);
 
-    let answer = thread::spawn(move || scope.enter(|| Confirm::new("sure?", "pass `--yes`").ask()));
+    let answer = thread::spawn(move || scope.confirm("sure?", "pass `--yes`").ask());
 
     is_asked.recv().unwrap();
     drop(app);
@@ -1729,7 +1746,7 @@ fn ctrl_c_ends_the_program_unless_it_can_stop() {
 
     assert_eq!(pressed(&presenter), None);
     assert!(step.interrupt().is_set());
-    assert!(!step.0.scope.0.as_ref().unwrap().is_over());
+    assert!(!step.is_over());
     assert_eq!(pressed(&presenter), Some(130));
     fake.assert_shown("■   0.0s ship building · cancelled\n");
 
@@ -1750,16 +1767,16 @@ fn ctrl_c_ends_the_program_unless_it_can_stop() {
 fn many_threads() {
     let fake = Fake::terminal().env("NO_COLOR", "1");
 
-    let code = fake.run(app(), |presenter| {
+    let code = fake.run(app(), |scope, presenter| {
         let names = (0..8).map(|n| (n.to_string(), n));
 
-        thread::scope(|scope| {
-            scope.spawn(|| (0..100).for_each(|_| presenter.tick()));
+        thread::scope(|threads| {
+            threads.spawn(|| (0..100).for_each(|_| presenter.tick()));
 
-            let outcomes = Parallel::new("deploy").at_once(8).run(names, |_, n| {
+            let outcomes = scope.parallel("deploy").at_once(8).run(names, |scope, n| {
                 for done in 0..50 {
-                    crate::progress(done, 50);
-                    crate::warning(format_args!("{n}:{done}"));
+                    scope.progress(done, 50);
+                    scope.warning(format_args!("{n}:{done}"));
                 }
 
                 ok()
@@ -1810,8 +1827,8 @@ fn results_which_are_lost_are_told() {
         ..fake.outside()
     };
 
-    let code = fake.run_in(app(), outside, |_| {
-        List::new(["api"]).print();
+    let code = fake.run_in(app(), outside, |scope, _| {
+        scope.print(List::new(["api"]));
         ok()
     });
 

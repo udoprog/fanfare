@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::describe::{Scope, text};
+use crate::describe::text;
 
 /// How bad a [`Diagnostic`] is.
 ///
@@ -53,6 +53,9 @@ pub enum Severity {
 ///     scope.emit(diagnostic);
 /// }
 /// ```
+///
+/// [`Scope::emit`]: crate::Scope::emit
+/// [`Scope::warning`]: crate::Scope::warning
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use = "a diagnostic is only shown once it is emitted"]
 pub struct Diagnostic {
@@ -204,28 +207,6 @@ impl Diagnostic {
     pub fn hint(mut self, hint: impl fmt::Display) -> Self {
         self.hints.push(text(hint));
         self
-    }
-
-    /// Tell the user about it, as a finding in the current task or step.
-    ///
-    /// Use [`Scope::emit`](crate::Scope::emit) to say which task or step it is
-    /// about, such as for a task which is started by hand.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::io;
-    ///
-    /// use fanfare::Diagnostic;
-    ///
-    /// fanfare::step("checking", || {
-    ///     Diagnostic::error("unknown key `tiemout`").emit();
-    ///     io::Result::Ok(())
-    /// })?;
-    /// # io::Result::Ok(())
-    /// ```
-    pub fn emit(self) {
-        Scope::current().emit(self);
     }
 
     /// Where it is, such as `web.toml:14:1`. A line means nothing without a file,

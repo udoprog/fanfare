@@ -11,7 +11,6 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 
 use crate::describe::Scope;
-use crate::model::Current;
 
 /// What an [`App`](crate::App) is run in.
 ///
@@ -72,7 +71,7 @@ pub fn thread<T, F>(scope: &Scope, f: F) -> impl FnOnce() -> T + use<T, F>
 where
     F: FnOnce() -> T,
 {
-    let thread = Thread::spawn(scope.0.as_ref().and_then(Current::host));
+    let thread = Thread::spawn(scope.host());
 
     move || {
         // Dropped after everything else.

@@ -3,23 +3,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Wake};
 
 use super::*;
+use crate::model::Ids;
+use crate::testing::{Recorder, record};
 
 const INSTEAD: &str = "pass `--yes`";
 
 fn confirm() -> Question {
-    Confirm::new("go on?", INSTEAD).0
+    Recorder::new().confirm("go on?", INSTEAD).0
 }
 
 fn input() -> Question {
-    Input::new("which version?", INSTEAD).0
+    Recorder::new().input("which version?", INSTEAD).0
 }
 
 #[test]
 fn answers() {
-    let yes = Confirm::new("go on?", INSTEAD).default_yes().0;
-    let default = Input::new("which version?", INSTEAD).default("1.8.3").0;
-    let optional = Input::new("which version?", INSTEAD).default("").0;
-    let secret = Secret::new("password?", INSTEAD).0;
+    let scope = Recorder::new();
+    let yes = scope.confirm("go on?", INSTEAD).default_yes().0;
+    let default = scope.input("which version?", INSTEAD).default("1.8.3").0;
+    let optional = scope.input("which version?", INSTEAD).default("").0;
+    let secret = scope.secret("password?", INSTEAD).0;
 
     for (question, typed, expected) in [
         (&confirm(), "", Ok("no")),
@@ -47,8 +50,9 @@ fn answers() {
 
 #[test]
 fn lines() {
-    let secret = Secret::new("password?", INSTEAD).0;
-    let default = Input::new("which\nversion?", INSTEAD).default("1.8.3").0;
+    let scope = Recorder::new();
+    let secret = scope.secret("password?", INSTEAD).0;
+    let default = scope.input("which\nversion?", INSTEAD).default("1.8.3").0;
 
     let line = |question: &Question| question.line(Line::default()).render(None);
     assert_eq!(line(&confirm()), "go on? [y/N]");
@@ -84,8 +88,8 @@ fn path(nodes: &[NodeId]) -> Arc<[NodeId]> {
 #[test]
 fn turns_are_taken_in_order() {
     let turns = Turns::default();
-    let [first, second, third] =
-        [(); 3].map(|()| turns.queue(&path(&[NodeId::next()]), Use::Question));
+    let ids = Ids::default();
+    let [first, second, third] = [(); 3].map(|()| turns.queue(&path(&[ids.node()]), Use::Question));
     let woken = Arc::new(Woken::default());
     let waker = Waker::from(woken.clone());
 
@@ -105,11 +109,12 @@ fn turns_are_taken_in_order() {
 #[test]
 fn a_turn_is_waited_for() {
     let turns = Turns::default();
-    let [first, second] = [(); 2].map(|()| turns.queue(&path(&[NodeId::next()]), Use::Program));
+    let ids = Ids::default();
+    let [first, second] = [(); 2].map(|()| turns.queue(&path(&[ids.node()]), Use::Program));
     assert!(first.wait(&|| false));
 
-    thread::scope(|scope| {
-        let waiting = scope.spawn(|| second.wait(&|| false));
+    thread::scope(|threads| {
+        let waiting = threads.spawn(|| second.wait(&|| false));
         drop(first);
         assert!(waiting.join().unwrap());
     });
@@ -118,7 +123,8 @@ fn a_turn_is_waited_for() {
 #[test]
 fn those_at_or_below_who_has_the_terminal_go_ahead() {
     let turns = Turns::default();
-    let [task, step, sibling, other] = [(); 4].map(|()| NodeId::next());
+    let ids = Ids::default();
+    let [task, step, sibling, other] = [(); 4].map(|()| ids.node());
     let waker = Waker::noop();
 
     let program = turns.queue(&path(&[task, step]), Use::Program);
@@ -129,7 +135,7 @@ fn those_at_or_below_who_has_the_terminal_go_ahead() {
         .map(|nodes| turns.queue(&path(nodes), Use::Question));
 
     let same = turns.queue(&path(&[task, step]), Use::Program);
-    let below = turns.queue(&path(&[task, step, NodeId::next()]), Use::Program);
+    let below = turns.queue(&path(&[task, step, ids.node()]), Use::Program);
     assert!(same.poll(waker).is_ready());
     assert!(below.poll(waker).is_ready());
 
@@ -155,8 +161,9 @@ fn those_at_or_below_who_has_the_terminal_go_ahead() {
 #[test]
 fn everything_is_below_what_is_outside() {
     let turns = Turns::default();
+    let ids = Ids::default();
     let outside = turns.queue(&path(&[]), Use::Program);
-    let task = turns.queue(&path(&[NodeId::next()]), Use::Question);
+    let task = turns.queue(&path(&[ids.node()]), Use::Question);
     assert!(outside.wait(&|| false));
     assert!(task.poll(Waker::noop()).is_ready());
 }
@@ -164,7 +171,8 @@ fn everything_is_below_what_is_outside() {
 #[test]
 fn those_below_are_woken_once_the_terminal_is_left_to_a_program() {
     let turns = Turns::default();
-    let [task, step, other] = [(); 3].map(|()| NodeId::next());
+    let ids = Ids::default();
+    let [task, step, other] = [(); 3].map(|()| ids.node());
     let woken = Arc::new(Woken::default());
 
     let asked = turns.queue(&path(&[other]), Use::Question);
@@ -184,8 +192,8 @@ fn those_below_are_woken_once_the_terminal_is_left_to_a_program() {
 
 #[test]
 fn asking_in_a_future_without_a_terminal_fails_at_once() {
-    let ((), described) = crate::testing::record(|_| {
-        let mut asking = std::pin::pin!(Confirm::new("go on?", INSTEAD).ask_async());
+    let ((), described) = record(|scope| {
+        let mut asking = std::pin::pin!(scope.confirm("go on?", INSTEAD).ask_async());
 
         let Poll::Ready(result) = asking
             .as_mut()
@@ -202,7 +210,7 @@ fn asking_in_a_future_without_a_terminal_fails_at_once() {
 
 #[test]
 fn a_recorder_answers_what_is_asked_in_it() {
-    let recorder = crate::testing::Recorder::new()
+    let recorder = Recorder::new()
         .answer("go on?", "y")
         .answer("which version?", "")
         .answer("password?", "hunter2");
@@ -232,7 +240,7 @@ fn a_recorder_answers_what_is_asked_in_it() {
     assert_eq!(described.task("publishing").questions(), asked);
 
     // Not even one outside of any task can ask after that.
-    assert!(outside.0.as_ref().unwrap().is_over());
+    assert!(outside.is_over());
     let error = outside.confirm("go on?", INSTEAD).ask().unwrap_err();
     assert!(error.is_interrupted());
 }

@@ -2,8 +2,11 @@
 
 use std::error::Error as StdError;
 use std::fmt;
+use std::future;
+use std::pin::{Pin, pin};
 use std::ptr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::task::{Context as Task, Poll};
 use std::thread::{self, ThreadId};
 
 use tracing_core::dispatcher::{self, DefaultGuard, Dispatch};
@@ -17,8 +20,8 @@ use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use tracing_subscriber::registry::{LookupSpan, Registry};
 
-use crate::describe::text;
-use crate::model::{Change, Current, Field, Level, LogEvent, NodeId, Sink, Span};
+use crate::describe::{Scope, text};
+use crate::model::{Change, Field, Level, LogEvent, NodeId, Sink, Span};
 
 /// The target of the spans which say what a scope is about.
 const SCOPE_TARGET: &str = "fanfare::scope";
@@ -29,7 +32,8 @@ const SCOPE_TARGET: &str = "fanfare::scope";
 /// connect it to the application with [`AppBuilder::logs`]. Events are dropped
 /// while it isn't connected, or once the application is over.
 ///
-/// An event is shown with the task or step whose [`Scope::span`] it happened in.
+/// An event is shown with the task or step whose [`Scope::span`] it happened in,
+/// and outside of any if there is none.
 ///
 /// It does not filter, so combine it with a filter such as [`Targets`]. One which
 /// drops the spans of fanfare, which have the target `fanfare::scope` and the
@@ -187,11 +191,11 @@ impl fmt::Display for Origin {
 
 impl StdError for Origin {}
 
-/// The span for events which are from the task or step of `current`.
-pub(crate) fn span(current: &Current) -> tracing::Span {
+/// The span for events which are from the task or step of `scope`.
+pub(crate) fn span(scope: &Scope) -> tracing::Span {
     let origin = Origin {
-        sink: Arc::downgrade(current.sink()),
-        node: current.node(),
+        sink: Arc::downgrade(scope.sink()),
+        node: scope.node(),
     };
 
     // NB: The level is the one which the fewest filters drop.
@@ -200,17 +204,6 @@ pub(crate) fn span(current: &Current) -> tracing::Span {
         "fanfare",
         scope = &origin as &(dyn StdError + 'static)
     )
-}
-
-/// The current task or step, for an event which isn't in the span of any.
-fn current_node(sink: &Arc<dyn Sink>) -> Option<NodeId> {
-    let current = Current::get()?;
-
-    if !ptr::addr_eq(Arc::as_ptr(current.sink()), Arc::as_ptr(sink)) {
-        return None;
-    }
-
-    current.node()
 }
 
 // NB: Formatting a value can run any code, which can log an event of its own.
@@ -282,7 +275,7 @@ where
 
                 if let Some(origin) = extensions.get::<Origin>() {
                     if origin.is_from(sink) {
-                        node = Some(origin.node);
+                        node = origin.node;
                     }
 
                     continue;
@@ -297,7 +290,7 @@ where
             }
 
             sink.send(Change::Log {
-                node: node.unwrap_or_else(|| current_node(sink)),
+                node,
                 event: LogEvent {
                     level: from_tracing(*metadata.level()),
                     target: metadata.target().to_owned(),
@@ -488,8 +481,8 @@ fn parse_directive(directive: &str) -> Option<(Option<&str>, LevelFilter)> {
     }
 }
 
-/// Where the current thread logs to, if that isn't the same for the process.
-#[derive(Default)]
+/// Where a thread logs to, if that isn't the same for the process.
+#[derive(Clone, Default)]
 pub(crate) struct Logs(Option<Dispatch>);
 
 /// Leaves what was entered once dropped.
@@ -507,6 +500,7 @@ impl Logs {
 
     /// Those of the current thread. There are none if it only has the dispatcher
     /// of the process, which every thread has anyway.
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     pub(crate) fn current() -> Self {
         // NB: `tracing` doesn't tell which of them it is. But asking for it while
         // it is in use only gives the one of the process for as long as no thread
@@ -523,8 +517,53 @@ impl Logs {
     pub(crate) fn enter(&self) -> Entered {
         self.0.as_ref().map(dispatcher::set_default)
     }
+
+    /// Enter this whenever `future` is polled, and when it is dropped.
+    pub(crate) fn follow<F>(&self, future: F) -> impl Future<Output = F::Output> + use<F>
+    where
+        F: Future,
+    {
+        let logs = self.clone();
+
+        async move {
+            let mut follow = Follow {
+                logs,
+                future: pin!(Some(future)),
+            };
+
+            future::poll_fn(move |cx| follow.poll(cx)).await
+        }
+    }
 }
 
+struct Follow<'a, F> {
+    logs: Logs,
+    /// Only `None` while this is dropped.
+    future: Pin<&'a mut Option<F>>,
+}
+
+impl<F> Follow<'_, F>
+where
+    F: Future,
+{
+    fn poll(&mut self, cx: &mut Task<'_>) -> Poll<F::Output> {
+        let _entered = self.logs.enter();
+
+        match self.future.as_mut().as_pin_mut() {
+            Some(future) => future.poll(cx),
+            None => Poll::Pending,
+        }
+    }
+}
+
+impl<F> Drop for Follow<'_, F> {
+    fn drop(&mut self) {
+        let _entered = self.logs.enter();
+        self.future.set(None);
+    }
+}
+
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 fn is_none(dispatch: &Dispatch) -> bool {
     dispatch.is::<NoSubscriber>()
 }
@@ -593,15 +632,23 @@ mod tests {
     use tracing::{Dispatch, debug, error, info, info_span, trace, warn};
 
     use super::*;
+    use crate::model::Ids;
 
     #[derive(Default)]
-    struct Record(Mutex<Vec<(Option<NodeId>, LogEvent)>>);
+    struct Record {
+        events: Mutex<Vec<(Option<NodeId>, LogEvent)>>,
+        ids: Ids,
+    }
 
     impl Sink for Record {
         fn send(&self, change: Change) {
             if let Change::Log { node, event } = change {
-                self.0.lock().unwrap().push((node, event));
+                self.events.lock().unwrap().push((node, event));
             }
+        }
+
+        fn ids(&self) -> &Ids {
+            &self.ids
         }
     }
 
@@ -616,7 +663,7 @@ mod tests {
     }
 
     fn messages(sink: &Record) -> Vec<(Option<NodeId>, String)> {
-        let events = sink.0.lock().unwrap();
+        let events = sink.events.lock().unwrap();
         let events = events.iter();
         events.map(|(node, e)| (*node, e.message.clone())).collect()
     }
@@ -625,7 +672,7 @@ mod tests {
     fn filtered(filter: Filter, f: impl FnOnce()) -> Vec<LogEvent> {
         let sink = Arc::new(Record::default());
         tracing::dispatcher::with_default(&dispatch(filter, &sink), f);
-        let events = std::mem::take(&mut *sink.0.lock().unwrap());
+        let events = std::mem::take(&mut *sink.events.lock().unwrap());
         events.into_iter().map(|(_, event)| event).collect()
     }
 
@@ -808,33 +855,30 @@ mod tests {
     }
 
     #[test]
-    fn event_without_a_span_belongs_to_the_current_node() {
+    fn event_belongs_to_the_innermost_scope_it_is_in() {
         let sink = Arc::new(Record::default());
-        let outside = Current::new(sink.clone(), None);
-        let (task, step) = (NodeId::next(), NodeId::next());
+        let outside = Scope::new(sink.clone());
+        let (task, step) = (sink.ids.node(), sink.ids.node());
 
         with_default(Registry::default().with(layer(&sink)), || {
             info!("on its own");
 
-            let _entered = outside.with_node(step).enter();
-            info!("inside");
-            span(&outside.with_node(task)).in_scope(|| info!("in a span"));
+            let _entered = span(&outside.with_node(task)).entered();
+            info!("in the task");
+            span(&outside.with_node(step)).in_scope(|| info!("in the step"));
             span(&outside).in_scope(|| info!("outside"));
 
             // That of something else says nothing about this.
-            let other = Current::new(Arc::new(Record::default()), Some(task));
-            span(&other).in_scope(|| info!("inside"));
-            let _entered = other.enter();
-            info!("elsewhere");
+            let other = Scope::new(Arc::new(Record::default())).with_node(step);
+            span(&other).in_scope(|| info!("still in the task"));
         });
 
         let expected = [
             (None, "on its own"),
-            (Some(step), "inside"),
-            (Some(task), "in a span"),
+            (Some(task), "in the task"),
+            (Some(step), "in the step"),
             (None, "outside"),
-            (Some(step), "inside"),
-            (None, "elsewhere"),
+            (Some(task), "still in the task"),
         ];
 
         assert_eq!(
@@ -874,11 +918,11 @@ mod tests {
             "off,fanfare::scope=off,app",
         ] {
             let sink = Arc::new(Record::default());
-            let node = NodeId::next();
+            let node = sink.ids.node();
             let filter = Filter::new(["fanfare"], Level::Info, Some(directives));
 
             tracing::dispatcher::with_default(&dispatch(filter, &sink), || {
-                let _span = span(&Current::new(sink.clone(), Some(node))).entered();
+                let _span = span(&Scope::new(sink.clone()).with_node(node)).entered();
                 info!(target: "app", "shown");
                 error!(target: "fanfare::other", "not shown");
             });
@@ -890,12 +934,12 @@ mod tests {
     #[test]
     fn filter_which_drops_the_spans_of_scopes() {
         let sink = Arc::new(Record::default());
-        let current = Current::new(sink.clone(), Some(NodeId::next()));
+        let scope = Scope::new(sink.clone()).with_node(sink.ids.node());
         let filter = Targets::new().with_target("app", LevelFilter::INFO);
         let layer = layer(&sink).with_filter(filter);
 
         with_default(Registry::default().with(layer), || {
-            let _span = span(&current).entered();
+            let _span = span(&scope).entered();
             info!(target: "app", "shown");
         });
 
@@ -1027,6 +1071,7 @@ mod tests {
         struct Locked {
             layer: LogLayer,
             messages: Mutex<Vec<String>>,
+            ids: Ids,
         }
 
         impl Sink for Locked {
@@ -1044,12 +1089,16 @@ mod tests {
                 // That of another thread isn't.
                 let mut is_handled = false;
 
-                thread::scope(|scope| {
-                    scope.spawn(|| self.layer.handle(|_| is_handled = true));
+                thread::scope(|threads| {
+                    threads.spawn(|| self.layer.handle(|_| is_handled = true));
                 });
 
                 assert!(is_handled);
                 messages.push(event.message);
+            }
+
+            fn ids(&self) -> &Ids {
+                &self.ids
             }
         }
 
@@ -1058,6 +1107,7 @@ mod tests {
         let sink = Arc::new(Locked {
             layer: layer.clone(),
             messages: Mutex::default(),
+            ids: Ids::default(),
         });
 
         layer.connect(Arc::downgrade(&sink) as _);
@@ -1108,7 +1158,7 @@ mod tests {
             info!(parent: &span, "done");
         });
 
-        let events = sink.0.lock().unwrap();
+        let events = sink.events.lock().unwrap();
         assert_eq!(events[0].1.message, "formatting");
         assert_eq!(events[1].1.message, "done");
         assert_eq!(events[1].1.spans[0].fields, [field("value", "value")]);

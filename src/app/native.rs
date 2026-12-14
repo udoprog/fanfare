@@ -12,8 +12,9 @@ use terminal_size::{Height, Width, terminal_size_of};
 
 use super::presenter::Presenter;
 use super::{INTERRUPTED, Outside};
+use crate::describe::Scope;
 use crate::log::{self, Filter};
-use crate::model::{Current, Feedback, Sink, Warning};
+use crate::model::{Feedback, Sink, Warning};
 use crate::parallel::on_ctrl_c;
 use crate::prompt;
 use crate::settings::Terminals;
@@ -57,8 +58,6 @@ pub(super) struct Installed {
 
 /// Without a `filter`, logs are taken in by the application.
 pub(super) fn install(presenter: &Arc<Presenter>, filter: Option<Filter>) -> Installed {
-    Current::set_default(presenter);
-
     if let Some(filter) = filter {
         log::install(filter, Arc::downgrade(presenter) as _);
     }
@@ -74,7 +73,7 @@ pub(super) fn install(presenter: &Arc<Presenter>, filter: Option<Filter>) -> Ins
         let warning = presenter.errors().report(&error);
         let causes = warning.causes().join(": ");
         let warning = Warning::new(format!("{}: {causes}", warning.message()));
-        Current::new(presenter.clone(), None).feedback(Feedback::Warning(warning));
+        Scope::new(presenter.clone()).tell(Feedback::Warning(warning));
     }
 
     Installed {

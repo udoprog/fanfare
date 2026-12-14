@@ -1,20 +1,14 @@
 //! Groups, tasks, steps, feedback and outcomes, with nothing about how they are
 //! shown.
 //!
-//! What happens is told as a [`Change`] to a [`Sink`]. A change names what it is
-//! about by an id, which whoever starts a group, task or step picks with
-//! [`GroupId::next`] or [`NodeId::next`]. Starting something therefore never
+//! What happens is told as a [`Change`] to a [`Sink`], which is that of an
+//! application or of a test. Nothing is known about a sink other than by those who
+//! hold it: a [`Scope`](crate::Scope) has the one it reports to, and the task or
+//! step it is about.
+//!
+//! A change names what it is about by an id, which whoever starts a group, task or
+//! step takes from the [`Ids`] of the sink. Starting something therefore never
 //! waits for an answer.
-//!
-//! [`Current`] is the sink used by a thread, and the task or step it is running.
-//! Code which describes something, logs, or finds something sends changes
-//! through it:
-//!
-//! ```text
-//! if let Some(current) = Current::get() {
-//!     current.feedback(Feedback::Activity(String::from("updating index")));
-//! }
-//! ```
 //!
 //! A sink which has to know what is running keeps a [`State`](state::State),
 //! and one for tests a [`Record`](record::Record) of everything.
@@ -22,43 +16,28 @@
 pub(crate) mod record;
 pub(crate) mod state;
 
-use std::cell::Cell;
 use std::fmt;
-use std::marker::PhantomData;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 
-use crate::app;
 use crate::diagnostic::Diagnostic;
 use crate::error::Error;
 use crate::host::Host;
 use crate::output::Printed;
 use crate::parallel::Interrupt;
-use crate::prompt::{Asking, Question, Stage};
+use crate::prompt::{Asking, Stage};
 use crate::report::Errors;
 
-/// Identifies a group. No two in a process are the same.
+/// Identifies a group. No two of a sink are the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct GroupId(u64);
 
-impl GroupId {
-    pub(crate) fn next() -> Self {
-        Self(next_id())
-    }
-}
-
-/// Identifies a task or step. No two in a process are the same.
+/// Identifies a task or step. No two of a sink are the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct NodeId(u64);
-
-impl NodeId {
-    pub(crate) fn next() -> Self {
-        Self(next_id())
-    }
-}
 
 impl fmt::Display for NodeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -66,9 +45,22 @@ impl fmt::Display for NodeId {
     }
 }
 
-fn next_id() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+/// Gives out the ids for one sink.
+#[derive(Debug, Default)]
+pub(crate) struct Ids(AtomicU64);
+
+impl Ids {
+    pub(crate) fn group(&self) -> GroupId {
+        GroupId(self.next())
+    }
+
+    pub(crate) fn node(&self) -> NodeId {
+        NodeId(self.next())
+    }
+
+    fn next(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::Relaxed)
+    }
 }
 
 /// Receives what happens.
@@ -85,6 +77,9 @@ fn next_id() -> u64 {
 /// thread, so it must not hold a lock while it does.
 pub(crate) trait Sink: Send + Sync {
     fn send(&self, change: Change);
+
+    /// Where the ids in the changes sent to this come from.
+    fn ids(&self) -> &Ids;
 
     /// What the application knows about its errors, if it said so.
     fn errors(&self) -> Option<&Errors> {
@@ -374,309 +369,14 @@ pub(crate) struct Field {
     pub(crate) value: String,
 }
 
-thread_local! {
-    static CURRENT: Cell<Option<Current>> = const { Cell::new(None) };
-}
-
-static DEFAULT: OnceLock<Weak<dyn Sink>> = OnceLock::new();
-
-/// Where the changes of a thread go, and the task or step it is running.
-#[derive(Clone)]
-pub(crate) struct Current {
-    sink: Arc<dyn Sink>,
-    /// The task or step this is, after those it was started in. Empty outside of
-    /// one.
-    path: Arc<[NodeId]>,
-    /// That of the group it runs in, used instead of the one of the sink.
-    interrupt: Option<Interrupt>,
-}
-
-/// There is nobody to tell, but there is still something to carry along.
-struct Nobody;
-
-impl Sink for Nobody {
-    fn send(&self, _: Change) {}
-
-    // NB: The user is still there.
-    fn ask(&self, asking: Asking<'_>, is_dropped: &dyn Fn() -> bool) -> Result<String, Error> {
-        app::alone().sink.ask(asking, is_dropped)
-    }
-
-    fn waits_for_answers(&self) -> bool {
-        app::alone().sink.waits_for_answers()
-    }
-}
-
-impl Current {
-    pub(crate) fn new(sink: Arc<dyn Sink>, node: Option<NodeId>) -> Self {
-        Self {
-            sink,
-            path: node.into_iter().collect(),
-            interrupt: None,
-        }
-    }
-
-    pub(crate) fn nobody() -> Self {
-        Self::new(Arc::new(Nobody), None)
-    }
-
-    /// What was last entered on this thread and not left, or else the default
-    /// sink outside of any task. `None` if there is no default either, or if it is
-    /// gone.
-    pub(crate) fn get() -> Option<Self> {
-        // NB: This fails while the thread is shutting down, which logging does
-        // not have to care about.
-        let current = CURRENT.try_with(|cell| {
-            let current = cell.take();
-            cell.set(current.clone());
-            current
-        });
-
-        current
-            .ok()
-            .flatten()
-            .or_else(|| Some(Self::new(DEFAULT.get()?.upgrade()?, None)))
-    }
-
-    /// Use `sink` on every thread which has not entered anything, for as long as
-    /// something else keeps it. Returns `false` if there is a default already,
-    /// which is then kept.
-    ///
-    /// This is for the application. Tests enter a sink of their own instead,
-    /// which keeps them apart.
-    pub(crate) fn set_default<S>(sink: &Arc<S>) -> bool
-    where
-        S: Sink + 'static,
-    {
-        let sink = Arc::downgrade(sink);
-        DEFAULT.set(sink).is_ok()
-    }
-
-    /// Make this the current one of this thread until the guard is dropped.
-    ///
-    /// A future does this each time it is polled, and never holds the guard
-    /// across an `.await`.
-    pub(crate) fn enter(self) -> Entered {
-        Entered {
-            previous: CURRENT
-                .try_with(|cell| cell.replace(Some(self)))
-                .ok()
-                .flatten(),
-            _not_send: PhantomData,
-        }
-    }
-
-    /// The same sink, with a task or step which is started in this.
-    pub(crate) fn with_node(&self, node: NodeId) -> Self {
-        Self {
-            path: self.path.iter().copied().chain([node]).collect(),
-            ..self.clone()
-        }
-    }
-
-    /// The same, with what stops the work which is done in it.
-    pub(crate) fn with_interrupt(self, interrupt: Interrupt) -> Self {
-        Self {
-            interrupt: Some(interrupt),
-            ..self
-        }
-    }
-
-    #[cfg(feature = "tracing01")]
-    pub(crate) fn sink(&self) -> &Arc<dyn Sink> {
-        &self.sink
-    }
-
-    pub(crate) fn node(&self) -> Option<NodeId> {
-        self.path.last().copied()
-    }
-
-    pub(crate) fn path(&self) -> &Arc<[NodeId]> {
-        &self.path
-    }
-
-    pub(crate) fn send(&self, change: Change) {
-        self.sink.send(change);
-    }
-
-    /// What the application knows about its errors, if it said so.
-    pub(crate) fn errors(&self) -> Option<&Errors> {
-        self.sink.errors()
-    }
-
-    pub(crate) fn interrupt(&self) -> Option<&Interrupt> {
-        self.interrupt.as_ref().or_else(|| self.sink.interrupt())
-    }
-
-    pub(crate) fn host(&self) -> Option<&Arc<dyn Host>> {
-        self.sink.host()
-    }
-
-    /// Whether the task or step this is in has ended, or the whole run.
-    pub(crate) fn is_over(&self) -> bool {
-        self.sink.is_over() || self.node().is_some_and(|node| !self.sink.is_running(node))
-    }
-
-    /// Whether the whole run has ended, or is to.
-    pub(crate) fn is_stopped(&self) -> bool {
-        self.sink.is_over() || self.interrupt().is_some_and(Interrupt::is_set)
-    }
-
-    /// Whether a step of the current task or step failed with this already.
-    pub(crate) fn is_told(&self, failure: &Failure) -> bool {
-        self.node()
-            .is_some_and(|node| self.sink.is_told(node, failure))
-    }
-
-    /// Ask the user something. It is given up on once `is_dropped`, or once the
-    /// task or step this is in has ended.
-    pub(crate) fn ask(
-        &self,
-        question: &Question,
-        is_dropped: &dyn Fn() -> bool,
-    ) -> Result<String, Error> {
-        // NB: The sink only knows about its own interrupt.
-        let is_interrupted = || self.interrupt.as_ref().is_some_and(Interrupt::is_set);
-
-        self.sink.ask(self.asking(question), &|| {
-            is_dropped() || is_interrupted() || self.is_over()
-        })
-    }
-
-    /// Ask the user something without blocking, until this is dropped. `None` if
-    /// only [`Current::ask`] can be used.
-    pub(crate) fn ask_async<'a>(
-        &'a self,
-        question: &'a Question,
-    ) -> Option<BoxFuture<'a, Result<String, Error>>> {
-        self.sink.ask_async(self.asking(question))
-    }
-
-    fn asking<'a>(&'a self, question: &'a Question) -> Asking<'a> {
-        Asking {
-            question,
-            node: self.node(),
-            path: &self.path,
-        }
-    }
-
-    pub(crate) fn waits_for_answers(&self) -> bool {
-        self.sink.waits_for_answers()
-    }
-
-    pub(crate) fn stage(&self) -> Option<Stage<'_>> {
-        self.sink.stage()
-    }
-
-    /// Tell something about the current task or step.
-    pub(crate) fn feedback(&self, feedback: Feedback) {
-        self.send(Change::Feedback {
-            node: self.node(),
-            feedback,
-        });
-    }
-}
-
-/// Goes back to what was current before when dropped.
-#[must_use = "what was entered is left when this is dropped"]
-pub(crate) struct Entered {
-    previous: Option<Current>,
-    /// It belongs to the thread it was made on.
-    _not_send: PhantomData<*const ()>,
-}
-
-impl Drop for Entered {
-    fn drop(&mut self) {
-        let previous = self.previous.take();
-        _ = CURRENT.try_with(|cell| cell.replace(previous));
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-    use std::thread;
-
     use super::*;
-
-    #[derive(Default)]
-    struct Record(Mutex<Vec<Change>>);
-
-    impl Sink for Record {
-        fn send(&self, change: Change) {
-            self.0.lock().unwrap().push(change);
-        }
-    }
-
-    fn node() -> Option<NodeId> {
-        Current::get().and_then(|current| current.node())
-    }
 
     #[test]
     fn ids_differ() {
-        assert_ne!(NodeId::next(), NodeId::next());
-        assert_ne!(GroupId::next(), GroupId::next());
-    }
-
-    #[test]
-    fn entering_nests() {
-        let outside = Current::new(Arc::new(Record::default()), None);
-        let (task, step) = (NodeId::next(), NodeId::next());
-
-        let entered = outside.with_node(task).enter();
-        assert_eq!(node(), Some(task));
-
-        {
-            let _entered = outside.with_node(step).enter();
-            assert_eq!(node(), Some(step));
-        }
-
-        assert_eq!(node(), Some(task));
-
-        {
-            let _entered = outside.enter();
-            assert_eq!(node(), None);
-        }
-
-        assert_eq!(node(), Some(task));
-        drop(entered);
-        assert_eq!(node(), None);
-    }
-
-    #[test]
-    fn threads_are_apart() {
-        let sink = Arc::new(Record::default());
-        let task = NodeId::next();
-        let current = Current::new(sink.clone(), Some(task));
-        let _entered = current.clone().enter();
-
-        thread::spawn(move || {
-            assert_eq!(node(), None);
-            let _entered = current.enter();
-            assert_eq!(node(), Some(task));
-        })
-        .join()
-        .unwrap();
-
-        assert_eq!(node(), Some(task));
-    }
-
-    #[test]
-    fn feedback_is_about_the_current_node() {
-        let sink = Arc::new(Record::default());
-        let task = NodeId::next();
-        let feedback = Feedback::Activity(String::from("updating index"));
-
-        {
-            let _entered = Current::new(sink.clone(), Some(task)).enter();
-            Current::get().unwrap().feedback(feedback.clone());
-        }
-
-        let expected = Change::Feedback {
-            node: Some(task),
-            feedback,
-        };
-
-        assert_eq!(*sink.0.lock().unwrap(), [expected]);
+        let ids = Ids::default();
+        assert_ne!(ids.node(), ids.node());
+        assert_ne!(ids.group(), ids.group());
     }
 }

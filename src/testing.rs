@@ -109,13 +109,13 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use crate::describe::{Scope, inherit_async, text};
+use crate::describe::{Scope, text};
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::error::Error;
 use crate::log::LogLayer;
 use crate::model::record::{self, Record};
 use crate::model::state::Kind;
-use crate::model::{self, Change, Current, Failure, Feedback, LogEvent, NodeId, Progress, Sink};
+use crate::model::{self, Change, Failure, Feedback, Ids, LogEvent, NodeId, Progress, Sink};
 use crate::output::{Cell, Diff, List, Printed, Table};
 use crate::parallel::Interrupt;
 use crate::prompt::Asking;
@@ -237,7 +237,7 @@ impl Recorder {
 
         Self {
             state,
-            scope: Scope(Some(Current::new(sink, None))),
+            scope: Scope::new(sink),
             logs,
         }
     }
@@ -324,7 +324,7 @@ impl Recorder {
     /// assert_eq!(described.tasks().len(), 1);
     /// ```
     pub fn record<T>(self, f: impl FnOnce(&Scope) -> T) -> (T, Described) {
-        let value = self.enter(|| f(&self));
+        let value = f(&self);
         (value, self.end())
     }
 
@@ -347,8 +347,8 @@ impl Recorder {
     where
         F: Future,
     {
-        let future = self.enter(|| inherit_async(f(self.scope.clone())));
-        (future.await, self.end())
+        let value = f(self.scope.clone()).await;
+        (value, self.end())
     }
 }
 
@@ -380,6 +380,7 @@ struct Recording {
 struct State {
     /// `None` once it is over.
     record: Mutex<Option<Record>>,
+    ids: Ids,
     interrupt: Interrupt,
     /// What is typed for each question, in order.
     answers: Mutex<Vec<(String, String)>>,
@@ -391,6 +392,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             record: Mutex::new(Some(Record::default())),
+            ids: Ids::default(),
             interrupt: Interrupt::new(),
             answers: Mutex::default(),
             questions: Mutex::default(),
@@ -423,6 +425,10 @@ impl Sink for Recording {
             // How long things take is not recorded, so no time ever passes.
             record.apply(change, Duration::ZERO);
         }
+    }
+
+    fn ids(&self) -> &Ids {
+        &self.state.ids
     }
 
     fn errors(&self) -> Option<&Errors> {
@@ -2482,15 +2488,15 @@ mod tests {
     use std::thread;
 
     use super::*;
-    use crate::{Group, Parallel, Step, Watch};
+    use crate::Step;
 
     pub(super) fn panic_of(f: impl FnOnce()) -> String {
         let panic = catch_unwind(AssertUnwindSafe(f)).unwrap_err();
         panic.downcast_ref::<String>().unwrap().clone()
     }
 
-    pub(super) fn upgrade(log: impl FnOnce(&Step)) {
-        let group = Group::start("upgrade", 3);
+    pub(super) fn upgrade(scope: &Scope, log: impl FnOnce(&Step)) {
+        let group = scope.group("upgrade", 3);
 
         let task = group.task("repos/a");
         task.step("cargo build").skip("nothing changed");
@@ -2506,7 +2512,7 @@ mod tests {
         step.fail_with(&io::Error::other("exit code 1"));
         drop(task);
 
-        crate::warning("no license file").hint("add one");
+        scope.warning("no license file").hint("add one");
     }
 
     #[test]
@@ -2525,26 +2531,25 @@ mod tests {
 
     #[test]
     fn failure_shows_diagnostics() {
-        let (_, described) = record(|_| {
-            let group = Group::start("check", 1);
+        let (_, described) = record(|scope| {
+            let group = scope.group("check", 1);
             let task = group.task("web");
 
-            task.enter(|| {
+            task.emit(
                 Diagnostic::error("unknown key `tiemout`")
                     .rule("unknown-key")
                     .file("web.toml")
                     .line(14)
                     .column(1)
-                    .hint("did you mean `timeout`?")
-                    .emit();
-            });
+                    .hint("did you mean `timeout`?"),
+            );
 
             let step = task.step("image");
-            step.enter(|| Diagnostic::warning("two\nlines").note("a note").emit());
+            step.emit(Diagnostic::warning("two\nlines").note("a note"));
             step.ok();
             task.ok();
 
-            Diagnostic::warning("outside").emit();
+            scope.emit(Diagnostic::warning("outside"));
         });
 
         let task = described.task("web");
@@ -2581,17 +2586,19 @@ outside of any task
 
     #[test]
     fn a_command_which_keeps_running() {
-        let (_, described) = record(|_| {
-            Watch::start("serve").run(|watch| {
-                watch.build("build").run(|_| {
-                    crate::result("48 pages");
-                    crate::step("rendering", || io::Result::Ok(()))
+        let (_, described) = record(|scope| {
+            scope.watch("serve").run(|watch| {
+                watch.build("build").run(|scope| {
+                    scope.result("48 pages");
+                    scope.step("rendering").run(|_| io::Result::Ok(()))
                 })?;
 
                 watch.serving("http://127.0.0.1:8080");
                 watch.serving("http://127.0.0.1:8080");
-                crate::step("opening a browser", || io::Result::Ok(()))?;
-                crate::warning("the backend is down");
+                watch
+                    .step("opening a browser")
+                    .run(|_| io::Result::Ok(()))?;
+                watch.warning("the backend is down");
 
                 let build = watch.rebuild("build", "quill.toml changed");
                 let build = build.run(|_| Err::<(), _>(io::Error::other("no theme")));
@@ -2640,8 +2647,8 @@ group serve (of 1)
 
     #[test]
     fn a_watch_which_is_not_up() {
-        let (_, described) = record(|_| {
-            _ = Watch::start("serve").run(|watch| {
+        let (_, described) = record(|scope| {
+            _ = scope.watch("serve").run(|watch| {
                 watch.build("build").ok();
                 Err::<(), _>(io::Error::other("port 8080 is in use"))
             });
@@ -2655,10 +2662,10 @@ group serve (of 1)
 
     #[test]
     fn threads_find_things() {
-        let (_, described) = record(|_| {
-            crate::step("checking", || {
-                thread::scope(|scope| {
-                    scope.spawn(crate::inherit(|| Diagnostic::error("broken").emit()));
+        let (_, described) = record(|scope| {
+            scope.step("checking").run(|scope| {
+                thread::scope(|threads| {
+                    threads.spawn(|| scope.emit(Diagnostic::error("broken")));
                 });
 
                 io::Result::Ok(())
@@ -2669,23 +2676,23 @@ group serve (of 1)
         assert_eq!(found[0].message(), "broken");
     }
 
-    fn results() {
-        List::new(["api", "two\nlines"]).print();
+    fn results(scope: &Scope) {
+        scope.print(List::new(["api", "two\nlines"]));
 
         let mut table = Table::new().column("service").number("image");
         table.row([Cell::from("api"), Cell::bytes(31_000_000)]);
         table.row(["web"]);
-        table.print();
+        scope.print(table);
 
-        Diff::changed("same.toml", "a\n", "a\n").print();
-        Diff::changed("web.toml", "a\r\nb\n", "a\nb").print();
-        Diff::created("new.toml", "").print();
-        Diff::removed("old.toml", "a\n").print();
+        scope.print(Diff::changed("same.toml", "a\n", "a\n"));
+        scope.print(Diff::changed("web.toml", "a\r\nb\n", "a\nb"));
+        scope.print(Diff::created("new.toml", ""));
+        scope.print(Diff::removed("old.toml", "a\n"));
     }
 
     #[test]
     fn failure_shows_results() {
-        let ((), described) = record(|_| results());
+        let ((), described) = record(results);
 
         let panic = panic_of(|| {
             described.diff();
@@ -2721,7 +2728,7 @@ results
 
     #[test]
     fn missing_results() {
-        let ((), described) = record(|_| List::new(["api"]).print());
+        let ((), described) = record(|scope| scope.print(List::new(["api"])));
         assert_eq!(described.list().items(), ["api"]);
 
         let expected = "in what was described:\n\nresults\n  list\n    item: api\n";
@@ -2735,8 +2742,9 @@ results
 
     #[test]
     fn results_are_compared() {
-        let list =
-            |items: &'static [&'static str]| record(|_| List::new(items.iter().copied()).print()).1;
+        let list = |items: &'static [&'static str]| {
+            record(|scope| scope.print(List::new(items.iter().copied()))).1
+        };
 
         assert_eq!(list(&["api"]), list(&["api"]));
         assert_ne!(list(&["api"]), list(&["web"]));
@@ -2745,9 +2753,9 @@ results
 
     #[test]
     fn results_of_tasks_are_in_order() {
-        let (_, described) = record(|_| {
-            crate::step("listing", || {
-                results();
+        let (_, described) = record(|scope| {
+            scope.step("listing").run(|scope| {
+                results(scope);
                 io::Result::Ok(())
             })
         });
@@ -2770,8 +2778,8 @@ results
 
     #[test]
     fn same_name_is_ambiguous() {
-        let (_, described) = record(|_| {
-            let step = Step::start("fetching");
+        let (_, described) = record(|scope| {
+            let step = scope.step("fetching");
             step.step("try").fail();
             step.step("try").ok();
             step.ok();
@@ -2791,18 +2799,21 @@ results
 
     #[test]
     fn time_and_ids_do_not_matter() {
-        let took = |millis| {
-            let step = Step::start("fetching").took(Duration::from_millis(millis));
+        let took = |scope: &Scope, millis| {
+            let step = scope.step("fetching").took(Duration::from_millis(millis));
             step.ok();
         };
 
-        assert_eq!(record(|_| took(1)).1, record(|_| took(2)).1);
-        assert_ne!(record(|_| took(1)).1, record(|_| {}).1);
+        assert_eq!(
+            record(|scope| took(scope, 1)).1,
+            record(|scope| took(scope, 2)).1
+        );
+        assert_ne!(record(|scope| took(scope, 1)).1, record(|_| {}).1);
     }
 
     #[test]
     fn warnings_and_hints_are_from_everywhere() {
-        let (_, described) = record(|_| upgrade(|_| ()));
+        let (_, described) = record(|scope| upgrade(scope, |_| ()));
         assert_eq!(described.warnings(), ["old\nindex", "no license file"]);
         assert_eq!(described.hints(), ["try again"]);
         assert!(described.task("repos/b").warnings().is_empty());
@@ -2812,8 +2823,8 @@ results
     fn errors_give_hints() {
         let errors = || Errors::new().on(|_: &io::Error, report| report.hint("look"));
 
-        let (_, described) = Recorder::new().errors(errors()).record(|_| {
-            let step = Step::start("reading");
+        let (_, described) = Recorder::new().errors(errors()).record(|scope| {
+            let step = scope.step("reading");
             step.hint("first");
             step.run(|_| Err::<(), _>(io::Error::other("gone")))
         });
@@ -2828,9 +2839,11 @@ results
     fn an_error_which_is_passed_on_is_there_in_full() {
         let errors = Errors::new().on(|_: &io::Error, report| report.hint("look"));
 
-        let (_, described) = Recorder::new().errors(errors).record(|_| {
-            crate::step("outer", || {
-                crate::step("inner", || Err::<(), _>(io::Error::other("gone")))
+        let (_, described) = Recorder::new().errors(errors).record(|scope| {
+            scope.step("outer").run(|scope| {
+                scope
+                    .step("inner")
+                    .run(|_| Err::<(), _>(io::Error::other("gone")))
                     .map_err(|error| anyhow::Error::from(error).context("starting"))
             })
         });
@@ -2844,17 +2857,18 @@ results
 
     #[test]
     fn groups_in_steps() {
-        let (_, described) = record(|_| {
-            let deploy = Parallel::new("deploy").at_once(1);
+        let (_, described) = record(|scope| {
+            let deploy = scope.parallel("deploy").at_once(1);
 
-            let deployed = deploy.run([("eu", 1), ("us", 2)], |_, n| {
-                crate::step("building", || {
+            let deployed = deploy.run([("eu", 1), ("us", 2)], |scope, n| {
+                scope.step("building").run(|scope| {
                     // Each item is run by a thread of its own.
-                    Parallel::new("images")
+                    scope
+                        .parallel("images")
                         .at_once(2)
-                        .run([("api", 1), ("web", 2)], |_, image| {
-                            crate::step("pulling", || {
-                                crate::result(format_args!("{n}/{image}"));
+                        .run([("api", 1), ("web", 2)], |scope, image| {
+                            scope.step("pulling").run(|scope| {
+                                scope.result(format_args!("{n}/{image}"));
                                 io::Result::Ok(())
                             })
                         })
@@ -2881,9 +2895,9 @@ results
         assert_eq!(described.groups().len(), 3);
         assert_eq!(described.tasks().len(), 6);
 
-        let (_, described) = record(|_| {
-            crate::step("building", || {
-                Group::start("images", 1).task("api").ok();
+        let (_, described) = record(|scope| {
+            scope.step("building").run(|scope| {
+                scope.group("images", 1).task("api").ok();
                 io::Result::Ok(())
             })
         });
@@ -2916,7 +2930,7 @@ group building (of 1)
         two.interrupt().set();
         assert!(!one.interrupt().is_set());
 
-        let ask = |_: &Scope| crate::Confirm::new("go on?", "pass `--yes`").ask();
+        let ask = |scope: &Scope| scope.confirm("go on?", "pass `--yes`").ask();
         assert!(first.run(ask).unwrap());
         assert!(second.run(ask).is_err());
 
@@ -2930,7 +2944,6 @@ group building (of 1)
         assert_eq!(two.tasks().len(), 1);
         assert_eq!(two.task("second").outcome(), Outcome::Cancelled);
         assert_eq!(two.warnings(), ["from two"]);
-        assert!(Current::get().is_none());
     }
 
     #[test]
@@ -2985,7 +2998,7 @@ group building (of 1)
         step.ok();
         scope.step("signing").ok();
 
-        let asked = scope.enter(|| crate::Confirm::new("go on?", "pass `--yes`").ask());
+        let asked = scope.confirm("go on?", "pass `--yes`").ask();
         assert!(asked.is_err());
     }
 
@@ -3006,7 +3019,7 @@ group building (of 1)
         _ = read.run(|_| Err::<(), _>(io::Error::other("gone")));
         let ask = recorder.step("asking");
         assert!(
-            ask.run(|_| crate::Confirm::new("go on?", "pass `--yes`").ask())
+            ask.run(|scope| scope.confirm("go on?", "pass `--yes`").ask())
                 .unwrap()
         );
 
@@ -3018,9 +3031,9 @@ group building (of 1)
 
     #[test]
     fn recordings_nest() {
-        let (inner, outer) = record(|_| {
-            let ((), inner) = record(|_| crate::skip("inside", "a"));
-            crate::skip("outside", "b");
+        let (inner, outer) = record(|scope| {
+            let ((), inner) = record(|scope| scope.step("inside").skip("a"));
+            scope.step("outside").skip("b");
             inner
         });
 
@@ -3031,19 +3044,19 @@ group building (of 1)
 
     #[test]
     fn errors_after_an_interrupt_cancel() {
-        use crate::{Group, Interrupt, Parallel, Step, step};
-
         let error = || io::Error::other("interrupted");
 
-        let (stopped, described) = record(|_| {
-            let all = Step::start("all");
-            let failed = Parallel::new("check").run([("api", ())], |_, ()| Err::<(), _>(error()));
-            let group = Group::start("deploy", 3);
+        let (stopped, described) = record(|scope| {
+            let all = scope.step("all");
+            let failed = scope
+                .parallel("check")
+                .run([("api", ())], |_, ()| Err::<(), _>(error()));
+            let group = scope.group("deploy", 3);
             let [run, with, by_hand] = ["run", "with", "by hand"].map(|name| group.task(name));
 
-            let stopped = Parallel::new("stop").run([("web", ())], |_, ()| {
-                Interrupt::current().set();
-                step("uploading", || Err::<(), _>(error()))
+            let stopped = scope.parallel("stop").run([("web", ())], |scope, ()| {
+                scope.interrupt().set();
+                scope.step("uploading").run(|_| Err::<(), _>(error()))
             });
 
             _ = run.run(|_| Err::<(), _>(error()));
@@ -3072,10 +3085,12 @@ group building (of 1)
 
     #[test]
     fn parallel_tells_what_failed_before_an_interrupt() {
-        let (outcome, described) = record(|_| {
-            let outcomes = crate::Parallel::new("deploy").run([("api", ())], |_, ()| {
-                let built = crate::step("building", || Err::<(), _>(io::Error::other("no disk")));
-                crate::Interrupt::current().set();
+        let (outcome, described) = record(|scope| {
+            let outcomes = scope.parallel("deploy").run([("api", ())], |scope, ()| {
+                let built = scope
+                    .step("building")
+                    .run(|_| Err::<(), _>(io::Error::other("no disk")));
+                scope.interrupt().set();
                 built
             });
 

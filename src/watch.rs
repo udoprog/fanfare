@@ -4,7 +4,7 @@ use std::fmt;
 use std::ops::Deref;
 
 use crate::describe::{Group, Node, Scope, Step, text};
-use crate::model::{Change, Current, Outcome};
+use crate::model::{Change, Outcome};
 use crate::report::AnyError;
 
 /// A command which keeps running until it is told to stop, such as a server
@@ -64,29 +64,15 @@ use crate::report::AnyError;
 pub struct Watch(Node);
 
 impl Watch {
-    /// Start a command which keeps running, named by what it does.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use fanfare::Watch;
-    ///
-    /// let watch = Watch::start("serve");
-    /// watch.ok();
-    /// ```
-    pub fn start(name: impl fmt::Display) -> Self {
-        Scope::current().watch(name)
-    }
-
-    pub(crate) fn start_in(scope: &Scope, name: impl fmt::Display) -> Self {
+    pub(crate) fn start(scope: &Scope, name: impl fmt::Display) -> Self {
         // NB: It isn't a part of what it is started in, so unlike a step it
         // would be told about.
-        if scope.0.as_ref().is_some_and(Current::is_over) {
+        if scope.is_over() {
             return Self(Node::ignored(scope));
         }
 
         let name = text(name);
-        let group = Group::start_in(scope.0.clone(), None, &name, Some(1));
+        let group = Group::start_in(scope, None, &name, Some(1));
         let mut node = group.start_node(|id, group| Change::WatchStarted { id, group, name });
         node.group = Some(group);
         Self(node)
@@ -207,7 +193,7 @@ impl Watch {
     where
         E: AnyError<M>,
     {
-        let result = self.enter(|| body(&self));
+        let result = body(&self);
         self.end(result)
     }
 
@@ -241,7 +227,7 @@ impl Watch {
     where
         E: AnyError<M>,
     {
-        let result = self.follow(body(&self)).await;
+        let result = body(&self).await;
         self.end(result)
     }
 
@@ -312,10 +298,8 @@ impl Watch {
     }
 
     fn up(&self, address: impl FnOnce() -> Option<String>) {
-        if let Some(current) = &self.0.scope.0
-            && let Some(id) = current.node()
-        {
-            current.send(Change::Up {
+        if let Some(id) = self.node() {
+            self.send(Change::Up {
                 id,
                 address: address(),
             });
@@ -327,7 +311,12 @@ impl Watch {
         name: impl fmt::Display,
         trigger: impl FnOnce() -> Option<String>,
     ) -> Step {
-        Step(Node::start_below(self, |id, watch| Change::BuildStarted {
+        // It can have none of its own if it never ran.
+        let Some(watch) = self.node() else {
+            return Step(Node::ignored(self));
+        };
+
+        Step(Node::start(self, |id| Change::BuildStarted {
             id,
             watch,
             name: text(name),
@@ -356,16 +345,17 @@ mod tests {
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
 
-    use super::*;
     use crate::testing::{self, Outcome, record};
 
     #[test]
-    fn nobody_to_tell() {
-        let result = Watch::start("serve").run(|watch| {
-            watch.serving("here");
-            watch.waiting();
-            watch.build("build").ok();
-            watch.rebuild("build", "reason").run(|_| io::Result::Ok(1))
+    fn returns_what_the_body_does() {
+        let (result, _) = record(|scope| {
+            scope.watch("serve").run(|watch| {
+                watch.serving("here");
+                watch.waiting();
+                watch.build("build").ok();
+                watch.rebuild("build", "reason").run(|_| io::Result::Ok(1))
+            })
         });
 
         assert_eq!(result.unwrap(), 1);
@@ -373,9 +363,9 @@ mod tests {
 
     #[test]
     fn is_a_task_of_its_own() {
-        let (_, described) = record(|_| {
-            crate::step("outer", || {
-                let watch = Watch::start("serve");
+        let (_, described) = record(|scope| {
+            scope.step("outer").run(|scope| {
+                let watch = scope.watch("serve");
                 watch.build("build").ok();
                 watch.ok();
                 io::Result::Ok(())
@@ -388,8 +378,8 @@ mod tests {
 
     #[test]
     fn dropping_cancels() {
-        let (_, described) = record(|_| {
-            let watch = Watch::start("serve");
+        let (_, described) = record(|scope| {
+            let watch = scope.watch("serve");
             let _build = watch.build("build");
             drop(watch);
         });
@@ -400,11 +390,12 @@ mod tests {
     }
 
     #[test]
-    fn futures_are_followed() {
-        let mut future = pin!(testing::record_async(async |_| {
-            Watch::start("serve")
+    fn run_with_a_future() {
+        let mut future = pin!(testing::record_async(async |scope| {
+            scope
+                .watch("serve")
                 .run_async(async |watch| {
-                    crate::warning("inside");
+                    watch.warning("inside");
                     let build = watch.build("build");
                     build.run_async(async |_| io::Result::Ok(())).await?;
                     Err::<(), _>(io::Error::other("no"))

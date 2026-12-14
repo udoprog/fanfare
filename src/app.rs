@@ -2,10 +2,9 @@
 //!
 //! What a run needs from the outside, such as the time and the terminal, is
 //! passed in as [`Outside`]. Only `native.rs` gets at the real ones, and at what
-//! there is once for the whole process: the default sink, the subscriber, the
-//! panic hook, Ctrl-C, and the thread which redraws. `browser.rs` stands in for
-//! it where there is none of that, and `hosted.rs` where an application is run in
-//! something else.
+//! there is once for the whole process: the subscriber, the panic hook, Ctrl-C, and
+//! the thread which redraws. `browser.rs` stands in for it where there is none of
+//! that, and `hosted.rs` where an application is run in something else.
 
 mod hosted;
 #[cfg(target_family = "wasm")]
@@ -27,17 +26,17 @@ use std::iter;
 use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::{ExitCode, Termination};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::FutureExt;
 
 use self::presenter::Presenter;
-use crate::describe::{Scope, inherit_async};
+use crate::describe::Scope;
 use crate::error::Error;
 use crate::host::Host;
-use crate::log::{self, Filter, LogLayer, Logs};
-use crate::model::{Current, Entered, Level};
+use crate::log::{Filter, LogLayer, Logs};
+use crate::model::Level;
 use crate::prompt::Keyboard;
 use crate::report::{AnyError, Errors, Report};
 use crate::settings::{Accent, Flags, Settings, Terminals, Verbosity};
@@ -203,7 +202,7 @@ impl App {
         E: AnyError<M>,
     {
         let result = {
-            let _entered = self.enter();
+            let _entered = self.logs.enter();
             catch_unwind(AssertUnwindSafe(|| body(&self)))
         };
 
@@ -241,8 +240,8 @@ impl App {
         E: AnyError<M>,
     {
         let future = catch_unwind(AssertUnwindSafe(|| {
-            let _entered = self.enter();
-            inherit_async(body(self.scope.clone()))
+            let _entered = self.logs.enter();
+            self.logs.follow(body(self.scope.clone()))
         }));
 
         let result = match future {
@@ -535,17 +534,13 @@ impl App {
         }
 
         let app = Self {
-            scope: Scope(Some(Current::new(presenter.clone(), None))),
+            scope: Scope::new(presenter.clone()),
             presenter,
             logs: Logs::default(),
             _installed: None,
         };
 
         (app, filter)
-    }
-
-    fn enter(&self) -> (Option<Entered>, log::Entered) {
-        (self.scope.0.clone().map(Current::enter), self.logs.enter())
     }
 
     fn finish<T, E, M>(self, result: Result<Result<T, E>, Box<dyn Any + Send>>) -> ExitCode
@@ -596,18 +591,6 @@ impl App {
 
         (report, code)
     }
-}
-
-/// What asks the user something where there is no run.
-pub(crate) fn alone() -> Current {
-    static ALONE: LazyLock<Arc<Presenter>> = LazyLock::new(|| {
-        let (app, outside) = (App::builder(""), native::outside());
-        let (env, terminals) = (&outside.env, outside.terminals);
-        let settings = Settings::new(&app.name, app.accent, &app.flags, env, terminals);
-        Arc::new(Presenter::new(app, &settings, outside))
-    });
-
-    Current::new(ALONE.clone(), None)
 }
 
 impl Drop for App {

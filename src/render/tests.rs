@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::Span;
+use crate::model::{Ids, Span};
 use crate::output::{List, Printed};
 use crate::settings::Accent;
 use crate::terminal::clean_output;
@@ -23,6 +23,7 @@ error: could not compile `api` (lib) due to 1 previous error
 /// A run where time only passes when told to.
 struct Run {
     renderer: Renderer,
+    ids: Ids,
     now: Duration,
     kept: Vec<String>,
 }
@@ -38,6 +39,7 @@ impl Run {
 
         Self {
             renderer: Renderer::new(options),
+            ids: Ids::default(),
             now: Duration::ZERO,
             kept: Vec::new(),
         }
@@ -69,7 +71,7 @@ impl Run {
     }
 
     fn group(&mut self, name: &str, total: impl Into<Option<u64>>) -> GroupId {
-        let id = GroupId::next();
+        let id = self.ids.group();
 
         self.start_group(id, None, name, total.into());
         id
@@ -77,7 +79,7 @@ impl Run {
 
     /// Start a group in a task or step.
     fn group_in(&mut self, parent: NodeId, name: &str, total: impl Into<Option<u64>>) -> GroupId {
-        let id = GroupId::next();
+        let id = self.ids.group();
         self.start_group(id, Some(parent), name, total.into());
         id
     }
@@ -92,14 +94,14 @@ impl Run {
     }
 
     fn task(&mut self, group: GroupId, name: &str) -> NodeId {
-        let id = NodeId::next();
+        let id = self.ids.node();
         let name = name.to_owned();
         self.apply(Change::TaskStarted { id, group, name });
         id
     }
 
     fn step(&mut self, parent: NodeId, name: &str) -> NodeId {
-        let id = NodeId::next();
+        let id = self.ids.node();
         let name = name.to_owned();
         self.apply(Change::StepStarted { id, parent, name });
         id
@@ -1607,7 +1609,7 @@ impl Run {
 
     fn watch(&mut self, name: &str) -> (GroupId, NodeId) {
         let group = self.group(name, 1);
-        let id = NodeId::next();
+        let id = self.ids.node();
         let name = name.to_owned();
         self.apply(Change::WatchStarted { id, group, name });
         (group, id)
@@ -1619,7 +1621,7 @@ impl Run {
     }
 
     fn build(&mut self, watch: NodeId, trigger: Option<&str>) -> NodeId {
-        let id = NodeId::next();
+        let id = self.ids.node();
 
         self.apply(Change::BuildStarted {
             id,

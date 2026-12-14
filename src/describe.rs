@@ -13,6 +13,7 @@ use tracing_core::dispatcher::{self, DefaultGuard, Dispatch};
 
 use crate::error::Error;
 use crate::host::Thread;
+use crate::line::format_bytes;
 use crate::log::scoped_dispatch;
 use crate::model::{
     self, Change, Current, Entered, Feedback, GroupId, NodeId, Outcome, Progress, Unit,
@@ -184,7 +185,7 @@ pub fn activity(activity: impl fmt::Display) {
 /// fanfare::progress(2, None);
 /// ```
 pub fn progress(done: usize, total: impl Into<Option<usize>>) {
-    tell(|| items(done, total.into()));
+    tell(|| items_done(done, total.into()));
 }
 
 /// Say how many bytes the current task or step has done, and out of how many if
@@ -206,13 +207,13 @@ pub fn progress(done: usize, total: impl Into<Option<usize>>) {
 /// fanfare::progress_bytes(done, None);
 /// ```
 pub fn progress_bytes(done: u64, total: impl Into<Option<u64>>) {
-    tell(|| bytes(done, total.into()));
+    tell(|| bytes_done(done, total.into()));
 }
 
 /// Say what came out of the current task or step in a few words, such as `3
 /// files changed`.
 ///
-/// This replaces what was said before.
+/// This replaces what was said before. Use [`bytes()`] for the size of something.
 ///
 /// # Examples
 ///
@@ -222,6 +223,33 @@ pub fn progress_bytes(done: u64, total: impl Into<Option<u64>>) {
 /// ```
 pub fn result(result: impl fmt::Display) {
     tell(|| Feedback::Result(text(result)));
+}
+
+/// A size in text, with a unit that fits, such as `48.2 MB`.
+///
+/// It looks the same as in [`progress_bytes()`] and [`Cell::bytes`].
+///
+/// [`Cell::bytes`]: crate::Cell::bytes
+///
+/// # Examples
+///
+/// ```
+/// let image = 48_200_000;
+///
+/// fanfare::result(fanfare::bytes(image));
+/// fanfare::result(format_args!("2 layers, {}", fanfare::bytes(image)));
+/// ```
+pub fn bytes(bytes: u64) -> impl fmt::Display + fmt::Debug + Copy {
+    Bytes(bytes)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Bytes(u64);
+
+impl fmt::Display for Bytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(&format_bytes(self.0))
+    }
 }
 
 /// Warn about something in the current task or step, which goes on regardless.
@@ -848,7 +876,7 @@ macro_rules! handle {
             #[doc = concat!($var, ".progress(3, 10);")]
             /// ```
             pub fn progress(&self, done: usize, total: impl Into<Option<usize>>) {
-                self.0.tell(|| items(done, total.into()));
+                self.0.tell(|| items_done(done, total.into()));
             }
 
             /// Say how many bytes are done, as [`progress_bytes()`] does.
@@ -862,7 +890,7 @@ macro_rules! handle {
             #[doc = concat!($var, ".progress_bytes(512, 1024);")]
             /// ```
             pub fn progress_bytes(&self, done: u64, total: impl Into<Option<u64>>) {
-                self.0.tell(|| bytes(done, total.into()));
+                self.0.tell(|| bytes_done(done, total.into()));
             }
 
             /// Say what came out of this in a few words, as [`result()`] does.
@@ -1239,7 +1267,7 @@ fn tell(feedback: impl FnOnce() -> Feedback) {
     }
 }
 
-fn items(done: usize, total: Option<usize>) -> Feedback {
+fn items_done(done: usize, total: Option<usize>) -> Feedback {
     Feedback::Progress(Progress {
         unit: Unit::Items,
         done: count(done),
@@ -1247,7 +1275,7 @@ fn items(done: usize, total: Option<usize>) -> Feedback {
     })
 }
 
-fn bytes(done: u64, total: Option<u64>) -> Feedback {
+fn bytes_done(done: u64, total: Option<u64>) -> Feedback {
     Feedback::Progress(Progress {
         unit: Unit::Bytes,
         done,
@@ -1369,6 +1397,23 @@ mod tests {
             }
         })
         .await
+    }
+
+    #[test]
+    fn sizes_in_text() {
+        assert_eq!(bytes(999).to_string(), "999 B");
+        assert_eq!(bytes(48_200_000).to_string(), "48.2 MB");
+        assert_eq!(format!("{:>8}", bytes(48_200_000)), " 48.2 MB");
+
+        let described = describe(|| {
+            _ = step("packing", || {
+                result(bytes(48_200_000));
+                io::Result::Ok(())
+            });
+        });
+
+        let packing = &described.nodes[0].node;
+        assert_eq!(packing.result.as_deref(), Some("48.2 MB"));
     }
 
     #[test]

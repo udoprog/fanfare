@@ -35,6 +35,9 @@ const ASSETS: [&str; 5] = [
     "js/app.js",
 ];
 
+/// The size of the image in bytes.
+const IMAGE_SIZE: u64 = 48_200_000;
+
 fn main() -> ExitCode {
     run(Args::parse())
 }
@@ -82,7 +85,7 @@ fn build() -> Result<()> {
 
     fanfare::step("packing", || {
         work(600)?;
-        fanfare::result("48.2 MB");
+        fanfare::result(fanfare::bytes(IMAGE_SIZE));
         Ok(())
     })
 }
@@ -112,14 +115,12 @@ fn upload_assets() -> Result<()> {
 }
 
 fn upload_image() -> Result<()> {
-    const SIZE: u64 = 48_200_000;
-
-    for done in (0..SIZE).step_by(800_000) {
-        fanfare::progress_bytes(done, SIZE);
+    for done in (0..IMAGE_SIZE).step_by(800_000) {
+        fanfare::progress_bytes(done, IMAGE_SIZE);
         work(40)?;
     }
 
-    fanfare::result("48.2 MB");
+    fanfare::result(fanfare::bytes(IMAGE_SIZE));
     Ok(())
 }
 

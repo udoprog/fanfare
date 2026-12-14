@@ -13,7 +13,7 @@ use fanfare::{Interrupt, Watch};
 
 fn serve(changes: &Receiver<String>) -> io::Result<()> {
     Watch::start("serve").run(|watch| {
-        watch.build("build").run(build)?;
+        watch.build("build").run(|_| build())?;
         watch.serving("http://127.0.0.1:8080");
 
         while !Interrupt::current().is_set() {
@@ -21,7 +21,7 @@ fn serve(changes: &Receiver<String>) -> io::Result<()> {
                 // The build says why it failed, and there is another one to come.
                 _ = watch
                     .rebuild("build", format_args!("{path} changed"))
-                    .run(build);
+                    .run(|_| build());
             }
         }
 

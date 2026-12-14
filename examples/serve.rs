@@ -43,7 +43,7 @@ pub fn run(args: Args) -> ExitCode {
 }
 
 fn serve(watch: &Watch, port: u16) -> Result<()> {
-    watch.build("build").run(|| build(48, "plain"))?;
+    watch.build("build").run(|_| build(48, "plain"))?;
     watch.serving(format_args!("http://127.0.0.1:{port}"));
 
     for (millis, path, pages, theme) in CHANGES {
@@ -54,7 +54,7 @@ fn serve(watch: &Watch, port: u16) -> Result<()> {
         // The build says why it failed, and there is another one to come.
         _ = watch
             .rebuild("build", format_args!("{path} changed"))
-            .run(|| build(pages, theme));
+            .run(|_| build(pages, theme));
     }
 
     wait(2000);

@@ -215,18 +215,23 @@ impl Diagnostic {
 
     /// Tell the user about it, as a finding in the current task or step.
     ///
-    /// Use [`Task::scope`](crate::Task::scope) for a task which isn't the
-    /// current one.
+    /// Call it in [`Task::run`](crate::Task::run) for a task which is started by
+    /// hand.
     ///
     /// # Examples
     ///
     /// ```
+    /// use std::io;
+    ///
     /// use fanfare::{Diagnostic, Group};
     ///
     /// let group = Group::start("check", 1);
-    /// let task = group.task("web");
-    /// task.scope(|| Diagnostic::error("unknown key `tiemout`").emit());
-    /// task.ok();
+    ///
+    /// group.task("web").run(|_| {
+    ///     Diagnostic::error("unknown key `tiemout`").emit();
+    ///     io::Result::Ok(())
+    /// })?;
+    /// # io::Result::Ok(())
     /// ```
     pub fn emit(self) {
         if let Some(current) = Current::get() {

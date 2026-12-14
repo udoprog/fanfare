@@ -361,6 +361,10 @@ impl Renderer {
         self.stopping = true;
     }
 
+    pub(crate) fn is_running(&self, node: NodeId) -> bool {
+        self.state.node(node).is_some()
+    }
+
     /// Whether a step of `node` failed with `failure` already, or with what
     /// caused it.
     pub(crate) fn is_told(&self, node: NodeId, failure: &Failure) -> bool {

@@ -230,8 +230,8 @@ fn run_jobs(jobs: &[&str]) -> io::Result<()> {
   Ctrl-C. `fail` is for a failure which was already told, such as by the output of
   a program, and always means that it failed.
 * A task has the same functions for [feedback](feedback.md) as there are outside
-  of it. `Task::run` and `Task::scope` make it the current one for a piece of
-  code, so that `fanfare::step` and the like are about it.
+  of it. `Task::run` makes it the current one for a piece of code, so that
+  `fanfare::step` and the like are about it.
 * If the time is known better than from when the task was started and ended here,
   say so with `took`.
 

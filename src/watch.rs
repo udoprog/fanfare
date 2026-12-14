@@ -1,8 +1,9 @@
 //! Commands which keep running.
 
 use std::fmt;
+use std::ops::Deref;
 
-use crate::describe::{Group, Node, Step, text};
+use crate::describe::{Group, Node, Scope, Step, text};
 use crate::model::{Change, Current, Outcome};
 use crate::report::AnyError;
 
@@ -18,9 +19,12 @@ use crate::report::AnyError;
 ///
 /// The user ends such a command with Ctrl-C, after which the application calls
 /// [`ok`]. It ends just as well with an error which comes after that. It is
-/// cancelled if it is dropped before it was ended with [`ok`], [`fail_with`] or
-/// [`run`]. It is always a task of its own, even if one is running where it is
-/// started.
+/// cancelled if it is dropped before it was ended with [`ok`], [`fail_with`],
+/// [`end`] or [`run`]. It is always a task of its own, even if one is running
+/// where it is started.
+///
+/// What is said about the command itself goes through its [`Scope`], which this
+/// dereferences to.
 ///
 /// # Examples
 ///
@@ -40,12 +44,12 @@ use crate::report::AnyError;
 /// let mut changes = ["docs/install.md", "quill.toml"].into_iter();
 ///
 /// Watch::start("serve").run(|watch| {
-///     watch.build("build").run(build)?;
+///     watch.build("build").run(|_| build())?;
 ///     watch.serving("http://127.0.0.1:8080");
 ///
 ///     while let Some(path) = changes.next() {
 ///         let again = watch.rebuild("build", format_args!("{path} changed"));
-///         _ = again.run(build);
+///         _ = again.run(|_| build());
 ///     }
 ///
 ///     io::Result::Ok(())
@@ -55,6 +59,7 @@ use crate::report::AnyError;
 ///
 /// [`ok`]: Watch::ok
 /// [`fail_with`]: Watch::fail_with
+/// [`end`]: Watch::end
 /// [`run`]: Watch::run
 #[must_use = "the command is cancelled if this is dropped"]
 pub struct Watch(Node);
@@ -71,8 +76,18 @@ impl Watch {
     /// watch.ok();
     /// ```
     pub fn start(name: impl fmt::Display) -> Self {
+        Scope::current().watch(name)
+    }
+
+    pub(crate) fn start_in(scope: &Scope, name: impl fmt::Display) -> Self {
+        // NB: It isn't a part of what it is started in, so unlike a step it
+        // would be told about.
+        if scope.0.as_ref().is_some_and(Current::is_over) {
+            return Self(Node::ignored(scope));
+        }
+
         let name = text(name);
-        let group = Group::start_in(Current::get(), None, &name, Some(1));
+        let group = Group::start_in(scope.0.clone(), None, &name, Some(1));
         let mut node = group.start_node(|id, group| Change::WatchStarted { id, group, name });
         node.group = Some(group);
         Self(node)
@@ -130,7 +145,7 @@ impl Watch {
     ///
     /// let watch = Watch::start("serve");
     ///
-    /// watch.build("build").run(|| {
+    /// watch.build("build").run(|_| {
     ///     fanfare::result("48 pages");
     ///     io::Result::Ok(())
     /// })?;
@@ -156,7 +171,7 @@ impl Watch {
     /// let watch = Watch::start("serve");
     /// let path = "docs/install.md";
     ///
-    /// watch.rebuild("build", format_args!("{path} changed")).run(|| {
+    /// watch.rebuild("build", format_args!("{path} changed")).run(|_| {
     ///     fanfare::result("1 page");
     ///     io::Result::Ok(())
     /// })?;
@@ -192,13 +207,8 @@ impl Watch {
     where
         E: AnyError<M>,
     {
-        let result = {
-            let _entered = self.0.current.clone().map(|current| current.enter());
-            body(&self)
-        };
-
-        self.0.end_with(&result);
-        result
+        let result = self.enter(|| body(&self));
+        self.end(result)
     }
 
     /// Run a future as all there is to this command.
@@ -216,7 +226,7 @@ impl Watch {
     /// async fn serve() -> io::Result<()> {
     ///     Watch::start("serve")
     ///         .run_async(async |watch| {
-    ///             watch.build("build").run_async(async { io::Result::Ok(()) }).await?;
+    ///             watch.build("build").run_async(async |_| io::Result::Ok(())).await?;
     ///             watch.serving("http://127.0.0.1:8080");
     ///             Ok(())
     ///         })
@@ -230,7 +240,30 @@ impl Watch {
     where
         E: AnyError<M>,
     {
-        let result = self.0.follow(body(&self)).await;
+        let result = self.follow(body(&self)).await;
+        self.end(result)
+    }
+
+    /// End this by how it went, and return that.
+    ///
+    /// It was told to stop if `result` is `Ok`, and otherwise this does what
+    /// [`Watch::fail_with`] does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::TcpListener;
+    ///
+    /// use fanfare::Watch;
+    ///
+    /// let watch = Watch::start("serve");
+    /// let listener = watch.end(TcpListener::bind("127.0.0.1:0"))?;
+    /// # std::io::Result::Ok(())
+    /// ```
+    pub fn end<T, E, M>(self, result: Result<T, E>) -> Result<T, E>
+    where
+        E: AnyError<M>,
+    {
         self.0.end_with(&result);
         result
     }
@@ -270,7 +303,7 @@ impl Watch {
     }
 
     fn up(&self, address: impl FnOnce() -> Option<String>) {
-        if let Some(current) = &self.0.current
+        if let Some(current) = &self.0.scope.0
             && let Some(id) = current.node()
         {
             current.send(Change::Up {
@@ -285,16 +318,20 @@ impl Watch {
         name: impl fmt::Display,
         trigger: impl FnOnce() -> Option<String>,
     ) -> Step {
-        let current = self.0.current.as_ref();
-
-        Step(Node::start_below(current, |id, watch| {
-            Change::BuildStarted {
-                id,
-                watch,
-                name: text(name),
-                trigger: trigger(),
-            }
+        Step(Node::start_below(self, |id, watch| Change::BuildStarted {
+            id,
+            watch,
+            name: text(name),
+            trigger: trigger(),
         }))
+    }
+}
+
+impl Deref for Watch {
+    type Target = Scope;
+
+    fn deref(&self) -> &Scope {
+        &self.0.scope
     }
 }
 
@@ -319,7 +356,7 @@ mod tests {
             watch.serving("here");
             watch.waiting();
             watch.build("build").ok();
-            watch.rebuild("build", "reason").run(|| io::Result::Ok(1))
+            watch.rebuild("build", "reason").run(|_| io::Result::Ok(1))
         });
 
         assert_eq!(result.unwrap(), 1);
@@ -360,7 +397,7 @@ mod tests {
                 .run_async(async |watch| {
                     crate::warning("inside");
                     let build = watch.build("build");
-                    build.run_async(async { io::Result::Ok(()) }).await?;
+                    build.run_async(async |_| io::Result::Ok(())).await?;
                     Err::<(), _>(io::Error::other("no"))
                 })
                 .await

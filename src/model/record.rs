@@ -84,6 +84,10 @@ impl Record {
         }
     }
 
+    pub(crate) fn is_running(&self, node: NodeId) -> bool {
+        self.state.node(node).is_some()
+    }
+
     pub(crate) fn is_told(&self, node: NodeId, failure: &Failure) -> bool {
         self.state.is_told(node, failure)
     }

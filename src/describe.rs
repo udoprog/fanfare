@@ -5,6 +5,7 @@ use std::fmt::{self, Write};
 use std::future;
 use std::iter;
 use std::mem;
+use std::ops::Deref;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -20,6 +21,7 @@ use crate::model::{
 };
 use crate::parallel::Interrupt;
 use crate::report::{AnyError, Errors};
+use crate::watch::Watch;
 
 /// Run a step of what is currently going on.
 ///
@@ -59,7 +61,7 @@ pub fn step<T, E, M>(name: impl fmt::Display, body: impl FnOnce() -> Result<T, E
 where
     E: AnyError<M>,
 {
-    Step::start(name).run(body)
+    Step::start(name).run(|_| body())
 }
 
 /// Run a future as a step of what is currently going on.
@@ -88,7 +90,7 @@ pub async fn step_async<T, E, M>(
 where
     E: AnyError<M>,
 {
-    Step::start(name).run_async(body).await
+    Step::start(name).run_async(|_| body).await
 }
 
 /// Say that a step is not run, and why.
@@ -142,14 +144,7 @@ pub fn skip(name: impl fmt::Display, reason: impl fmt::Display) {
 /// assert_eq!(described.task("ledger").outcome(), Outcome::Skipped("frozen until Monday"));
 /// ```
 pub fn skip_task(reason: impl fmt::Display) {
-    if let Some(current) = Current::get()
-        && let Some(node) = current.node()
-    {
-        current.send(Change::TaskSkipped {
-            node,
-            reason: text(reason),
-        });
-    }
+    Scope::current().skip_task(reason);
 }
 
 /// Say what the current task or step is on right now, such as a file.
@@ -164,7 +159,7 @@ pub fn skip_task(reason: impl fmt::Display) {
 /// }
 /// ```
 pub fn activity(activity: impl fmt::Display) {
-    tell(|| Feedback::Activity(text(activity)));
+    Scope::current().activity(activity);
 }
 
 /// Say how many items the current task or step has done, and out of how many if
@@ -185,7 +180,7 @@ pub fn activity(activity: impl fmt::Display) {
 /// fanfare::progress(2, None);
 /// ```
 pub fn progress(done: usize, total: impl Into<Option<usize>>) {
-    tell(|| items_done(done, total.into()));
+    Scope::current().progress(done, total);
 }
 
 /// Say how many bytes the current task or step has done, and out of how many if
@@ -207,7 +202,7 @@ pub fn progress(done: usize, total: impl Into<Option<usize>>) {
 /// fanfare::progress_bytes(done, None);
 /// ```
 pub fn progress_bytes(done: u64, total: impl Into<Option<u64>>) {
-    tell(|| bytes_done(done, total.into()));
+    Scope::current().progress_bytes(done, total);
 }
 
 /// Say what came out of the current task or step in a few words, such as `3
@@ -222,7 +217,7 @@ pub fn progress_bytes(done: u64, total: impl Into<Option<u64>>) {
 /// fanfare::result(format_args!("{changed} files changed"));
 /// ```
 pub fn result(result: impl fmt::Display) {
-    tell(|| Feedback::Result(text(result)));
+    Scope::current().result(result);
 }
 
 /// A size in text, with a unit that fits, such as `48.2 MB`.
@@ -263,7 +258,7 @@ impl fmt::Display for Bytes {
 /// fanfare::warning("not logged in").hint("run `cargo login` first");
 /// ```
 pub fn warning(warning: impl fmt::Display) -> Warning {
-    Warning::new(Current::get(), warning)
+    Scope::current().warning(warning)
 }
 
 /// Say what the user can do about how the current task or step ends.
@@ -284,7 +279,7 @@ pub fn warning(warning: impl fmt::Display) -> Warning {
 /// # io::Result::Ok(())
 /// ```
 pub fn hint(hint: impl fmt::Display) {
-    tell(|| Feedback::Hint(text(hint)));
+    Scope::current().hint(hint);
 }
 
 /// A warning, see [`warning()`].
@@ -372,7 +367,7 @@ impl fmt::Debug for Warning {
 /// # io::Result::Ok(())
 /// ```
 pub fn output(output: impl AsRef<[u8]>) {
-    tell(|| Feedback::Output(output.as_ref().to_vec()));
+    Scope::current().output(output);
 }
 
 /// Make a closure part of the current task or step, wherever it is called.
@@ -433,6 +428,380 @@ where
     F: Future,
 {
     follow(Surroundings::get(), future)
+}
+
+/// Where something is reported to, which is a task, a step or what is outside of
+/// them.
+///
+/// [`Task`], [`Step`] and [`Watch`] dereference to theirs, so a function which
+/// takes a `&Scope` works for any of them. It can report and start things, but
+/// not end what it belongs to.
+///
+/// A clone is cheap and reports to the same place, so give one to a thread or a
+/// future which runs by itself. Once the task or step is over, what is reported
+/// is ignored.
+///
+/// # Examples
+///
+/// ```
+/// use std::{io, thread};
+///
+/// use fanfare::{Scope, Step};
+///
+/// fn copy(scope: &Scope) -> io::Result<()> {
+///     thread::scope(|threads| {
+///         for name in ["src", "tests"] {
+///             threads.spawn(move || scope.step(name).ok());
+///         }
+///     });
+///
+///     scope.result("2 directories");
+///     Ok(())
+/// }
+///
+/// Step::start("copying").run(copy)?;
+/// # io::Result::Ok(())
+/// ```
+#[derive(Clone)]
+pub struct Scope(
+    /// `None` if there is nobody to tell.
+    pub(crate) Option<Current>,
+);
+
+impl Scope {
+    /// That of what is currently going on.
+    pub(crate) fn current() -> Self {
+        Self(Current::get())
+    }
+
+    /// Start a step.
+    ///
+    /// Outside of a task it is a task of its own, so a small application needs
+    /// nothing else.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Scope;
+    ///
+    /// fn publish(scope: &Scope, has_key: bool) {
+    ///     let step = scope.step("uploading");
+    ///     step.result("5 layers");
+    ///     step.ok();
+    ///
+    ///     if !has_key {
+    ///         scope.step("signing").skip("no key");
+    ///     }
+    /// }
+    /// ```
+    pub fn step(&self, name: impl fmt::Display) -> Step {
+        if self.node().is_some() {
+            return Step(Node::start_below(self, |id, parent| Change::StepStarted {
+                id,
+                parent,
+                name: text(name),
+            }));
+        }
+
+        let name = text(name);
+        let group = Group::start_in(self.0.clone(), None, &name, Some(1));
+        let mut node = group.start_task(&name);
+        node.group = Some(group);
+        Step(node)
+    }
+
+    /// Start a group, with how many tasks there will be if that is known.
+    ///
+    /// In a task or step it is a part of that, and is over once that ends.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Scope;
+    ///
+    /// fn upgrade(scope: &Scope, repos: &[&str]) {
+    ///     let group = scope.group("upgrade", repos.len());
+    ///
+    ///     for repo in repos {
+    ///         group.task(repo).ok();
+    ///     }
+    /// }
+    /// ```
+    pub fn group(&self, name: impl fmt::Display, total: impl Into<Option<usize>>) -> Group {
+        Group::start_in(self.0.clone(), self.node(), name, total.into())
+    }
+
+    /// Start a command which keeps running, named by what it does.
+    ///
+    /// It is always a task of its own, even in another one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Scope;
+    ///
+    /// fn serve(scope: &Scope) {
+    ///     let watch = scope.watch("serve");
+    ///     watch.build("build").ok();
+    ///     watch.serving("http://127.0.0.1:8080");
+    ///     watch.ok();
+    /// }
+    /// ```
+    pub fn watch(&self, name: impl fmt::Display) -> Watch {
+        Watch::start_in(self, name)
+    }
+
+    /// Say what this is on right now, such as a file.
+    ///
+    /// This replaces what was said before, and is not kept once it is over.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Scope;
+    ///
+    /// fn format(scope: &Scope) {
+    ///     for name in ["Cargo.toml", "README.md"] {
+    ///         scope.activity(name);
+    ///     }
+    /// }
+    /// ```
+    pub fn activity(&self, activity: impl fmt::Display) {
+        self.tell(|| Feedback::Activity(text(activity)));
+    }
+
+    /// Say how many items are done, and out of how many if that is known.
+    ///
+    /// See [`Scope::progress_bytes`] for an amount of data.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Scope;
+    ///
+    /// fn format(scope: &Scope, files: &[&str]) {
+    ///     for (n, name) in files.iter().enumerate() {
+    ///         scope.progress(n, files.len());
+    ///         scope.activity(name);
+    ///     }
+    /// }
+    /// ```
+    pub fn progress(&self, done: usize, total: impl Into<Option<usize>>) {
+        self.tell(|| {
+            Feedback::Progress(Progress {
+                unit: Unit::Items,
+                done: count(done),
+                total: total.into().map(count),
+            })
+        });
+    }
+
+    /// Say how many bytes are done, and out of how many if that is known.
+    ///
+    /// It is fine to call this for every chunk of a download.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Scope;
+    ///
+    /// fn download(scope: &Scope, chunks: &[&[u8]], total: Option<u64>) {
+    ///     let mut done = 0;
+    ///
+    ///     for chunk in chunks {
+    ///         done += chunk.len() as u64;
+    ///         scope.progress_bytes(done, total);
+    ///     }
+    /// }
+    /// ```
+    pub fn progress_bytes(&self, done: u64, total: impl Into<Option<u64>>) {
+        self.tell(|| {
+            Feedback::Progress(Progress {
+                unit: Unit::Bytes,
+                done,
+                total: total.into(),
+            })
+        });
+    }
+
+    /// Say what came out of this in a few words, such as `3 files changed`.
+    ///
+    /// This replaces what was said before. Use [`bytes()`] for the size of
+    /// something.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Step;
+    ///
+    /// let changed = 3;
+    /// let step = Step::start("formatting");
+    /// step.result(format_args!("{changed} files changed"));
+    /// step.ok();
+    /// ```
+    pub fn result(&self, result: impl fmt::Display) {
+        self.tell(|| Feedback::Result(text(result)));
+    }
+
+    /// Pass on what a program printed.
+    ///
+    /// It is taken as it was printed, so a line has to keep its line ending, and
+    /// can be passed on in several parts.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    /// use std::process::Command;
+    ///
+    /// use fanfare::Scope;
+    ///
+    /// fn build(scope: &Scope) -> io::Result<()> {
+    ///     let output = Command::new("make").output()?;
+    ///     scope.output(&output.stderr);
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn output(&self, output: impl AsRef<[u8]>) {
+        self.tell(|| Feedback::Output(output.as_ref().to_vec()));
+    }
+
+    /// Warn about something, where the work goes on regardless.
+    ///
+    /// Use [`Warning::hint`] to say what the user can do about it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Scope;
+    ///
+    /// fn check(scope: &Scope) {
+    ///     scope.warning("no license file");
+    ///     scope.warning("not logged in").hint("run `cargo login` first");
+    /// }
+    /// ```
+    pub fn warning(&self, warning: impl fmt::Display) -> Warning {
+        Warning::new(self.0.clone(), warning)
+    }
+
+    /// Say what the user can do about how this ends.
+    ///
+    /// It is shown once that is over. Use [`Warning::hint`] for what can be done
+    /// about a warning, and [`Errors`] for hints about a type of error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Step;
+    ///
+    /// let step = Step::start("publishing");
+    /// step.result("uploaded as a draft");
+    /// step.hint("run `ship release` to make it public");
+    /// step.ok();
+    /// ```
+    pub fn hint(&self, hint: impl fmt::Display) {
+        self.tell(|| Feedback::Hint(text(hint)));
+    }
+
+    /// Say that the task this is in is not needed, and why.
+    ///
+    /// This is about the task no matter how deep in its steps it is called, and
+    /// replaces a reason given before. It doesn't end anything, so return as
+    /// usual afterwards. The task still fails if it ends with an error. In a
+    /// build of a [`Watch`] it is about the build.
+    ///
+    /// Does nothing outside of a task. See [`Step::skip`] for a single step.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use fanfare::Scope;
+    ///
+    /// fn deploy(scope: &Scope, is_frozen: bool) -> io::Result<()> {
+    ///     if is_frozen {
+    ///         scope.skip_task("frozen until Monday");
+    ///         return Ok(());
+    ///     }
+    ///
+    ///     scope.step("uploading").run(|_| Ok(()))
+    /// }
+    /// ```
+    pub fn skip_task(&self, reason: impl fmt::Display) {
+        if let Some(current) = &self.0
+            && let Some(node) = current.node()
+        {
+            current.send(Change::TaskSkipped {
+                node,
+                reason: text(reason),
+            });
+        }
+    }
+
+    /// What is set once this is to stop, such as [by Ctrl-C].
+    ///
+    /// It is that of the parallel run this is in, or else that of the
+    /// application. Without either it is one which nothing else sets.
+    ///
+    /// [by Ctrl-C]: crate::App#ctrl-c
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Scope;
+    ///
+    /// fn deploy(scope: &Scope) {
+    ///     let interrupt = scope.interrupt();
+    ///
+    ///     for name in ["api", "web"] {
+    ///         if interrupt.is_set() {
+    ///             break;
+    ///         }
+    ///
+    ///         scope.activity(name);
+    ///     }
+    /// }
+    /// ```
+    pub fn interrupt(&self) -> Interrupt {
+        let interrupt = self.0.as_ref().and_then(Current::interrupt);
+        interrupt.cloned().unwrap_or_default()
+    }
+
+    /// Make this the current one while `f` runs.
+    pub(crate) fn enter<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _entered = self.0.clone().map(Current::enter);
+        f()
+    }
+
+    /// Make this the current one whenever `future` is polled.
+    pub(crate) async fn follow<F>(&self, future: F) -> F::Output
+    where
+        F: Future,
+    {
+        let surroundings = Surroundings {
+            current: self.0.clone(),
+            dispatch: None,
+        };
+
+        follow(surroundings, future).await
+    }
+
+    fn node(&self) -> Option<NodeId> {
+        self.0.as_ref().and_then(Current::node)
+    }
+
+    fn tell(&self, feedback: impl FnOnce() -> Feedback) {
+        if let Some(current) = &self.0 {
+            current.feedback(feedback());
+        }
+    }
+}
+
+impl fmt::Debug for Scope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Scope").finish_non_exhaustive()
+    }
 }
 
 /// Tasks which belong together, such as a command and everything it is run for.
@@ -518,9 +887,7 @@ impl Group {
     /// let group = Group::start("watch", None);
     /// ```
     pub fn start(name: impl fmt::Display, total: impl Into<Option<usize>>) -> Self {
-        let current = Current::get();
-        let parent = current.as_ref().and_then(Current::node);
-        Self::start_in(current, parent, name, total.into())
+        Scope::current().group(name, total)
     }
 
     /// Start a group which is a part of `parent`, if there is one.
@@ -582,7 +949,7 @@ impl Group {
     ///         continue;
     ///     }
     ///
-    ///     task.run(|| fs::remove_dir_all(path))?;
+    ///     task.run(|_| fs::remove_dir_all(path))?;
     /// }
     /// # std::io::Result::Ok(())
     /// ```
@@ -600,11 +967,11 @@ impl Group {
 
     /// Start what `change` says, which is a task of this.
     pub(crate) fn start_node(&self, change: impl FnOnce(NodeId, GroupId) -> Change) -> Node {
-        Node::new(self.current.as_ref().map(|current| {
+        Node::new(Scope(self.current.as_ref().map(|current| {
             let id = NodeId::next();
             current.send(change(id, self.id));
             current.with_node(id)
-        }))
+        })))
     }
 }
 
@@ -625,12 +992,12 @@ impl fmt::Debug for Group {
 /// A task which is started and ended by hand, see [`Group::task`].
 ///
 /// It is cancelled if it is dropped before it was ended with [`ok`], [`fail`],
-/// [`fail_with`], [`skip`] or [`run`]. So are the steps still running in it once
-/// it ends.
+/// [`fail_with`], [`skip`], [`end`] or [`run`]. So are the steps still running in
+/// it once it ends.
 ///
-/// What is said through this is about the task no matter what is current. To
-/// make functions like [`activity()`] and [`step()`] apply to it as well, call
-/// them in [`run`] or [`scope`].
+/// What is said about it goes through its [`Scope`], which this dereferences to.
+/// That is about the task no matter what is current. Functions like
+/// [`activity()`] and [`step()`] only apply to it in [`run`].
 ///
 /// # Examples
 ///
@@ -652,8 +1019,8 @@ impl fmt::Debug for Group {
 /// [`fail`]: Task::fail
 /// [`fail_with`]: Task::fail_with
 /// [`skip`]: Task::skip
+/// [`end`]: Task::end
 /// [`run`]: Task::run
-/// [`scope`]: Task::scope
 #[must_use = "the task is cancelled if this is dropped"]
 pub struct Task(pub(crate) Node);
 
@@ -664,8 +1031,10 @@ pub struct Task(pub(crate) Node);
 /// other.
 ///
 /// It is cancelled if it is dropped before it was ended with [`ok`], [`fail`],
-/// [`fail_with`], [`skip`] or [`run`]. So are the steps still running in it once
-/// it ends.
+/// [`fail_with`], [`skip`], [`end`] or [`run`]. So are the steps still running in
+/// it once it ends.
+///
+/// What is said about it goes through its [`Scope`], which this dereferences to.
 ///
 /// # Examples
 ///
@@ -707,6 +1076,7 @@ pub struct Task(pub(crate) Node);
 /// [`fail`]: Step::fail
 /// [`fail_with`]: Step::fail_with
 /// [`skip`]: Step::skip
+/// [`end`]: Step::end
 /// [`run`]: Step::run
 #[must_use = "the step is cancelled if this is dropped"]
 pub struct Step(pub(crate) Node);
@@ -716,7 +1086,7 @@ impl Step {
     ///
     /// Outside of a task it is a task of its own, as with [`step()`].
     ///
-    /// This doesn't make it the current one. See [`Step::scope`] for that.
+    /// This doesn't make it the current one. See [`Step::run`] for that.
     ///
     /// # Examples
     ///
@@ -727,45 +1097,83 @@ impl Step {
     /// step.ok();
     /// ```
     pub fn start(name: impl fmt::Display) -> Self {
-        let current = Current::get();
-
-        if current.as_ref().is_some_and(|c| c.node().is_some()) {
-            return Self(Node::start_step(current.as_ref(), name));
-        }
-
-        let name = text(name);
-        let group = Group::start_in(current, None, &name, Some(1));
-        let mut node = group.start_task(&name);
-        node.group = Some(group);
-        Self(node)
+        Scope::current().step(name)
     }
 }
 
-/// What tasks and steps have in common. `$var` is what one is called in the
-/// examples, and `$start` starts it.
+/// How tasks and steps end, which is the same for both. `$var` is what one is
+/// called in the examples, and `$start` starts it.
 macro_rules! handle {
     ($ty:ident, $var:literal, $start:literal) => {
         impl $ty {
-            /// Start a step of this.
+            /// Run `body` as all that is left of this.
+            ///
+            /// Returns what `body` does. This fails if that is an error, and is
+            /// cancelled if `body` panics or if the error comes [after
+            /// Ctrl-C](crate::App#ctrl-c).
             ///
             /// # Examples
             ///
             /// ```
-            /// use fanfare::{Group, Step};
+            /// use std::{fs, io};
+            ///
+            /// use fanfare::{Group, Scope, Step};
+            ///
+            /// fn read(scope: &Scope) -> io::Result<Vec<u8>> {
+            ///     scope.activity("not/there");
+            ///     fs::read("not/there")
+            /// }
             ///
             #[doc = $start]
-            #[doc = concat!("let fetching = ", $var, ".step(\"fetching\");")]
-            /// fetching.ok();
-            #[doc = concat!($var, ".ok();")]
+            #[doc = concat!("let error = ", $var, ".run(read).unwrap_err();")]
+            /// assert_eq!(error.kind(), io::ErrorKind::NotFound);
             /// ```
-            pub fn step(&self, name: impl fmt::Display) -> Step {
-                Step(Node::start_step(self.0.current.as_ref(), name))
+            pub fn run<T, E, M>(self, body: impl FnOnce(&Scope) -> Result<T, E>) -> Result<T, E>
+            where
+                E: AnyError<M>,
+            {
+                let result = self.enter(|| body(&self));
+                self.end(result)
             }
 
-            /// Run `body` as all that is left of this.
+            /// Run the future `body` returns as all that is left of this.
             ///
-            /// Returns what `body` does. This fails if that is an error, and is
-            /// cancelled if `body` panics.
+            /// Returns what the future does. This fails if that is an error, and
+            /// is cancelled if the future is dropped before it is done or if the
+            /// error comes [after Ctrl-C](crate::App#ctrl-c).
+            ///
+            /// # Examples
+            ///
+            /// ```
+            /// use std::io;
+            ///
+            /// use fanfare::{Group, Scope, Step};
+            ///
+            /// async fn fetch(scope: Scope) -> io::Result<()> {
+            ///     scope.result("up to date");
+            ///     Ok(())
+            /// }
+            ///
+            /// async fn run() -> io::Result<()> {
+            #[doc = concat!("    ", $start)]
+            #[doc = concat!("    ", $var, ".run_async(fetch).await")]
+            /// }
+            /// ```
+            pub async fn run_async<T, E, M, F>(self, body: impl FnOnce(Scope) -> F) -> Result<T, E>
+            where
+                F: Future<Output = Result<T, E>>,
+                E: AnyError<M>,
+            {
+                let scope = Scope::clone(&self);
+                let future = self.enter(|| body(scope));
+                let result = self.follow(future).await;
+                self.end(result)
+            }
+
+            /// End this by how something went, and return that.
+            ///
+            /// It went well if `result` is `Ok`, and otherwise this does what
+            /// [`fail_with`](Self::fail_with) does.
             ///
             /// # Examples
             ///
@@ -775,182 +1183,15 @@ macro_rules! handle {
             /// use fanfare::{Group, Step};
             ///
             #[doc = $start]
-            #[doc = concat!("let error = ", $var, ".run(|| fs::read(\"not/there\")).unwrap_err();")]
-            /// assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            #[doc = concat!("let result = ", $var, ".end(fs::read(\"not/there\"));")]
+            /// assert!(result.is_err());
             /// ```
-            pub fn run<T, E, M>(self, body: impl FnOnce() -> Result<T, E>) -> Result<T, E>
+            pub fn end<T, E, M>(self, result: Result<T, E>) -> Result<T, E>
             where
                 E: AnyError<M>,
             {
-                let result = self.scope(body);
                 self.0.end_with(&result);
                 result
-            }
-
-            /// Run a future as all that is left of this.
-            ///
-            /// Returns what `body` does. This fails if that is an error, and is
-            /// cancelled if the future is dropped before it is done.
-            ///
-            /// # Examples
-            ///
-            /// ```
-            /// use fanfare::{Group, Step};
-            ///
-            /// async fn fetch() -> std::io::Result<()> {
-            #[doc = concat!("    ", $start)]
-            #[doc = concat!("    ", $var, ".run_async(async { Ok(()) }).await")]
-            /// }
-            /// ```
-            pub async fn run_async<T, E, M>(
-                self,
-                body: impl Future<Output = Result<T, E>>,
-            ) -> Result<T, E>
-            where
-                E: AnyError<M>,
-            {
-                let result = self.scope_async(body).await;
-                self.0.end_with(&result);
-                result
-            }
-
-            /// Make this the current one while `f` runs, without ending it.
-            ///
-            /// # Examples
-            ///
-            /// ```
-            /// use fanfare::{Group, Step};
-            ///
-            #[doc = $start]
-            #[doc = concat!($var, ".scope(|| fanfare::activity(\"linking\"));")]
-            #[doc = concat!($var, ".ok();")]
-            /// ```
-            pub fn scope<T>(&self, f: impl FnOnce() -> T) -> T {
-                let _entered = self.0.current.clone().map(Current::enter);
-                f()
-            }
-
-            /// Make this the current one whenever `future` is polled, without
-            /// ending it.
-            ///
-            /// # Examples
-            ///
-            /// ```
-            /// use fanfare::{Group, Step};
-            ///
-            /// async fn link() {
-            #[doc = concat!("    ", $start)]
-            #[doc = concat!("    ", $var, ".scope_async(async { fanfare::activity(\"linking\") }).await;")]
-            #[doc = concat!("    ", $var, ".ok();")]
-            /// }
-            /// ```
-            pub async fn scope_async<F>(&self, future: F) -> F::Output
-            where
-                F: Future,
-            {
-                self.0.follow(future).await
-            }
-
-            /// Say what this is on right now, as [`activity()`] does.
-            ///
-            /// # Examples
-            ///
-            /// ```
-            /// use fanfare::{Group, Step};
-            ///
-            #[doc = $start]
-            #[doc = concat!($var, ".activity(\"linking\");")]
-            /// ```
-            pub fn activity(&self, activity: impl fmt::Display) {
-                self.0.tell(|| Feedback::Activity(text(activity)));
-            }
-
-            /// Say how many items are done, as [`progress()`] does.
-            ///
-            /// # Examples
-            ///
-            /// ```
-            /// use fanfare::{Group, Step};
-            ///
-            #[doc = $start]
-            #[doc = concat!($var, ".progress(3, 10);")]
-            /// ```
-            pub fn progress(&self, done: usize, total: impl Into<Option<usize>>) {
-                self.0.tell(|| items_done(done, total.into()));
-            }
-
-            /// Say how many bytes are done, as [`progress_bytes()`] does.
-            ///
-            /// # Examples
-            ///
-            /// ```
-            /// use fanfare::{Group, Step};
-            ///
-            #[doc = $start]
-            #[doc = concat!($var, ".progress_bytes(512, 1024);")]
-            /// ```
-            pub fn progress_bytes(&self, done: u64, total: impl Into<Option<u64>>) {
-                self.0.tell(|| bytes_done(done, total.into()));
-            }
-
-            /// Say what came out of this in a few words, as [`result()`] does.
-            ///
-            /// # Examples
-            ///
-            /// ```
-            /// use fanfare::{Group, Step};
-            ///
-            #[doc = $start]
-            #[doc = concat!($var, ".result(\"3 files changed\");")]
-            #[doc = concat!($var, ".ok();")]
-            /// ```
-            pub fn result(&self, result: impl fmt::Display) {
-                self.0.tell(|| Feedback::Result(text(result)));
-            }
-
-            /// Warn about something, as [`warning()`] does.
-            ///
-            /// # Examples
-            ///
-            /// ```
-            /// use fanfare::{Group, Step};
-            ///
-            #[doc = $start]
-            #[doc = concat!($var, ".warning(\"no license file\");")]
-            #[doc = concat!($var, ".warning(\"not logged in\").hint(\"run `cargo login` first\");")]
-            /// ```
-            pub fn warning(&self, warning: impl fmt::Display) -> Warning {
-                Warning::new(self.0.current.clone(), warning)
-            }
-
-            /// Say what the user can do about how this ends, as [`hint()`] does. Use
-            /// [`Warning::hint`] for what can be done about a warning.
-            ///
-            /// # Examples
-            ///
-            /// ```
-            /// use fanfare::{Group, Step};
-            ///
-            #[doc = $start]
-            #[doc = concat!($var, ".hint(\"run `cargo login` first\");")]
-            #[doc = concat!($var, ".fail();")]
-            /// ```
-            pub fn hint(&self, hint: impl fmt::Display) {
-                self.0.tell(|| Feedback::Hint(text(hint)));
-            }
-
-            /// Pass on what a program printed, as [`output()`] does.
-            ///
-            /// # Examples
-            ///
-            /// ```
-            /// use fanfare::{Group, Step};
-            ///
-            #[doc = $start]
-            #[doc = concat!($var, ".output(\"running 3 tests\\n\");")]
-            /// ```
-            pub fn output(&self, output: impl AsRef<[u8]>) {
-                self.0.tell(|| Feedback::Output(output.as_ref().to_vec()));
             }
 
             /// Say how long this took, if that is known better than from when it
@@ -1041,6 +1282,14 @@ macro_rules! handle {
             }
         }
 
+        impl Deref for $ty {
+            type Target = Scope;
+
+            fn deref(&self) -> &Scope {
+                &self.0.scope
+            }
+        }
+
         impl fmt::Debug for $ty {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.debug_struct(stringify!($ty)).finish_non_exhaustive()
@@ -1058,9 +1307,8 @@ handle!(Step, "step", "let step = Step::start(\"building\");");
 
 /// A task or step, which is cancelled when dropped unless it was ended.
 pub(crate) struct Node {
-    /// This as the current one. `None` once it is over, or if there is nobody to
-    /// tell.
-    pub(crate) current: Option<Current>,
+    /// Has nobody to tell once this is over.
+    pub(crate) scope: Scope,
     took: Option<Duration>,
     /// The group of a task which is the only one in it. It ends after the task,
     /// since fields are dropped last.
@@ -1068,53 +1316,30 @@ pub(crate) struct Node {
 }
 
 impl Node {
-    fn new(current: Option<Current>) -> Self {
+    fn new(scope: Scope) -> Self {
         Self {
-            current,
+            scope,
             took: None,
             group: None,
         }
     }
 
-    /// Start a step of `parent`, if that is in a task.
-    fn start_step(parent: Option<&Current>, name: impl fmt::Display) -> Self {
-        Self::start_below(parent, |id, parent| Change::StepStarted {
-            id,
-            parent,
-            name: text(name),
-        })
-    }
-
     /// Start what `change` says, which is a step of `parent`.
     pub(crate) fn start_below(
-        parent: Option<&Current>,
+        parent: &Scope,
         change: impl FnOnce(NodeId, NodeId) -> Change,
     ) -> Self {
-        Self::new(parent.and_then(|current| {
+        Self::new(Scope(parent.0.as_ref().and_then(|current| {
             let parent = current.node()?;
             let id = NodeId::next();
             current.send(change(id, parent));
             Some(current.with_node(id))
-        }))
+        })))
     }
 
-    /// Make this the current one whenever `future` is polled.
-    pub(crate) async fn follow<F>(&self, future: F) -> F::Output
-    where
-        F: Future,
-    {
-        let surroundings = Surroundings {
-            current: self.current.clone(),
-            dispatch: None,
-        };
-
-        follow(surroundings, future).await
-    }
-
-    fn tell(&self, feedback: impl FnOnce() -> Feedback) {
-        if let Some(current) = &self.current {
-            current.feedback(feedback());
-        }
+    /// One which is ignored, since `scope` is over.
+    pub(crate) fn ignored(scope: &Scope) -> Self {
+        Self::new(scope.clone())
     }
 
     pub(crate) fn end(mut self, outcome: Outcome) {
@@ -1141,7 +1366,7 @@ impl Node {
     ///
     /// Returns whether this was cancelled, and didn't fail.
     pub(crate) fn fail_or_cancel<M>(self, error: &impl AnyError<M>) -> bool {
-        let Some(current) = &self.current else {
+        let Some(current) = &self.scope.0 else {
             return false;
         };
 
@@ -1171,7 +1396,7 @@ impl Node {
     }
 
     fn finish(&mut self, outcome: Outcome) {
-        let Some(current) = self.current.take() else {
+        let Some(current) = self.scope.0.take() else {
             return;
         };
 
@@ -1261,28 +1486,6 @@ fn has_failed_tasks<M>(error: &impl AnyError<M>) -> bool {
         .any(Error::is_tasks_failed)
 }
 
-fn tell(feedback: impl FnOnce() -> Feedback) {
-    if let Some(current) = Current::get() {
-        current.feedback(feedback());
-    }
-}
-
-fn items_done(done: usize, total: Option<usize>) -> Feedback {
-    Feedback::Progress(Progress {
-        unit: Unit::Items,
-        done: count(done),
-        total: total.map(count),
-    })
-}
-
-fn bytes_done(done: u64, total: Option<u64>) -> Feedback {
-    Feedback::Progress(Progress {
-        unit: Unit::Bytes,
-        done,
-        total,
-    })
-}
-
 fn count(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
 }
@@ -1328,6 +1531,10 @@ mod tests {
 
         fn errors(&self) -> Option<&Errors> {
             self.errors.as_ref()
+        }
+
+        fn is_running(&self, node: NodeId) -> bool {
+            self.record.lock().unwrap().is_running(node)
         }
     }
 
@@ -1438,7 +1645,7 @@ mod tests {
         group.total(1);
         let task = group.task("task");
         task.step("step").ok();
-        assert_eq!(task.scope(|| 1), 1);
+        assert_eq!(task.enter(|| 1), 1);
         task.fail_with(&io::Error::other("no"));
     }
 
@@ -1447,7 +1654,7 @@ mod tests {
         let described = describe(|| {
             let group = Group::start("upgrade", 1);
 
-            let value = group.task("kick").run(|| {
+            let value = group.task("kick").run(|_| {
                 step("outer", || {
                     step("inner", || io::Result::Ok(()))?;
                     skip("skipped", "not needed");
@@ -1476,7 +1683,7 @@ mod tests {
         let described = describe(|| {
             let outer = Step::start("outer");
 
-            outer.scope(|| {
+            outer.enter(|| {
                 _ = step("inner", || {
                     activity("inner");
                     progress(1, 2);
@@ -1546,7 +1753,7 @@ mod tests {
 
             let group = Group::start("deploy", 2);
 
-            let result = group.task("api").run(|| {
+            let result = group.task("api").run(|_| {
                 step("checking", || {
                     skip_task("already deployed");
                     io::Result::Ok(())
@@ -1555,7 +1762,7 @@ mod tests {
 
             result.unwrap();
 
-            let result = group.task("web").run(|| {
+            let result = group.task("web").run(|_| {
                 skip_task("not needed");
                 Err::<(), _>(io::Error::other("no"))
             });
@@ -1692,8 +1899,8 @@ mod tests {
 
         let described = describe(|| {
             let group = Group::start("group", 2);
-            let mut one = pin!(group.task("one").run_async(work("a")));
-            let mut two = pin!(group.task("two").run_async(work("b")));
+            let mut one = pin!(group.task("one").run_async(|_| work("a")));
+            let mut two = pin!(group.task("two").run_async(|_| work("b")));
 
             assert!(poll(one.as_mut()).is_pending());
             assert!(poll(two.as_mut()).is_pending());
@@ -1753,10 +1960,10 @@ mod tests {
         let described = describe(|| {
             let outer = Step::start("outer");
             let inner = outer.step("inner");
-            let late = inner.scope(|| warning("from inner"));
+            let late = inner.enter(|| warning("from inner"));
             let by_handle = inner.warning("by handle");
 
-            outer.scope(|| {
+            outer.enter(|| {
                 drop(late);
                 drop(by_handle.hint("look"));
             });
@@ -1783,7 +1990,7 @@ mod tests {
         let described = describe(|| {
             let outer = Step::start("outer");
 
-            let (inherited, future) = outer.scope(|| {
+            let (inherited, future) = outer.enter(|| {
                 let inherited = inherit(|| step("closure", || io::Result::Ok(())));
                 let future = step_async("future", async { io::Result::Ok(()) });
                 (inherited, inherit_async(future))
@@ -1809,13 +2016,223 @@ mod tests {
         assert_eq!(described.outside, []);
     }
 
+    /// Report everything there is to a scope.
+    fn report(scope: &Scope) {
+        scope.step("step").ok();
+        scope.group("group", 1).task("task").ok();
+
+        let watch = scope.watch("watch");
+        watch.serving("here");
+        watch.build("build").ok();
+        watch.ok();
+
+        scope.activity("activity");
+        scope.progress(1, 2);
+        scope.progress_bytes(1, None);
+        scope.result("result");
+        scope.output("output");
+        scope.warning("warning").hint("hint");
+        scope.hint("hint");
+        scope.skip_task("not needed");
+    }
+
+    #[test]
+    fn tasks_steps_and_watches_are_scopes() {
+        let described = describe(|| {
+            let group = Group::start("group", 1);
+            let task = group.task("a");
+            report(&task);
+            task.ok();
+
+            let step = Step::start("b");
+            report(&step);
+            step.ok();
+
+            let watch = Watch::start("c");
+            report(&watch);
+            watch.ok();
+        });
+
+        assert_eq!(described.outside, []);
+
+        for name in ["a", "b", "c"] {
+            let mut nodes = described.nodes.iter();
+            let ended = nodes.find(|n| n.node.task == name).unwrap();
+            assert_eq!(ended.outcome, skipped("not needed"));
+
+            let node = &ended.node;
+            assert_eq!(node.activity.as_deref(), Some("activity"));
+            assert_eq!(node.progress.unwrap().unit, Unit::Bytes);
+            assert_eq!(node.result.as_deref(), Some("result"));
+            assert_eq!(node.output, b"output");
+            assert_eq!(node.warnings[0].hints, ["hint"]);
+            assert_eq!(node.hints, ["hint"]);
+
+            let outcomes = outcomes(&described);
+
+            for inside in ["step", "task"] {
+                let expected = (format!("{name}/{inside}"), Outcome::Ok);
+                assert!(outcomes.contains(&expected), "{outcomes:?}");
+            }
+        }
+
+        let watches = described.nodes.iter().filter(|n| n.node.task == "watch");
+        assert_eq!(watches.filter(|n| n.node.path.is_empty()).count(), 3);
+    }
+
+    #[test]
+    fn bodies_are_given_their_scope() {
+        let described = describe(|| {
+            let group = Group::start("group", 1);
+
+            let value = group.task("task").run(|task| {
+                // What is current and what is given are the same.
+                activity("from within");
+
+                task.step("step").run(|step| {
+                    task.result("of the task");
+                    step.result("of the step");
+                    io::Result::Ok(1)
+                })
+            });
+
+            assert_eq!(value.unwrap(), 1);
+
+            let future = Step::start("future").run_async(|scope| async move {
+                pause().await;
+                scope.result("of the future");
+                scope.step("inside").ok();
+                io::Result::Ok(())
+            });
+
+            let mut future = pin!(future);
+            assert!(poll(future.as_mut()).is_pending());
+            assert!(poll(future).is_ready());
+        });
+
+        let expected = ended([
+            ("task", Outcome::Ok),
+            ("task/step", Outcome::Ok),
+            ("future", Outcome::Ok),
+            ("future/inside", Outcome::Ok),
+        ]);
+
+        assert_eq!(outcomes(&described), expected);
+        assert_eq!(
+            described.nodes[0].node.activity.as_deref(),
+            Some("from within")
+        );
+
+        let results = described.nodes.iter();
+        let results = results.filter_map(|n| n.node.result.as_deref());
+        let expected = ["of the task", "of the step", "of the future"];
+        assert_eq!(results.collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn ending_by_a_result() {
+        let described = describe(|| {
+            let value = Step::start("ok").end(io::Result::Ok(1));
+            assert_eq!(value.unwrap(), 1);
+
+            let error = Step::start("failed").end(Err::<(), _>(io::Error::other("no")));
+            assert_eq!(error.unwrap_err().to_string(), "no");
+        });
+
+        assert_eq!(described.nodes[0].outcome, Outcome::Ok);
+        assert_eq!(failed(&described.nodes[1].outcome).message, "no");
+    }
+
+    #[test]
+    fn scopes_which_are_over_are_ignored() {
+        let described = describe(|| {
+            let group = Group::start("group", 2);
+            let task = group.task("task");
+            let step = task.step("step");
+            let late = step.warning("late");
+
+            // The step is cancelled along with the task.
+            let scopes = [task.clone(), step.clone()];
+            task.ok();
+
+            let thread = thread::spawn(move || {
+                drop(late);
+
+                for scope in &scopes {
+                    report(scope);
+                }
+            });
+
+            thread.join().unwrap();
+            group.task("other").ok();
+        });
+
+        let expected = ended([
+            ("task", Outcome::Ok),
+            ("task/step", Outcome::Cancelled),
+            ("other", Outcome::Ok),
+        ]);
+
+        assert_eq!(outcomes(&described), expected);
+        assert_eq!(described.groups.len(), 1);
+        assert_eq!(described.outside, []);
+
+        for ended in &described.nodes {
+            let node = &ended.node;
+            assert_eq!(node.activity, None);
+            assert_eq!(node.progress, None);
+            assert_eq!(node.result, None);
+            assert_eq!(node.output, b"");
+            assert_eq!(node.warnings, []);
+            assert!(node.hints.is_empty());
+        }
+    }
+
+    #[test]
+    fn ended_on_another_thread() {
+        let described = describe(|| {
+            let group = Group::start("group", 2);
+            let task = group.task("task");
+            let step = task.step("step");
+            let alone = Step::start("alone");
+            let watch = Watch::start("watch");
+            let dropped = group.task("dropped");
+
+            let thread = thread::spawn(move || {
+                step.result("done");
+                step.ok();
+                task.fail_with(&io::Error::other("no"));
+                alone.skip("not needed");
+                watch.ok();
+                drop(dropped);
+            });
+
+            thread.join().unwrap();
+        });
+
+        let [task, step, alone, watch, dropped] = &described.nodes[..] else {
+            panic!("{described:?}");
+        };
+
+        assert_eq!(failed(&task.outcome).message, "no");
+        assert_eq!(step.outcome, Outcome::Ok);
+        assert_eq!(step.node.result.as_deref(), Some("done"));
+        assert_eq!(alone.outcome, skipped("not needed"));
+        assert_eq!(watch.outcome, Outcome::Ok);
+        assert_eq!(dropped.outcome, Outcome::Cancelled);
+    }
+
     #[test]
     fn handles_can_be_shared() {
-        fn check<T: Send + Sync>() {}
+        fn check<T: Send + Sync + 'static>() {}
+        fn check_clone<T: Clone>() {}
 
+        check::<Scope>();
+        check_clone::<Scope>();
         check::<Group>();
         check::<Task>();
         check::<Step>();
+        check::<Watch>();
         check::<Warning>();
     }
 
@@ -1824,7 +2241,22 @@ mod tests {
         fn check(_: impl Send + 'static) {}
 
         check(step_async("step", async { io::Result::Ok(()) }));
-        check(Step::start("step").run_async(async { anyhow::Ok(()) }));
+        check(Step::start("step").run_async(async |scope| {
+            pause().await;
+            scope.activity("activity");
+            anyhow::Ok(())
+        }));
+        check(Step::start("step").run_async(|scope| async move {
+            scope
+                .step("inner")
+                .run_async(async |_| anyhow::Ok(()))
+                .await
+        }));
+        check(Watch::start("watch").run_async(async |watch| {
+            pause().await;
+            watch.activity("activity");
+            anyhow::Ok(())
+        }));
         check(inherit_async(pause()));
         check(inherit(|| ()));
     }

@@ -410,6 +410,12 @@ impl Sink for Recording {
         Some(&self.interrupt)
     }
 
+    fn is_running(&self, node: NodeId) -> bool {
+        lock(&self.record)
+            .as_ref()
+            .is_some_and(|r| r.is_running(node))
+    }
+
     fn is_told(&self, node: NodeId, failure: &Failure) -> bool {
         let record = self.record.lock().unwrap_or_else(PoisonError::into_inner);
         record.as_ref().is_some_and(|r| r.is_told(node, failure))
@@ -1606,7 +1612,7 @@ impl<'a> DescribedNode<'a> {
     ///
     /// let (_, described) = testing::record(|| {
     ///     let step = Step::start("building");
-    ///     step.scope(|| Group::start("images", 2).task("api").ok());
+    ///     step.group("images", 2).task("api").ok();
     ///     step.ok();
     /// });
     ///
@@ -2654,7 +2660,7 @@ mod tests {
         step.output("\x1b[31merror\x1b[0m: no\nfailed\n");
         step.progress(1, 2);
         step.warning("old\nindex");
-        step.scope(|| info_span!("request", id = 7).in_scope(|| info!(target: "app", n = 1, "hi")));
+        step.enter(|| info_span!("request", id = 7).in_scope(|| info!(target: "app", n = 1, "hi")));
         step.hint("try again");
         step.fail_with(&io::Error::other("exit code 1"));
         drop(task);
@@ -2716,7 +2722,7 @@ outside of any task
             let group = Group::start("check", 1);
             let task = group.task("web");
 
-            task.scope(|| {
+            task.enter(|| {
                 Diagnostic::error("unknown key `tiemout`")
                     .rule("unknown-key")
                     .file("web.toml")
@@ -2727,7 +2733,7 @@ outside of any task
             });
 
             let step = task.step("image");
-            step.scope(|| Diagnostic::warning("two\nlines").note("a note").emit());
+            step.enter(|| Diagnostic::warning("two\nlines").note("a note").emit());
             step.ok();
             task.ok();
 
@@ -2770,7 +2776,7 @@ outside of any task
     fn a_command_which_keeps_running() {
         let (_, described) = record(|| {
             Watch::start("serve").run(|watch| {
-                watch.build("build").run(|| {
+                watch.build("build").run(|_| {
                     crate::result("48 pages");
                     crate::step("rendering", || io::Result::Ok(()))
                 })?;
@@ -2781,7 +2787,7 @@ outside of any task
                 crate::warning("the backend is down");
 
                 let build = watch.rebuild("build", "quill.toml changed");
-                let build = build.run(|| Err::<(), _>(io::Error::other("no theme")));
+                let build = build.run(|_| Err::<(), _>(io::Error::other("no theme")));
                 assert!(build.is_err());
 
                 watch.rebuild("build", "a.md changed").skip("not used");
@@ -3003,7 +3009,7 @@ results
             let (_, described) = record(|| {
                 let step = Step::start(name);
                 barrier.wait();
-                step.scope(|| info!("{name}"));
+                step.enter(|| info!("{name}"));
                 barrier.wait();
                 step.ok();
             });
@@ -3040,7 +3046,7 @@ results
         let (handle, described) = record(|| {
             let step = Step::start("copying");
 
-            step.scope(|| {
+            step.enter(|| {
                 thread::spawn(crate::inherit(|| {
                     crate::warning("from a thread");
                     info!("from a closure");
@@ -3049,7 +3055,7 @@ results
                 .unwrap();
             });
 
-            step.scope(|| {
+            step.enter(|| {
                 let future = crate::inherit_async(async { info!("from a future") });
 
                 thread::spawn(|| {
@@ -3154,7 +3160,7 @@ results
         let (_, described) = Recorder::new().errors(errors()).record(|| {
             let step = Step::start("reading");
             step.hint("first");
-            step.run(|| Err::<(), _>(io::Error::other("gone")))
+            step.run(|_| Err::<(), _>(io::Error::other("gone")))
         });
 
         let task = described.task("reading");
@@ -3275,7 +3281,7 @@ group building (of 1)
                 step("uploading", || Err::<(), _>(error()))
             });
 
-            _ = run.run(|| Err::<(), _>(error()));
+            _ = run.run(|_| Err::<(), _>(error()));
             with.fail_with(&error());
             by_hand.fail();
             // The tasks failed before.

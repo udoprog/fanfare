@@ -204,7 +204,7 @@ impl Parallel {
             let mut ended = Vec::new();
 
             while let Some(Next { at, task, item }) = run.next() {
-                let result = catch_unwind(AssertUnwindSafe(|| task.scope(|| body(item))));
+                let result = catch_unwind(AssertUnwindSafe(|| task.enter(|| body(item))));
 
                 let result = result.unwrap_or_else(|panic| {
                     run.stop();
@@ -293,8 +293,8 @@ impl Parallel {
                     };
 
                     running.push(async move {
-                        let future = task.scope(|| body(item));
-                        let result = task.scope_async(future).await;
+                        let future = task.enter(|| body(item));
+                        let result = task.follow(future).await;
                         (at, run.end(task, result))
                     });
                 }

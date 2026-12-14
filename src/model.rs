@@ -100,6 +100,11 @@ pub(crate) trait Sink: Send + Sync {
         false
     }
 
+    /// Whether `node` was started and isn't over yet.
+    fn is_running(&self, _node: NodeId) -> bool {
+        true
+    }
+
     /// Ask the user something and block until there is an answer.
     ///
     /// It is given up on once `is_dropped`, since nobody waits for the answer.
@@ -450,6 +455,11 @@ impl Current {
 
     pub(crate) fn host(&self) -> Option<&Arc<dyn Host>> {
         self.sink.host()
+    }
+
+    /// Whether the task or step this is in has ended.
+    pub(crate) fn is_over(&self) -> bool {
+        self.node.is_some_and(|node| !self.sink.is_running(node))
     }
 
     /// Whether a step of the current task or step failed with this already.

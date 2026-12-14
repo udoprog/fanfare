@@ -651,7 +651,7 @@ fn a_watch_ends_well_with_an_error_after_an_interrupt() {
 
         let code = fake.run(app().flags(flags), |presenter| {
             Watch::start("serve").run(|watch| {
-                watch.build("build").run(|| {
+                watch.build("build").run(|_| {
                     presenter.interrupt().set();
                     Err::<(), _>(error("interrupted"))
                 })
@@ -700,7 +700,7 @@ fn interrupting_is_how_a_watch_ends() {
 
     let code = fake.run(app(), |presenter| {
         Watch::start("serve").run(|watch| {
-            watch.build("build").run(ok)?;
+            watch.build("build").run(|_| ok())?;
             watch.serving("http://127.0.0.1:8080");
             presenter.interrupt().set();
             fake.pass(2000);
@@ -809,7 +809,7 @@ fn asking_while_tasks_run() {
         });
 
         user.act([Act::Type("y")]);
-        let answer = web.scope(delete_images)?;
+        let answer = web.enter(delete_images)?;
         assert!(answer);
         web.ok();
         Ok::<_, Error>(())
@@ -926,7 +926,7 @@ fn a_refused_answer_says_what_is_wanted() {
         let api = group.task("api");
         let web = group.task("web");
 
-        web.scope(|| {
+        web.enter(|| {
             user.act(["maybe", "perhaps", "y"].map(Act::Type));
             assert!(Confirm::new("sure?", "pass `--yes`").ask()?);
             user.act(["  ", "1.8.3"].map(Act::Type));

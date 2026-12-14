@@ -238,6 +238,10 @@ impl Sink for Presenter {
         self.host.as_ref()
     }
 
+    fn is_running(&self, node: NodeId) -> bool {
+        self.lock().renderer.is_running(node)
+    }
+
     fn is_told(&self, node: NodeId, failure: &Failure) -> bool {
         self.lock().renderer.is_told(node, failure)
     }

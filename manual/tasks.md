@@ -186,8 +186,8 @@ fn run_tests() {
 ```
 
 It is cancelled if it is dropped before it was ended. Starting it doesn't make it
-the current one, so a `fanfare::step` after it isn't a part of it: use
-`Step::step` or `Step::scope` for that. Tasks have the same, see [A scheduler of
-your own](parallel.md#a-scheduler-of-your-own).
+the current one, so a `fanfare::step` after it isn't a part of it: use its `step`
+method or `Step::run` for that. Tasks have the same, see [A scheduler of your
+own](parallel.md#a-scheduler-of-your-own).
 
 [`Step::start`]: https://docs.rs/fanfare/latest/fanfare/struct.Step.html

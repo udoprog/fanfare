@@ -122,7 +122,7 @@ version = Input::new(
 .await?;"#;
 
 const SERVE_CODE: &str = r#"fn serve(watch: &Watch, port: u16) -> Result<()> {
-    watch.build("build").run(|| build(48, "plain"))?;
+    watch.build("build").run(|_| build(48, "plain"))?;
     watch.serving(format_args!(
         "http://127.0.0.1:{port}"
     ));
@@ -134,7 +134,7 @@ const SERVE_CODE: &str = r#"fn serve(watch: &Watch, port: u16) -> Result<()> {
                 "build",
                 format_args!("{path} changed"),
             )
-            .run(|| build(pages, theme));
+            .run(|_| build(pages, theme));
     }
 
     // ..

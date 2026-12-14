@@ -1,9 +1,9 @@
 # Your first application
 
-Until there is a release, add fanfare from its repository:
+Add fanfare to your project:
 
 ```sh
-cargo add fanfare --git https://github.com/udoprog/fanfare
+cargo add fanfare
 ```
 
 This is a whole application, which pretends to deploy something:

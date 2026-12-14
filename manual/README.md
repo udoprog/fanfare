@@ -24,7 +24,7 @@ fn install(files: &[&str]) -> io::Result<()> {
 This says what happens and nothing about how it looks. There is no layout, style
 or symbol to pick, which is what makes applications built with fanfare alike.
 
-It is early days, and there is no release.
+These are early days: the API can still change between 0.x releases.
 
 What an application is made of has a few names, which are used throughout:
 

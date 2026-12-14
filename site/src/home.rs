@@ -10,7 +10,7 @@ use crate::code::Rust;
 use crate::scenes::Scenes;
 use crate::{GITHUB, class};
 
-const CARGO_ADD: &str = "cargo add fanfare --git https://github.com/udoprog/fanfare";
+const CARGO_ADD: &str = "cargo add fanfare";
 
 const EXAMPLE: &str = r#"fn deploy(services: &[&str]) -> io::Result<()> {
     fanfare::step("deploying", || {
@@ -278,7 +278,7 @@ pub fn Home() -> Html {
                                 <Button variant={ButtonVariant::Ghost} href="#/manual/">{ "Read the manual" }</Button>
                             </Cluster>
                             <p class={class::QUIET}>
-                                { "These are early days, and there is no release." }
+                                { "These are early days: the API can still change between 0.x releases." }
                             </p>
                         </Stack>
                         <Rust code={EXAMPLE} />
@@ -355,7 +355,7 @@ pub fn Home() -> Html {
                             </p>
                         </Stack>
                         <Stack>
-                            <h3 class={class::SUBHEADING}>{ "Try it from git" }</h3>
+                            <h3 class={class::SUBHEADING}>{ "Add it to your project" }</h3>
                             <Command text={CARGO_ADD} />
                         </Stack>
                     </div>

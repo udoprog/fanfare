@@ -105,8 +105,8 @@ everything else to stderr.
   [`hint()`] and more. Use [`inherit()`] to bring that along to a thread of your
   own, and [`inherit_async()`] to a future you spawn.
 * An **outcome** is how a step or task ended: ok, failed, skipped with a reason
-  (see [`skip()`]), or cancelled. [`result()`] adds what came out of it in a few
-  words.
+  (see [`skip()`] and [`skip_task()`]), or cancelled. [`result()`] adds what
+  came out of it in a few words.
 * A **result** is what the command was run for, and goes to stdout: a [`List`],
   a [`Table`] or a [`Diff`].
 * A **diagnostic** is a finding about something the user can fix, such as that
@@ -210,6 +210,7 @@ laid out for people. There is no colour in any of it, unless that was asked for.
 [`progress()`]: https://docs.rs/fanfare/latest/fanfare/fn.progress.html
 [`result()`]: https://docs.rs/fanfare/latest/fanfare/fn.result.html
 [`skip()`]: https://docs.rs/fanfare/latest/fanfare/fn.skip.html
+[`skip_task()`]: https://docs.rs/fanfare/latest/fanfare/fn.skip_task.html
 [`step()`]: https://docs.rs/fanfare/latest/fanfare/fn.step.html
 [`step_async()`]: https://docs.rs/fanfare/latest/fanfare/fn.step_async.html
 [`Table`]: https://docs.rs/fanfare/latest/fanfare/struct.Table.html

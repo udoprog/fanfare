@@ -21,7 +21,8 @@ use crate::report::AnyError;
 /// Run the same thing for many items, each as a task of one group.
 ///
 /// Each item comes with the name of its task. A task ends with what its body
-/// returns, as a [`step()`] does, and an error is told by the task it failed.
+/// returns, as a [`step()`] does, and an error is told by the task it failed. Call
+/// [`skip_task()`] in the body if it turns out that there is nothing to do.
 ///
 /// Once the user presses Ctrl-C nothing new is started, and what runs is left to
 /// end. See [`Group`] to start and end tasks by hand instead.
@@ -50,6 +51,7 @@ use crate::report::AnyError;
 /// # Ok::<_, fanfare::Error>(())
 /// ```
 ///
+/// [`skip_task()`]: crate::skip_task()
 /// [`step()`]: crate::step()
 #[derive(Debug)]
 #[must_use = "nothing is done until this is run"]
@@ -400,7 +402,7 @@ impl<I> Run<I> {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome<T, E> {
-    /// It went well.
+    /// It went well, or was [skipped](crate::skip_task()).
     Ok(T),
     /// It failed, which the user was told.
     Failed(E),
@@ -458,6 +460,7 @@ impl<T, E> Outcomes<T, E> {
     }
 
     /// Get what every task returned, or an error unless all of them went well.
+    /// That includes those which were [skipped](crate::skip_task()).
     ///
     /// The error says which tasks failed but not why, since the user was already
     /// told by the tasks.
@@ -1010,6 +1013,31 @@ mod tests {
         };
 
         both(|| parallel(1), &["a", "b", "c"], body, check);
+    }
+
+    #[test]
+    fn skipped_tasks_return_as_usual() {
+        let body = |name: &str| {
+            if name == "b" {
+                crate::skip_task("not needed");
+            }
+
+            Ok(1)
+        };
+
+        let check = |outcomes: Vec<_>, described: Described| {
+            assert_eq!(outcomes, [Outcome::Ok(1), Outcome::Ok(1)]);
+
+            let skipped = model::Outcome::Skipped {
+                reason: String::from("not needed"),
+            };
+
+            let expected = [("a", &model::Outcome::Ok), ("b", &skipped)];
+            assert_eq!(ended(&described), expected);
+            assert_eq!(described.groups[0].group.tasks.skipped, 1);
+        };
+
+        both(|| parallel(1), &["a", "b"], body, check);
     }
 
     #[test]

@@ -805,6 +805,46 @@ Hint: run `ship check` to find everything wrong with it
     );
 }
 
+fn deploy_skipping_itself(mut run: Run) -> Run {
+    let group = run.group("deploy", 2);
+    let ledger = run.task(group, "ledger");
+    let api = run.task(group, "api");
+    let node = ledger;
+    let reason = String::from("frozen until 2027-01-04");
+    run.apply(Change::TaskSkipped { node, reason });
+    run.ok(ledger, "");
+    let fetching = run.step(api, "fetching");
+    run.at(2000);
+    run.ok(fetching, "");
+    let node = run.step(api, "checking");
+    let reason = String::from("version 1.8.2 is already deployed");
+    run.apply(Change::TaskSkipped { node, reason });
+    run.ok(node, "");
+    run.ok(api, "");
+    run.end_group(group);
+    run
+}
+
+#[test]
+fn skipped_from_within() {
+    deploy_skipping_itself(Run::plain()).assert_kept(
+        "
+○        ledger deploy 1/2 · skipped: frozen until 2027-01-04
+✓   2.0s api    fetching
+○        api    deploy 2/2 · skipped: version 1.8.2 is already deployed
+✓   2.0s ship deploy · 2 skipped
+",
+    );
+
+    deploy_skipping_itself(Run::live()).assert_kept(
+        "
+○        ledger deploy 1/2 · skipped: frozen until 2027-01-04
+○        api    deploy 2/2 · skipped: version 1.8.2 is already deployed
+✓   2.0s ship deploy · 2 skipped
+",
+    );
+}
+
 fn deploy_skipping(mut run: Run) -> Run {
     let group = run.group("deploy", 2);
     let web = run.task(group, "web");

@@ -82,7 +82,8 @@ where
 
 /// Say that a step is not run, and why.
 ///
-/// A task where every step was skipped did nothing, and is told as such.
+/// A task where every step was skipped did nothing, and is told as such. Use
+/// [`skip_task`] if it is the task itself which isn't needed.
 ///
 /// # Examples
 ///
@@ -95,6 +96,49 @@ where
 /// ```
 pub fn skip(name: impl fmt::Display, reason: impl fmt::Display) {
     Step::start(name).skip(reason);
+}
+
+/// Say that the current task is not needed, and why.
+///
+/// This is about the task no matter how deep in its steps it is called, and
+/// replaces a reason given before. It doesn't end anything, so return as usual
+/// afterwards. The task still fails if it ends with an error. In a build of a
+/// [`Watch`](crate::Watch) it is about the build.
+///
+/// Does nothing outside of a task. See [`skip()`] for a single step.
+///
+/// # Examples
+///
+/// ```
+/// use std::io;
+///
+/// use fanfare::Parallel;
+/// use fanfare::testing::{self, Outcome};
+///
+/// fn deploy(is_frozen: bool) -> io::Result<()> {
+///     if is_frozen {
+///         fanfare::skip_task("frozen until Monday");
+///         return Ok(());
+///     }
+///
+///     fanfare::step("uploading", || Ok(()))
+/// }
+///
+/// let services = [("api", false), ("ledger", true)];
+/// let (_, described) = testing::record(|| Parallel::new("deploy").run(services, deploy));
+///
+/// assert_eq!(described.task("api").outcome(), Outcome::Ok);
+/// assert_eq!(described.task("ledger").outcome(), Outcome::Skipped("frozen until Monday"));
+/// ```
+pub fn skip_task(reason: impl fmt::Display) {
+    if let Some(current) = Current::get()
+        && let Some(node) = current.node()
+    {
+        current.send(Change::TaskSkipped {
+            node,
+            reason: text(reason),
+        });
+    }
 }
 
 /// Say what the current task or step is on right now, such as a file.
@@ -1216,6 +1260,7 @@ mod tests {
             hint("hint");
             output("output");
             skip("skipped", "reason");
+            skip_task("reason");
             io::Result::Ok(1)
         });
 
@@ -1323,6 +1368,47 @@ mod tests {
         let groups = groups.map(|g| (g.group.name.as_str(), g.group.total, g.group.tasks.ended()));
         let expected = [("building", Some(1), 1), ("signing", Some(1), 1)];
         assert_eq!(groups.collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn the_task_is_skipped_from_a_step() {
+        let described = describe(|| {
+            skip_task("nobody hears this");
+
+            let group = Group::start("deploy", 2);
+
+            let result = group.task("api").run(|| {
+                step("checking", || {
+                    skip_task("already deployed");
+                    io::Result::Ok(())
+                })
+            });
+
+            result.unwrap();
+
+            let result = group.task("web").run(|| {
+                skip_task("not needed");
+                Err::<(), _>(io::Error::other("no"))
+            });
+
+            result.unwrap_err();
+
+            step("alone", || {
+                skip_task("not needed");
+                io::Result::Ok(())
+            })
+            .unwrap();
+        });
+
+        let [api, checking, web, alone] = &described.nodes[..] else {
+            panic!("{described:?}");
+        };
+
+        assert_eq!(api.outcome, skipped("already deployed"));
+        assert_eq!(checking.outcome, Outcome::Ok);
+        assert_eq!(failed(&web.outcome).message, "no");
+        assert_eq!(alone.outcome, skipped("not needed"));
+        assert_eq!(described.outside, []);
     }
 
     #[test]

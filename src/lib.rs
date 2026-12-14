@@ -102,8 +102,8 @@
 //!   [`hint()`] and more. Use [`inherit()`] to bring that along to a thread of your
 //!   own, and [`inherit_async()`] to a future you spawn.
 //! * An **outcome** is how a step or task ended: ok, failed, skipped with a reason
-//!   (see [`skip()`]), or cancelled. [`result()`] adds what came out of it in a few
-//!   words.
+//!   (see [`skip()`] and [`skip_task()`]), or cancelled. [`result()`] adds what
+//!   came out of it in a few words.
 //! * A **result** is what the command was run for, and goes to stdout: a [`List`],
 //!   a [`Table`] or a [`Diff`].
 //! * A **diagnostic** is a finding about something the user can fix, such as that
@@ -214,7 +214,7 @@ mod watch;
 pub use self::app::App;
 pub use self::describe::{
     Group, Step, Task, activity, hint, inherit, inherit_async, output, progress, progress_bytes,
-    result, skip, step, step_async, warning,
+    result, skip, skip_task, step, step_async, warning,
 };
 pub use self::diagnostic::{Diagnostic, Severity};
 pub use self::error::Error;

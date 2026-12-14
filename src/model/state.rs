@@ -1,5 +1,6 @@
 //! What is running.
 
+use std::iter;
 use std::time::Duration;
 
 use super::{Change, Failure, Feedback, GroupId, NodeId, Outcome, Progress};
@@ -187,6 +188,8 @@ pub(crate) struct Node {
     /// The output and hints of steps in it which were cancelled.
     pub(crate) cancelled_output: Vec<u8>,
     pub(crate) cancelled_hints: Vec<String>,
+    /// Why this task or build is skipped, if it said so while it was running.
+    skipped: Option<String>,
     /// Whether a step did something, rather than being skipped or only having
     /// steps which were.
     ran: bool,
@@ -222,6 +225,7 @@ impl Node {
             cancelled_in: None,
             cancelled_output: Vec::new(),
             cancelled_hints: Vec::new(),
+            skipped: None,
             ran: false,
             reasons: Vec::new(),
             failures: Vec::new(),
@@ -481,6 +485,13 @@ impl State {
                     }
                 }
             }
+            Change::TaskSkipped { node, reason } => {
+                let task = self.task_of(node);
+
+                if let Some(task) = task.and_then(|id| self.node_mut(id)) {
+                    task.skipped = Some(reason);
+                }
+            }
             Change::Ended { id, outcome, took } => {
                 self.end_node(id, outcome, took, now, &mut ended);
             }
@@ -590,6 +601,15 @@ impl State {
         }
     }
 
+    /// The innermost task or build which `node` is or is a step of.
+    fn task_of(&self, node: NodeId) -> Option<NodeId> {
+        let parent = |node: &&Node| self.node(node.parent?);
+
+        iter::successors(self.node(node), parent)
+            .find(|n| n.parent.is_none() || n.nested_in.is_some() || n.build_id == Some(n.id))
+            .map(|n| n.id)
+    }
+
     fn start_step(&mut self, id: NodeId, parent: NodeId, name: String, kind: Kind, now: Duration) {
         if self.node(id).is_some() {
             return;
@@ -690,6 +710,11 @@ impl State {
     ) -> Option<Ended> {
         let index = self.nodes.iter().position(|n| n.id == id)?;
         let mut node = self.nodes.remove(index);
+
+        let outcome = match (outcome, node.skipped.take()) {
+            (Outcome::Ok, Some(reason)) => Outcome::Skipped { reason },
+            (outcome, _) => outcome,
+        };
 
         let settled = node.settle(&outcome);
 
@@ -1124,6 +1149,69 @@ mod tests {
 
         let task = run.task(group, "without steps");
         assert!(!run.end_one(task, Outcome::Ok).node.only_skipped());
+    }
+
+    #[test]
+    fn a_task_is_skipped_from_within() {
+        let skip = |run: &mut Run, node: NodeId, reason: &str| {
+            let reason = reason.to_owned();
+            assert_eq!(run.apply(Change::TaskSkipped { node, reason }), []);
+        };
+
+        let mut run = Run::new();
+        let group = run.group("group", None);
+
+        let task = run.task(group, "from a step");
+        let outer = run.step(task, "outer");
+        let inner = run.step(outer, "inner");
+        skip(&mut run, task, "first");
+        skip(&mut run, inner, "not needed");
+        assert_eq!(run.end_one(inner, Outcome::Ok).outcome, Outcome::Ok);
+        assert_eq!(run.end_one(outer, Outcome::Ok).outcome, Outcome::Ok);
+        skip(&mut run, outer, "too late");
+        let ended = run.end_one(task, Outcome::Ok);
+        assert_eq!(ended.outcome, skipped());
+        assert_eq!(ended.group.tasks.skipped, 1);
+        assert_eq!(ended.group.tasks.ended(), 1);
+
+        for outcome in [Outcome::Failed(None), Outcome::Cancelled] {
+            let task = run.task(group, "ended otherwise");
+            skip(&mut run, task, "not needed");
+            assert_eq!(run.end_one(task, outcome.clone()).outcome, outcome);
+        }
+
+        let task = run.task(group, "another");
+        let step = run.step(task, "step");
+        let id = GroupId::next();
+        run.group_in(Some(step), id, String::from("inner"), None);
+        let nested = run.task(id, "nested");
+        let inner = run.step(nested, "step");
+        skip(&mut run, inner, "not needed");
+        assert_eq!(run.end_one(inner, Outcome::Ok).outcome, Outcome::Ok);
+        assert_eq!(run.end_one(nested, Outcome::Ok).outcome, skipped());
+        assert_eq!(run.state.group(id).unwrap().tasks.skipped, 1);
+        run.apply(Change::GroupEnded { id });
+        assert_eq!(run.end_one(step, Outcome::Ok).outcome, Outcome::Ok);
+        assert_eq!(run.end_one(task, Outcome::Ok).outcome, Outcome::Ok);
+
+        let watch = NodeId::next();
+        let name = String::from("serve");
+        let id = watch;
+        run.apply(Change::WatchStarted { id, group, name });
+
+        let build = NodeId::next();
+        run.apply(Change::BuildStarted {
+            id: build,
+            watch,
+            name: String::from("build"),
+            trigger: None,
+        });
+
+        let step = run.step(build, "step");
+        skip(&mut run, step, "not needed");
+        assert_eq!(run.end_one(step, Outcome::Ok).outcome, Outcome::Ok);
+        assert_eq!(run.end_one(build, Outcome::Ok).outcome, skipped());
+        assert_eq!(run.end_one(watch, Outcome::Ok).outcome, Outcome::Ok);
     }
 
     fn failure(messages: &[&str], hints: &[&str]) -> Failure {

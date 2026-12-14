@@ -100,7 +100,7 @@ fn main() -> ExitCode {
 
 fn deploy(service: Service) -> Result<(), Error> {
     if service.state == State::Frozen {
-        fanfare::skip("deploy", "frozen until 2027-01-04");
+        fanfare::skip_task("frozen until 2027-01-04");
         return Ok(());
     }
 

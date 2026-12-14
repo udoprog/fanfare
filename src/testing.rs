@@ -1659,7 +1659,8 @@ pub enum Outcome<'a> {
     Ok,
     /// It failed, see [`DescribedNode::error`] for why.
     Failed,
-    /// It was not run, for this reason.
+    /// It was not run, or [turned out to not be needed](crate::skip_task()), for
+    /// this reason.
     Skipped(&'a str),
     /// It was stopped before it was done.
     Cancelled,

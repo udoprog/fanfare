@@ -133,6 +133,10 @@ pub(crate) enum Change {
         /// Where it can be reached, which is added to what was told before.
         address: Option<String>,
     },
+    /// The innermost task or build which `node` is, or is a step of, turned out to
+    /// not be needed. It goes on, and is skipped if it ends with [`Outcome::Ok`].
+    /// Replaces the reason given before.
+    TaskSkipped { node: NodeId, reason: String },
     /// A task or step is over. Steps still running in it are cancelled, and groups
     /// are over as well.
     ///

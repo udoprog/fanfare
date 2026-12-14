@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use tracing_core::dispatcher::{self, DefaultGuard, Dispatch};
 
+use crate::diagnostic::Diagnostic;
 use crate::error::Error;
 use crate::host::Thread;
 use crate::line::format_bytes;
@@ -19,6 +20,7 @@ use crate::log::scoped_dispatch;
 use crate::model::{
     self, Change, Current, Entered, Feedback, GroupId, NodeId, Outcome, Progress, Unit,
 };
+use crate::output::Printable;
 use crate::parallel::Interrupt;
 use crate::report::{AnyError, Errors};
 use crate::watch::Watch;
@@ -739,6 +741,54 @@ impl Scope {
         }
     }
 
+    /// Print what the command was run for to stdout: a [`List`], a [`Table`] or a
+    /// [`Diff`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{List, Scope};
+    ///
+    /// fn services(scope: &Scope) {
+    ///     scope.print(List::new(["api", "web"]));
+    /// }
+    /// ```
+    ///
+    /// [`List`]: crate::List
+    /// [`Table`]: crate::Table
+    /// [`Diff`]: crate::Diff
+    pub fn print(&self, result: impl Printable) {
+        if let Some(current) = self.running() {
+            current.send(Change::Printed(result.seal().0));
+        }
+    }
+
+    /// Tell the user about a finding, as one in this task or step.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use fanfare::{Diagnostic, Group};
+    ///
+    /// let group = Group::start("check", 1);
+    ///
+    /// group.task("web").run(|scope| {
+    ///     scope.emit(Diagnostic::error("unknown key `tiemout`"));
+    ///     io::Result::Ok(())
+    /// })?;
+    /// # io::Result::Ok(())
+    /// ```
+    pub fn emit(&self, diagnostic: Diagnostic) {
+        if let Some(current) = self.running() {
+            current.send(Change::Diagnostic {
+                node: current.node(),
+                diagnostic,
+            });
+        }
+    }
+
     /// What is set once this is to stop, such as [by Ctrl-C].
     ///
     /// It is that of the parallel run this is in, or else that of the
@@ -789,6 +839,12 @@ impl Scope {
 
     fn node(&self) -> Option<NodeId> {
         self.0.as_ref().and_then(Current::node)
+    }
+
+    /// Who to tell, unless the task or step is over. This is for changes which
+    /// are not ignored for that by the one who is told.
+    fn running(&self) -> Option<&Current> {
+        self.0.as_ref().filter(|current| !current.is_over())
     }
 
     fn tell(&self, feedback: impl FnOnce() -> Feedback) {
@@ -1517,6 +1573,7 @@ mod tests {
     use super::*;
     use crate::model::Sink;
     use crate::model::record::{Described, Record};
+    use crate::output::{Diff, List, Printed, Table};
 
     #[derive(Default)]
     struct TestSink {
@@ -2034,6 +2091,18 @@ mod tests {
         scope.warning("warning").hint("hint");
         scope.hint("hint");
         scope.skip_task("not needed");
+        scope.print(List::new(["list"]));
+        scope.print(Table::new().column("table"));
+        scope.print(Diff::created("diff", "text"));
+        scope.emit(Diagnostic::error("diagnostic"));
+    }
+
+    fn printed() -> [Printed; 3] {
+        [
+            Printed::List(List::new(["list"])),
+            Printed::Table(Table::new().column("table")),
+            Printed::Diff(Diff::created("diff", "text")),
+        ]
     }
 
     #[test]
@@ -2054,6 +2123,11 @@ mod tests {
         });
 
         assert_eq!(described.outside, []);
+        assert_eq!(
+            described.printed,
+            [printed(), printed(), printed()].concat()
+        );
+        assert_eq!(described.diagnostics.len(), 3);
 
         for name in ["a", "b", "c"] {
             let mut nodes = described.nodes.iter();
@@ -2061,6 +2135,8 @@ mod tests {
             assert_eq!(ended.outcome, skipped("not needed"));
 
             let node = &ended.node;
+            let found = Diagnostic::error("diagnostic");
+            assert!(described.diagnostics.contains(&(Some(node.id), found)));
             assert_eq!(node.activity.as_deref(), Some("activity"));
             assert_eq!(node.progress.unwrap().unit, Unit::Bytes);
             assert_eq!(node.result.as_deref(), Some("result"));
@@ -2176,6 +2252,8 @@ mod tests {
         assert_eq!(outcomes(&described), expected);
         assert_eq!(described.groups.len(), 1);
         assert_eq!(described.outside, []);
+        assert_eq!(described.printed, []);
+        assert_eq!(described.diagnostics, []);
 
         for ended in &described.nodes {
             let node = &ended.node;

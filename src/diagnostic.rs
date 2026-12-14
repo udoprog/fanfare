@@ -2,8 +2,7 @@
 
 use std::fmt;
 
-use crate::describe::text;
-use crate::model::{Change, Current};
+use crate::describe::{Scope, text};
 
 /// How bad a [`Diagnostic`] is.
 ///
@@ -215,31 +214,24 @@ impl Diagnostic {
 
     /// Tell the user about it, as a finding in the current task or step.
     ///
-    /// Call it in [`Task::run`](crate::Task::run) for a task which is started by
-    /// hand.
+    /// Use [`Scope::emit`](crate::Scope::emit) to say which task or step it is
+    /// about, such as for a task which is started by hand.
     ///
     /// # Examples
     ///
     /// ```
     /// use std::io;
     ///
-    /// use fanfare::{Diagnostic, Group};
+    /// use fanfare::Diagnostic;
     ///
-    /// let group = Group::start("check", 1);
-    ///
-    /// group.task("web").run(|_| {
+    /// fanfare::step("checking", || {
     ///     Diagnostic::error("unknown key `tiemout`").emit();
     ///     io::Result::Ok(())
     /// })?;
     /// # io::Result::Ok(())
     /// ```
     pub fn emit(self) {
-        if let Some(current) = Current::get() {
-            current.send(Change::Diagnostic {
-                node: current.node(),
-                diagnostic: self,
-            });
-        }
+        Scope::current().emit(self);
     }
 
     /// Where it is, such as `web.toml:14:1`. A line means nothing without a file,

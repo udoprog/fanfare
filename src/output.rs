@@ -10,8 +10,8 @@ use std::ops::Range;
 
 use similar::{Algorithm, DiffTag};
 
+use crate::describe::Scope;
 use crate::line::{Line, Role, format_bytes};
-use crate::model::{Change, Current};
 
 /// How many lines around a change are part of a diff.
 const CONTEXT: usize = 3;
@@ -44,13 +44,52 @@ impl Printed {
             (Printed::Diff(diff), None) => diff.patch(),
         }
     }
+}
 
-    fn send(self) {
-        if let Some(current) = Current::get() {
-            current.send(Change::Printed(self));
-        }
+pub(crate) mod sealed {
+    use super::Printed;
+
+    /// Keeps [`Printed`] to fanfare.
+    pub struct Sealed(pub(crate) Printed);
+
+    pub trait Seal {
+        fn seal(self) -> Sealed;
     }
 }
+
+/// What can be printed with [`Scope::print`]: a [`List`], a [`Table`] or a
+/// [`Diff`].
+///
+/// It can't be implemented outside of fanfare.
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::{Printable, Scope};
+///
+/// fn print_all(scope: &Scope, results: impl IntoIterator<Item: Printable>) {
+///     for result in results {
+///         scope.print(result);
+///     }
+/// }
+/// ```
+pub trait Printable: sealed::Seal {}
+
+macro_rules! printable {
+    ($($ty:ident),*) => {
+        $(
+            impl sealed::Seal for $ty {
+                fn seal(self) -> sealed::Sealed {
+                    sealed::Sealed(Printed::$ty(self))
+                }
+            }
+
+            impl Printable for $ty {}
+        )*
+    };
+}
+
+printable!(List, Table, Diff);
 
 /// A list which is what the command was run for, such as the files it found.
 ///
@@ -94,7 +133,7 @@ impl List {
     /// fanfare::List::new(["api", "web"]).print();
     /// ```
     pub fn print(self) {
-        Printed::List(self).send();
+        Scope::current().print(self);
     }
 
     pub(crate) fn items(&self) -> &[String] {
@@ -208,7 +247,7 @@ impl Table {
     /// table.print();
     /// ```
     pub fn print(self) {
-        Printed::Table(self).send();
+        Scope::current().print(self);
     }
 
     pub(crate) fn headings(&self) -> impl Iterator<Item = &str> {
@@ -459,7 +498,7 @@ impl Diff {
     /// fanfare::Diff::created("worker.toml", "replicas = 1\n").print();
     /// ```
     pub fn print(self) {
-        Printed::Diff(self).send();
+        Scope::current().print(self);
     }
 
     pub(crate) fn path(&self) -> &str {
@@ -760,7 +799,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::model::Sink;
+    use crate::model::{Change, Current, Sink};
     use crate::settings::Accent;
 
     fn render(printed: &Printed, columns: Option<usize>, accent: Option<Accent>) -> String {

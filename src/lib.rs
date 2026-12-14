@@ -236,7 +236,7 @@ pub use self::describe::{
 pub use self::diagnostic::{Diagnostic, Severity};
 pub use self::error::Error;
 pub use self::log::LogLayer;
-pub use self::output::{Cell, Diff, List, Table};
+pub use self::output::{Cell, Diff, List, Printable, Table};
 pub use self::parallel::{Interrupt, Outcome, Outcomes, Parallel};
 pub use self::prompt::{Confirm, Input, Secret, interactive, interactive_async};
 pub use self::report::{AnyError, Errors, Report};

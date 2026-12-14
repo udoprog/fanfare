@@ -5,16 +5,29 @@ use std::io;
 use tracing_core::dispatcher::SetGlobalDefaultError;
 use tracing_log::log_tracer::SetLoggerError;
 
-/// An error raised by fanfare.
+/// An error raised by fanfare, such as by [`Outcomes::into_result`] when some of
+/// the tasks failed.
+///
+/// The user was already told why they did, so an [`App`] which ends with this
+/// doesn't show it again.
+///
+/// [`App`]: crate::App
+/// [`Outcomes::into_result`]: crate::Outcomes::into_result
 ///
 /// # Examples
 ///
 /// ```
-/// fn run() -> Result<(), fanfare::Error> {
-///     Ok(())
+/// use std::fs;
+///
+/// use fanfare::Parallel;
+///
+/// fn read(paths: &[&str]) -> Result<Vec<String>, fanfare::Error> {
+///     Parallel::new("read")
+///         .run(paths.iter().map(|path| (path, path)), fs::read_to_string)
+///         .into_result()
 /// }
 ///
-/// # run().unwrap();
+/// assert_eq!(read(&["not/there"]).unwrap_err().to_string(), "`not/there` failed");
 /// ```
 #[derive(because::Error)]
 pub struct Error {

@@ -283,8 +283,9 @@ where
 /// Tasks which belong together, such as a command and everything it is run for.
 ///
 /// This is for applications which start and end tasks by hand, such as with a
-/// scheduler of their own. The group is over once this is dropped, which cancels
-/// the tasks still running in it.
+/// scheduler of their own. Use [`Parallel`](crate::Parallel) for any other. The
+/// group is over once this is dropped, which cancels the tasks still running in
+/// it.
 ///
 /// # Examples
 ///

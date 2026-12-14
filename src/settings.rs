@@ -102,15 +102,19 @@ impl ColorChoice {
 /// | stderr is not a terminal | plain |
 /// | otherwise | live |
 ///
-/// How much is shown is only decided by flags:
+/// How much is shown is only decided by flags. `--trace` and `--debug` also show
+/// what `--verbose` does:
 ///
-/// | When | Level |
+/// | When | Shown |
 /// |---|---|
-/// | `--trace` | trace |
-/// | `--debug` | debug |
-/// | `--verbose` | verbose |
-/// | `--quiet` | quiet |
-/// | otherwise | normal |
+/// | `--trace` | debug and trace logs of the application |
+/// | `--debug` | debug logs of the application |
+/// | `--verbose` | every step, and what programs print even if they succeed |
+/// | `--quiet` | only what is wrong, and results |
+/// | otherwise | what is worth knowing |
+///
+/// `RUST_LOG` wins over these for the logs it is about, see
+/// [`App`](crate::App#logs).
 ///
 /// # Examples
 ///
@@ -155,10 +159,10 @@ pub struct Flags {
     /// Only print lines which stay, without redrawing what is running.
     #[cfg_attr(feature = "clap", arg(long, global = true))]
     pub plain: bool,
-    /// Show less.
+    /// Only show what is wrong, and results.
     #[cfg_attr(feature = "clap", arg(long, short, global = true))]
     pub quiet: bool,
-    /// Show more.
+    /// Show every step, and what programs print.
     #[cfg_attr(feature = "clap", arg(long, short, global = true))]
     pub verbose: bool,
     /// Show debug logs.

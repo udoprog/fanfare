@@ -6,5 +6,216 @@
 [<img alt="build status" src="https://img.shields.io/github/actions/workflow/status/udoprog/fanfare/ci.yml?branch=main&style=for-the-badge" height="20">](https://github.com/udoprog/fanfare/actions?query=branch%3Amain)
 [<img alt="manual" src="https://img.shields.io/badge/manual-fanfare-b01e4f?style=for-the-badge&logo=mdbook&logoColor=white" height="20">](https://udoprog.github.io/fanfare/#/manual/)
 
-An opinionated framework for command-line applications that show what they
-are doing.
+**fanfare** is an opinionated framework for command-line applications. You
+describe what your program is doing: the tasks it runs, the steps they take,
+how far along they are and how they ended. Fanfare takes care of how that
+looks, from live progress in a terminal to plain lines in CI.
+
+Logs from `tracing` and `log`, warnings, errors and hints all become part of
+the same output, including those from your dependencies. Every application
+built with fanfare shares the same look and feel, and it gets better as the
+library does.
+
+**[Read the manual][manual]** for every concept in full, or look at the
+[examples].
+
+<br>
+
+## Getting started
+
+```sh
+cargo add fanfare
+```
+
+This is a whole application, called `ship`:
+
+```rust
+use std::process::ExitCode;
+use std::time::Duration;
+use std::{io, thread};
+
+use fanfare::{App, List, Parallel};
+
+fn deploy(service: &str) -> io::Result<()> {
+    fanfare::step("uploading", || {
+        for layer in 1..=5 {
+            fanfare::progress(layer, 5);
+            // This stands in for the work.
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        fanfare::result("5 layers");
+        io::Result::Ok(())
+    })?;
+
+    if service == "docs" {
+        fanfare::skip("migrating", "no database");
+    }
+
+    tracing::warn!(days = 6, "certificate expires soon");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    App::new("ship").run(|| {
+        let services = ["api", "docs"];
+
+        Parallel::new("deploy")
+            .run(services.map(|name| (name, name)), deploy)
+            .into_result()?;
+
+        List::new(services.map(|name| format!("https://{name}.example.com"))).print();
+        Ok::<_, fanfare::Error>(())
+    })
+}
+```
+
+In a terminal what runs is redrawn in place until it is done. Anywhere else,
+such as in CI, it prints lines like these:
+
+```text
+✓   0.2s api  uploading · 5 layers
+✓   0.2s docs uploading · 5 layers
+!   warn api  certificate expires soon  days=6
+○        docs migrating · skipped: no database
+✓   0.2s api  deploy 1/2
+!   warn docs certificate expires soon  days=6
+✓   0.2s docs deploy 2/2
+https://api.example.com
+https://docs.example.com
+```
+
+The last two are what the command was run for. They go to stdout, and
+everything else to stderr.
+
+<br>
+
+## Concepts
+
+* A **step** is a part of the work, and can have steps of its own. [`step()`]
+  runs a closure as one and [`step_async()`] a future. It fails if that returns
+  an error. A program which does one thing needs nothing else.
+* A **task** succeeds or fails by itself, and a **group** is a command and the
+  tasks it is made of. [`Parallel`] runs a task for each of many items. An
+  application with a scheduler of its own starts and ends them by hand with
+  [`Group`], and a command which keeps running, such as a server, is a
+  [`Watch`].
+* **Feedback** is about the step or task which is running, wherever in your code
+  it is given: [`activity()`], [`progress()`], [`output()`], [`warning()`],
+  [`hint()`] and more. Use [`inherit()`] to bring that along to a thread of your
+  own, and [`inherit_async()`] to a future you spawn.
+* An **outcome** is how a step or task ended: ok, failed, skipped with a reason
+  (see [`skip()`]), or cancelled. [`result()`] adds what came out of it in a few
+  words.
+* A **result** is what the command was run for, and goes to stdout: a [`List`],
+  a [`Table`] or a [`Diff`].
+* A **diagnostic** is a finding about something the user can fix, such as that
+  of a linter. See [`Diagnostic`].
+
+[`App`] ties it all together. It takes in logs, handles Ctrl-C, shows the error
+the program ends with and picks the [exit code][`App`]. Any type of error will
+do, and [`Errors`] is where you add hints and exit codes to yours.
+
+No async runtime is needed, and any will do.
+
+<br>
+
+## Settings
+
+An application picks its name and an [`Accent`] colour. The rest is up to the
+person running it, through [`Flags`] and the environment:
+
+| Flag | Variable | What it does |
+|---|---|---|
+| `--color <WHEN>` | `SHIP_COLOR` | Use colour: `auto`, `always` or `never`. |
+| `--plain` | `SHIP_PLAIN` | Don't redraw anything, as outside of a terminal. |
+| `--quiet`, `--verbose`, `--debug`, `--trace` | | Show less or more. |
+| | `RUST_LOG` | Which logs to show, such as `debug,hyper=off`. |
+
+`SHIP` is the name of the application. For colour the first of these which is
+there decides:
+
+1. The flag.
+2. The variable of the application.
+3. `NO_COLOR`.
+4. `CLICOLOR_FORCE` or `FORCE_COLOR`.
+5. Whether it is written to a terminal, other than one with `TERM=dumb`.
+
+`RUST_LOG` wins over the flags for the logs it is about. The details are in
+[`Flags`].
+
+<br>
+
+## Testing
+
+Tests ask for what was described, and not for how it looks. [`testing::record`]
+runs something and returns that:
+
+```rust
+use std::io;
+
+use fanfare::testing::{self, Outcome};
+
+fn publish(is_public: bool) -> io::Result<()> {
+    fanfare::step("publishing", || {
+        if !is_public {
+            fanfare::skip("uploading", "not public");
+        }
+
+        Ok(())
+    })
+}
+
+let (result, described) = testing::record(|| publish(false));
+assert!(result.is_ok());
+
+let step = described.task("publishing").step("uploading");
+assert_eq!(step.outcome(), Outcome::Skipped("not public"));
+```
+
+<br>
+
+## Features
+
+* `clap`: makes [`Flags`] a set of arguments which can be flattened into those of
+  an application which uses [clap]. Without it, set the fields yourself.
+
+<br>
+
+## What to rely on
+
+Semantic versioning covers the API, and not the look. Any release can change
+what is shown in a terminal or written to stderr, so don't parse that, and don't
+compare it in tests.
+
+A program which reads the output of another should read its stdout. When that
+isn't a terminal a [`List`] is one item on each line, a [`Diff`] is a patch which
+`git apply` takes, and nothing is cut off to make it fit. A [`Table`] is still
+laid out for people. There is no colour in any of it, unless that was asked for.
+
+[`Accent`]: https://docs.rs/fanfare/latest/fanfare/enum.Accent.html
+[`activity()`]: https://docs.rs/fanfare/latest/fanfare/fn.activity.html
+[`App`]: https://docs.rs/fanfare/latest/fanfare/struct.App.html
+[`Diagnostic`]: https://docs.rs/fanfare/latest/fanfare/struct.Diagnostic.html
+[`Diff`]: https://docs.rs/fanfare/latest/fanfare/struct.Diff.html
+[`Errors`]: https://docs.rs/fanfare/latest/fanfare/struct.Errors.html
+[`Flags`]: https://docs.rs/fanfare/latest/fanfare/struct.Flags.html
+[`Group`]: https://docs.rs/fanfare/latest/fanfare/struct.Group.html
+[`hint()`]: https://docs.rs/fanfare/latest/fanfare/fn.hint.html
+[`inherit()`]: https://docs.rs/fanfare/latest/fanfare/fn.inherit.html
+[`inherit_async()`]: https://docs.rs/fanfare/latest/fanfare/fn.inherit_async.html
+[`List`]: https://docs.rs/fanfare/latest/fanfare/struct.List.html
+[`output()`]: https://docs.rs/fanfare/latest/fanfare/fn.output.html
+[`Parallel`]: https://docs.rs/fanfare/latest/fanfare/struct.Parallel.html
+[`progress()`]: https://docs.rs/fanfare/latest/fanfare/fn.progress.html
+[`result()`]: https://docs.rs/fanfare/latest/fanfare/fn.result.html
+[`skip()`]: https://docs.rs/fanfare/latest/fanfare/fn.skip.html
+[`step()`]: https://docs.rs/fanfare/latest/fanfare/fn.step.html
+[`step_async()`]: https://docs.rs/fanfare/latest/fanfare/fn.step_async.html
+[`Table`]: https://docs.rs/fanfare/latest/fanfare/struct.Table.html
+[`testing::record`]: https://docs.rs/fanfare/latest/fanfare/testing/fn.record.html
+[`warning()`]: https://docs.rs/fanfare/latest/fanfare/fn.warning.html
+[`Watch`]: https://docs.rs/fanfare/latest/fanfare/struct.Watch.html
+[clap]: https://docs.rs/clap
+[examples]: https://github.com/udoprog/fanfare/tree/main/examples
+[manual]: https://udoprog.github.io/fanfare/#/manual/

@@ -444,7 +444,8 @@ impl AppBuilder {
     ///
     /// This is to be called once, from `main`. It looks at the terminal and the
     /// environment, and from here on takes in what is logged, the message of a
-    /// panic, and Ctrl-C.
+    /// panic, and Ctrl-C. Nothing else in fanfare installs something for the whole
+    /// process.
     ///
     /// # Examples
     ///

@@ -16,15 +16,18 @@ use std::io;
 /// ```
 /// use std::fs;
 ///
-/// use fanfare::Parallel;
+/// use fanfare::testing::Recorder;
+/// use fanfare::{Error, Scope};
 ///
-/// fn read(paths: &[&str]) -> Result<Vec<String>, fanfare::Error> {
-///     Parallel::new("read")
+/// fn read(scope: &Scope, paths: &[&str]) -> Result<Vec<String>, Error> {
+///     scope
+///         .parallel("read")
 ///         .run(paths.iter().map(|path| (path, path)), |_, path| fs::read_to_string(path))
 ///         .into_result()
 /// }
 ///
-/// assert_eq!(read(&["not/there"]).unwrap_err().to_string(), "`not/there` failed");
+/// let error = read(&Recorder::new(), &["not/there"]).unwrap_err();
+/// assert_eq!(error.to_string(), "`not/there` failed");
 /// ```
 #[derive(because::Error)]
 pub struct Error {

@@ -68,7 +68,7 @@ use std::io;
 use std::process::ExitCode;
 
 use clap::Parser;
-use fanfare::{Accent, App, Flags};
+use fanfare::{Accent, App, Flags, Scope};
 
 /// Deploy a service.
 #[derive(Parser)]
@@ -81,11 +81,17 @@ struct Args {
 fn main() -> ExitCode {
     let args = Args::parse();
 
-    App::builder("ship")
+    let app = App::builder("ship")
         .accent(Accent::Magenta)
         .flags(args.flags)
-        .start()
-        .run(|_| fanfare::step(format!("deploy {}", args.service), || io::Result::Ok(())))
+        .start();
+
+    app.run(|scope| scope.step(format!("deploy {}", args.service)).run(deploy))
+}
+
+fn deploy(scope: &Scope) -> io::Result<()> {
+    scope.result("revision 42");
+    Ok(())
 }
 ```
 

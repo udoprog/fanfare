@@ -1,7 +1,7 @@
 # Errors
 
-A step or task fails with the error its closure returns, and the same error is
-then returned to you. Any type will do: your own, `io::Error`, `Box<dyn Error>`, or
+A step or task fails with the error its `run` is given, and the same error is then
+returned to you. Any type will do: your own, `io::Error`, `Box<dyn Error>`, or
 that of `anyhow`.
 
 An error is taken apart into what went wrong, why, and what the user can do about
@@ -33,9 +33,10 @@ Any library for errors will do. With `anyhow`:
 use std::fs;
 
 use anyhow::{Context, Result};
+use fanfare::Scope;
 
-fn read_port(path: &str) -> Result<u16> {
-    fanfare::step("reading settings", || {
+fn read_port(scope: &Scope, path: &str) -> Result<u16> {
+    scope.step("reading settings").run(|_| {
         let port = fs::read_to_string(path).with_context(|| format!("cannot read `{path}`"))?;
         port.trim().parse::<u16>().context("the port is not a number")
     })
@@ -68,9 +69,7 @@ fn errors() -> Errors {
 fn main() -> ExitCode {
     let app = App::builder("ship").errors(errors()).start();
 
-    app.run(|_| {
-        fanfare::step("cleaning", || io::Result::Ok(()))
-    })
+    app.run(|scope| scope.step("cleaning").run(|_| io::Result::Ok(())))
 }
 ```
 
@@ -121,7 +120,7 @@ fn run(program: &str) -> Result<(), Error> {
 ```
 
 If what to do is only known where the error happens, call
-[`fanfare::hint`](feedback.md#warnings-and-hints) there instead.
+[`Scope::hint`](feedback.md#warnings-and-hints) there instead.
 
 ### Context of anyhow
 

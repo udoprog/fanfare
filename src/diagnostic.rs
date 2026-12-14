@@ -11,9 +11,10 @@ use crate::describe::{Scope, text};
 /// ```
 /// use fanfare::{Diagnostic, Severity};
 ///
-/// let strict = true;
-/// let severity = if strict { Severity::Error } else { Severity::Warning };
-/// Diagnostic::new(severity, "image has no digest").emit();
+/// fn unpinned(strict: bool) -> Diagnostic {
+///     let severity = if strict { Severity::Error } else { Severity::Warning };
+///     Diagnostic::new(severity, "image has no digest")
+/// }
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -27,34 +28,30 @@ pub enum Severity {
 /// A finding about something the user can fix, such as what a linter has to say
 /// about a file.
 ///
-/// It is about the current task, if there is one. How many errors and warnings
-/// were found is told at the end.
+/// [`Scope::emit`] tells the user about it. How many errors and warnings were found
+/// is told at the end.
 ///
 /// A finding is not a failure of what found it: a task which finds an error has
 /// done its job, and still ends the way the application says. If there was an
 /// error the run is shown as one which didn't go well, but its exit code is up
 /// to the application, which has to return an error of its own for it. Use
-/// [`warning()`](crate::warning()) for what isn't about something to fix.
+/// [`Scope::warning`] for what isn't about something to fix.
 ///
 /// # Examples
 ///
 /// ```
-/// use std::io;
+/// use fanfare::{Diagnostic, Scope};
 ///
-/// use fanfare::Diagnostic;
-///
-/// fanfare::step("checking", || {
-///     Diagnostic::error("unknown key `tiemout`")
+/// fn check(scope: &Scope) {
+///     let diagnostic = Diagnostic::error("unknown key `tiemout`")
 ///         .rule("unknown-key")
 ///         .file("services/web.toml")
 ///         .line(14)
 ///         .column(1)
-///         .hint("did you mean `timeout`?")
-///         .emit();
+///         .hint("did you mean `timeout`?");
 ///
-///     io::Result::Ok(())
-/// })?;
-/// # Ok::<_, io::Error>(())
+///     scope.emit(diagnostic);
+/// }
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use = "a diagnostic is only shown once it is emitted"]
@@ -77,7 +74,7 @@ impl Diagnostic {
     /// ```
     /// use fanfare::{Diagnostic, Severity};
     ///
-    /// Diagnostic::new(Severity::Warning, "image has no digest").emit();
+    /// let diagnostic = Diagnostic::new(Severity::Warning, "image has no digest");
     /// ```
     pub fn new(severity: Severity, message: impl fmt::Display) -> Self {
         Self {
@@ -97,7 +94,7 @@ impl Diagnostic {
     /// # Examples
     ///
     /// ```
-    /// fanfare::Diagnostic::error("unknown key `tiemout`").emit();
+    /// let diagnostic = fanfare::Diagnostic::error("unknown key `tiemout`");
     /// ```
     pub fn error(message: impl fmt::Display) -> Self {
         Self::new(Severity::Error, message)
@@ -108,7 +105,7 @@ impl Diagnostic {
     /// # Examples
     ///
     /// ```
-    /// fanfare::Diagnostic::warning("image has no digest").emit();
+    /// let diagnostic = fanfare::Diagnostic::warning("image has no digest");
     /// ```
     pub fn warning(message: impl fmt::Display) -> Self {
         Self::new(Severity::Warning, message)
@@ -122,7 +119,7 @@ impl Diagnostic {
     /// ```
     /// use fanfare::Diagnostic;
     ///
-    /// Diagnostic::warning("image has no digest").rule("unpinned-image").emit();
+    /// let diagnostic = Diagnostic::warning("image has no digest").rule("unpinned-image");
     /// ```
     pub fn rule(mut self, rule: impl fmt::Display) -> Self {
         self.rule = Some(text(rule));
@@ -139,7 +136,7 @@ impl Diagnostic {
     /// use fanfare::Diagnostic;
     ///
     /// let path = Path::new("services/api.toml");
-    /// Diagnostic::warning("image has no digest").file(path.display()).emit();
+    /// let diagnostic = Diagnostic::warning("image has no digest").file(path.display());
     /// ```
     pub fn file(mut self, file: impl fmt::Display) -> Self {
         self.file = Some(text(file));
@@ -154,7 +151,7 @@ impl Diagnostic {
     /// ```
     /// use fanfare::Diagnostic;
     ///
-    /// Diagnostic::warning("image has no digest").file("api.toml").line(3).emit();
+    /// let diagnostic = Diagnostic::warning("image has no digest").file("api.toml").line(3);
     /// ```
     pub fn line(mut self, line: impl Into<Option<usize>>) -> Self {
         self.line = line.into();
@@ -169,11 +166,10 @@ impl Diagnostic {
     /// ```
     /// use fanfare::Diagnostic;
     ///
-    /// Diagnostic::warning("image has no digest")
+    /// let diagnostic = Diagnostic::warning("image has no digest")
     ///     .file("api.toml")
     ///     .line(3)
-    ///     .column(12)
-    ///     .emit();
+    ///     .column(12);
     /// ```
     pub fn column(mut self, column: impl Into<Option<usize>>) -> Self {
         self.column = column.into();
@@ -187,9 +183,8 @@ impl Diagnostic {
     /// ```
     /// use fanfare::Diagnostic;
     ///
-    /// Diagnostic::warning("image has no digest")
-    ///     .note("`latest` has changed 4 times in the last week")
-    ///     .emit();
+    /// let diagnostic = Diagnostic::warning("image has no digest")
+    ///     .note("`latest` has changed 4 times in the last week");
     /// ```
     pub fn note(mut self, note: impl fmt::Display) -> Self {
         self.notes.push(text(note));
@@ -203,9 +198,8 @@ impl Diagnostic {
     /// ```
     /// use fanfare::Diagnostic;
     ///
-    /// Diagnostic::error("unknown key `tiemout`")
-    ///     .hint("did you mean `timeout`?")
-    ///     .emit();
+    /// let diagnostic = Diagnostic::error("unknown key `tiemout`")
+    ///     .hint("did you mean `timeout`?");
     /// ```
     pub fn hint(mut self, hint: impl fmt::Display) -> Self {
         self.hints.push(text(hint));

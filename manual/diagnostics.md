@@ -4,21 +4,21 @@ A diagnostic is a finding about something the user can fix, such as what a linte
 has to say about a file:
 
 ```rust
-use fanfare::Diagnostic;
+use fanfare::{Diagnostic, Scope};
 
-fn check(path: &str, manifest: &str) -> bool {
+fn check(scope: &Scope, path: &str, manifest: &str) -> bool {
     let mut is_fine = true;
 
     for (number, line) in (1..).zip(manifest.lines()) {
         if line.starts_with("tiemout") {
-            Diagnostic::error("unknown key `tiemout`")
+            let diagnostic = Diagnostic::error("unknown key `tiemout`")
                 .rule("unknown-key")
                 .file(path)
                 .line(number)
                 .column(1)
-                .hint("did you mean `timeout`?")
-                .emit();
+                .hint("did you mean `timeout`?");
 
+            scope.emit(diagnostic);
             is_fine = false;
         }
     }
@@ -61,17 +61,18 @@ because of what it found. Return the one you want:
 use std::process::ExitCode;
 use std::{fs, io};
 
-use fanfare::{App, Diagnostic};
+use fanfare::{App, Diagnostic, Scope};
 
 fn main() -> ExitCode {
-    App::builder("ship").start().run(|_| fanfare::step("check", check))
+    let app = App::builder("ship").start();
+    app.run(|scope| scope.step("check").run(check))
 }
 
-fn check() -> io::Result<ExitCode> {
+fn check(scope: &Scope) -> io::Result<ExitCode> {
     let manifest = fs::read_to_string("ship.toml")?;
 
     if !manifest.contains("image") {
-        Diagnostic::error("there is no image").file("ship.toml").emit();
+        scope.emit(Diagnostic::error("there is no image").file("ship.toml"));
         return Ok(ExitCode::FAILURE);
     }
 

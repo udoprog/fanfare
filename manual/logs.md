@@ -1,14 +1,17 @@
 # Logs
 
 `App` takes in what is logged through [`tracing`] and [`log`], by your application
-and by its dependencies. It is shown together with everything else, as a part of
-the task it happened in. There is nothing to set up:
+and by its dependencies. It is shown together with everything else, and there is
+nothing to set up. To have it shown as a part of a task, enter the span of its scope:
 
 ```rust
 use std::io;
 
-fn pull(layers: usize) -> io::Result<()> {
-    fanfare::step("pulling", || {
+use fanfare::Scope;
+
+fn pull(scope: &Scope, layers: usize) -> io::Result<()> {
+    scope.step("pulling").run(|scope| {
+        let _logs = scope.span().entered();
         tracing::info!(count = layers, "using cached layers");
         Ok(())
     })
@@ -54,8 +57,9 @@ effect, and `--debug` and `--trace` are the same as `--verbose`.
 
 ## Which task it is from
 
-An event doesn't say which task or step it is from, only which `tracing` span it
-happened in. Every scope has one to enter, on any thread:
+An event can't say which task or step it is from, only which `tracing` span it
+happened in. That is what the span of a scope is for. Nothing enters it for you, so
+each function which logs, or calls a dependency which does, enters it itself:
 
 ```rust
 use fanfare::Scope;
@@ -75,13 +79,18 @@ async fn fetch() {
 }
 ```
 
-If there are several, the innermost one counts. The span itself is never shown.
+An event which happens in none of them is shown outside of any task.
+
+* If there are several, the innermost one counts. The span itself is never shown.
+* A thread is in no span when it starts, so enter it there again.
+* Don't hold on to what `entered` returns across an `.await`. Use `instrument` for a
+  future, as above.
 
 ## Log or describe?
 
 Logs are for somebody who looks into a problem. What everybody should see is better
 [described](feedback.md), as it then has a place in the output: use a step rather
-than `info!("uploading")`, and `fanfare::warning` for what the user should do
+than `info!("uploading")`, and `Scope::warning` for what the user should do
 something about.
 
 ## What is shown
@@ -139,10 +148,11 @@ warning.
 
 ## A subscriber of your own
 
-If a `tracing` subscriber or a logger was installed before the `App` is started,
-it stays. Add a [`LogLayer`] to your subscriber and give it to the `App` to still have
-events shown with the rest. The flags and `RUST_LOG` then have no say in what is
-logged, so add a filter too, as the layer has none:
+If a `tracing` subscriber or a logger was installed before the `App` is started, it
+stays, and its events aren't shown with the rest. To have them shown, add a
+[`LogLayer`] to your subscriber and give the same one to [`AppBuilder::logs`]. The
+flags and `RUST_LOG` then have no say in what is logged, so add a filter too, as the
+layer has none:
 
 ```rust
 use fanfare::{App, LogLayer};
@@ -170,4 +180,5 @@ from. Their target is `fanfare::scope` and their level `error`.
 
 [`log`]: https://docs.rs/log
 [`tracing`]: https://docs.rs/tracing
+[`AppBuilder::logs`]: https://docs.rs/fanfare/latest/fanfare/struct.AppBuilder.html#method.logs
 [`LogLayer`]: https://docs.rs/fanfare/latest/fanfare/struct.LogLayer.html

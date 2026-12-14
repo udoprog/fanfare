@@ -1,29 +1,30 @@
 # Feedback
 
-Feedback is what a task or step has to say while it runs. It is given with plain
-functions, which are about whatever is [running where they are
-called](tasks.md#where-a-step-belongs):
+Feedback is what a task or step has to say while it runs. It is given to its
+[scope](getting-started.md#handles):
 
 ```rust
 use std::{fs, io};
 
-fn pack(files: &[&str]) -> io::Result<()> {
-    fanfare::step("packing", || {
+use fanfare::Scope;
+
+fn pack(scope: &Scope, files: &[&str]) -> io::Result<()> {
+    scope.step("packing").run(|scope| {
         let mut size = 0;
 
         for (n, name) in files.iter().enumerate() {
-            fanfare::progress(n, files.len());
-            fanfare::activity(name);
+            scope.progress(n, files.len());
+            scope.activity(name);
             size += fs::copy(name, format!("dist/{name}"))?;
         }
 
-        fanfare::result(fanfare::bytes(size));
+        scope.result(fanfare::bytes(size));
         Ok(())
     })
 }
 ```
 
-| Function | Says | Is kept |
+| Method | Says | Is kept |
 |---|---|---|
 | `activity` | what it is on right now | no |
 | `progress`, `progress_bytes` | how far it has come | no |
@@ -65,9 +66,13 @@ A warning is shown right away. If there is something the user can do about it, s
 so with a hint of its own:
 
 ```rust
-fn check_login(token: Option<&str>) {
+use fanfare::Scope;
+
+fn check_login(scope: &Scope, token: Option<&str>) {
     if token.is_none() {
-        fanfare::warning("not logged in").hint("run `ship login` first");
+        scope
+            .warning("not logged in")
+            .hint("run `ship login` first");
     }
 }
 ```
@@ -77,7 +82,7 @@ fn check_login(token: Option<&str>) {
 Hint: run `ship logs web` to see why
 ```
 
-`fanfare::hint` is about the task or step as a whole, and is shown once that is
+`Scope::hint` is about the task or step as a whole, and is shown once that is
 over. It fits when you know right there what to do about a failure. For hints
 about a type of error, wherever it happens, see [Errors](errors.md#hints).
 
@@ -93,13 +98,15 @@ fanfare doesn't run programs. Capture what one prints, and pass it on:
 use std::io;
 use std::process::Command;
 
-fn cargo_build(package: &str) -> io::Result<()> {
-    fanfare::step("cargo build", || {
+use fanfare::Scope;
+
+fn cargo_build(scope: &Scope, package: &str) -> io::Result<()> {
+    scope.step("cargo build").run(|scope| {
         let output = Command::new("cargo")
             .args(["build", "--package", package])
             .output()?;
 
-        fanfare::output(&output.stderr);
+        scope.output(&output.stderr);
 
         if !output.status.success() {
             return Err(io::Error::other(format!("`cargo build`: {}", output.status)));
@@ -128,11 +135,11 @@ Hint: run `ship build api` to build it on its own
 
 * With `--verbose` it is shown either way. If nothing else is running, that is as
   it arrives, so pass it on line by line rather than all at the end. The docs of
-  [`output`] have an example.
+  [`Scope::output`] have an example.
 * Most programs leave out colours when they are captured. Many have a flag to
   force them.
 * Don't let a program write to the terminal itself, or it ends up in the middle of
   what is drawn. If it has to, such as an editor, use
   [`interactive`](questions.md#programs-which-need-the-terminal).
 
-[`output`]: https://docs.rs/fanfare/latest/fanfare/fn.output.html
+[`Scope::output`]: https://docs.rs/fanfare/latest/fanfare/struct.Scope.html#method.output

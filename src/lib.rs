@@ -32,39 +32,47 @@
 //! use std::time::Duration;
 //! use std::{io, thread};
 //!
-//! use fanfare::{App, List, Parallel};
+//! use fanfare::{App, Error, List, Scope};
 //!
-//! fn deploy(service: &str) -> io::Result<()> {
-//!     fanfare::step("uploading", || {
-//!         for layer in 1..=5 {
-//!             fanfare::progress(layer, 5);
-//!             // This stands in for the work.
-//!             thread::sleep(Duration::from_millis(50));
-//!         }
+//! fn main() -> ExitCode {
+//!     App::builder("ship").start().run(deploy_all)
+//! }
 //!
-//!         fanfare::result("5 layers");
-//!         io::Result::Ok(())
-//!     })?;
+//! fn deploy_all(scope: &Scope) -> Result<(), Error> {
+//!     let services = ["api", "docs"];
+//!
+//!     scope
+//!         .parallel("deploy")
+//!         .run(services.map(|name| (name, name)), deploy)
+//!         .into_result()?;
+//!
+//!     scope.print(List::new(services.map(|name| format!("https://{name}.example.com"))));
+//!     Ok(())
+//! }
+//!
+//! fn deploy(scope: &Scope, service: &str) -> io::Result<()> {
+//!     scope.step("uploading").run(upload)?;
 //!
 //!     if service == "docs" {
-//!         fanfare::skip("migrating", "no database");
+//!         scope.step("migrating").skip("no database");
 //!     }
 //!
+//!     // What is logged from here on is shown with this task.
+//!     # #[cfg(feature = "tracing01")]
+//!     let _logs = scope.span().entered();
 //!     tracing::warn!(days = 6, "certificate expires soon");
 //!     Ok(())
 //! }
 //!
-//! fn main() -> ExitCode {
-//!     App::builder("ship").start().run(|_| {
-//!         let services = ["api", "docs"];
+//! fn upload(scope: &Scope) -> io::Result<()> {
+//!     for layer in 0..5 {
+//!         scope.progress(layer, 5);
+//!         // This stands in for the work.
+//!         thread::sleep(Duration::from_millis(50));
+//!     }
 //!
-//!         Parallel::new("deploy")
-//!             .run(services.map(|name| (name, name)), |_, service| deploy(service))
-//!             .into_result()?;
-//!
-//!         List::new(services.map(|name| format!("https://{name}.example.com"))).print();
-//!         Ok::<_, fanfare::Error>(())
-//!     })
+//!     scope.result("5 layers");
+//!     Ok(())
 //! }
 //! ```
 //!
@@ -73,10 +81,10 @@
 //!
 //! ```text
 //! ✓   0.2s api  uploading · 5 layers
-//! ✓   0.2s docs uploading · 5 layers
 //! !   warn api  certificate expires soon  days=6
-//! ○        docs migrating · skipped: no database
 //! ✓   0.2s api  deploy 1/2
+//! ✓   0.2s docs uploading · 5 layers
+//! ○        docs migrating · skipped: no database
 //! !   warn docs certificate expires soon  days=6
 //! ✓   0.2s docs deploy 2/2
 //! https://api.example.com
@@ -90,36 +98,46 @@
 //!
 //! ## Concepts
 //!
-//! * A **step** is a part of the work, and can have steps of its own. [`step()`]
-//!   runs a closure as one and [`step_async()`] a future. It fails if that returns
-//!   an error. A program which does one thing needs nothing else.
+//! Everything goes through handles, which you pass around like any other value.
+//!
+//! * A [`Scope`] is where something is reported to: the application, a task or a
+//!   step. Functions take a `&Scope` and work for any of them. It can be cloned and
+//!   sent to other threads and futures, and can't end what it belongs to.
+//! * A **step** is a part of the work, and can have steps of its own. [`Scope::step`]
+//!   starts a [`Step`], which is yours to end. [`Step::run`] does so with what a
+//!   closure returns, and [`Step::run_async`] with a future. One which is dropped
+//!   without being ended is cancelled, so use these where you return early with `?`.
 //! * A **task** succeeds or fails by itself, and a **group** is a command and the
-//!   tasks it is made of. [`Parallel`] runs a task for each of many items. An
+//!   tasks it is made of. [`Scope::parallel`] runs a task for each of many items. An
 //!   application with a scheduler of its own starts and ends them by hand with
-//!   [`Group`], and a command which keeps running, such as a server, is a
+//!   [`Scope::group`], and a command which keeps running, such as a server, is a
 //!   [`Watch`].
-//! * **Feedback** is about the step or task which is running, wherever in your code
-//!   it is given: [`activity()`], [`progress()`], [`output()`], [`warning()`],
-//!   [`hint()`] and more. Use [`inherit()`] to bring that along to a thread of your
-//!   own, and [`inherit_async()`] to a future you spawn.
+//! * **Feedback** is about the task or step of the scope it is given to:
+//!   [`activity`][Scope::activity], [`progress`][Scope::progress],
+//!   [`output`][Scope::output], [`warning`][Scope::warning], [`hint`][Scope::hint] and
+//!   more.
 //! * An **outcome** is how a step or task ended: ok, failed, skipped with a reason
-//!   (see [`skip()`] and [`skip_task()`]), or cancelled. [`result()`] adds what
-//!   came out of it in a few words.
-//! * A **result** is what the command was run for, and goes to stdout: a [`List`],
-//!   a [`Table`] or a [`Diff`].
+//!   (see [`Step::skip`] and [`Scope::skip_task`]), or cancelled. [`Scope::result`]
+//!   adds what came out of it in a few words.
+//! * A **result** is what the command was run for, and goes to stdout through
+//!   [`Scope::print`]: a [`List`], a [`Table`] or a [`Diff`].
 //! * A **diagnostic** is a finding about something the user can fix, such as that
 //!   of a linter. See [`Diagnostic`].
-//! * A **question** is for the user to answer: [`Confirm`], [`Input`] or
-//!   [`Secret`]. Other tasks go on behind it. Without a terminal, such as in CI, it
-//!   fails and says what to do instead. [`interactive()`] leaves the terminal to a
-//!   program, such as an editor.
+//! * A **question** is for the user to answer: [`Scope::confirm`], [`Scope::input`] or
+//!   [`Scope::secret`]. Other tasks go on behind it. Without a terminal, such as in CI,
+//!   it fails and says what to do instead. [`Scope::interactive`] leaves the terminal
+//!   to a program, such as an editor.
 //!
 //! [`App`] ties it all together. It takes in logs, shows the error the program
 //! ends with and picks the [exit code][`App`]. Any type of error will do, and
 //! [`Errors`] is where you add hints and exit codes to yours.
 //!
-//! The first Ctrl-C asks your code to stop, which it finds out from [`Interrupt`],
-//! and what then ends with an error is cancelled. The second one ends the program.
+//! The first Ctrl-C asks your code to stop, which it finds out from
+//! [`Scope::interrupt`], and what then ends with an error is cancelled. The second one
+//! ends the program.
+//!
+//! Logs, panics and Ctrl-C concern the whole process. Only
+//! [`AppBuilder::start`] installs something for them, so call it once, from `main`.
 //!
 //! No async runtime is needed, and any will do.
 //!
@@ -153,26 +171,29 @@
 //!
 //! ## Testing
 //!
-//! Tests ask for what was described, and not for how it looks. [`testing::record`]
-//! runs something and returns that:
+//! Tests ask for what was described, and not for how it looks. A
+//! [`Recorder`][testing::Recorder] is a [`Scope`] to give to your code, and returns
+//! that once it is ended:
 //!
 //! ```
 //! use std::io;
 //!
-//! use fanfare::testing::{self, Outcome};
+//! use fanfare::Scope;
+//! use fanfare::testing::{Outcome, Recorder};
 //!
-//! fn publish(is_public: bool) -> io::Result<()> {
-//!     fanfare::step("publishing", || {
+//! fn publish(scope: &Scope, is_public: bool) -> io::Result<()> {
+//!     scope.step("publishing").run(|scope| {
 //!         if !is_public {
-//!             fanfare::skip("uploading", "not public");
+//!             scope.step("uploading").skip("not public");
 //!         }
 //!
 //!         Ok(())
 //!     })
 //! }
 //!
-//! let (result, described) = testing::record(|_| publish(false));
-//! assert!(result.is_ok());
+//! let recorder = Recorder::new();
+//! assert!(publish(&recorder, false).is_ok());
+//! let described = recorder.end();
 //!
 //! let step = described.task("publishing").step("uploading");
 //! assert_eq!(step.outcome(), Outcome::Skipped("not public"));
@@ -219,6 +240,9 @@
 //! [examples]: https://github.com/udoprog/fanfare/tree/main/examples
 //! [`log`]: https://docs.rs/log/0.4
 //! [`tracing`]: https://docs.rs/tracing/0.1
+//! [`Step::run`]: method@Step::run
+//! [`Step::run_async`]: method@Step::run_async
+//! [`Step::skip`]: method@Step::skip
 //! [manual]: https://udoprog.github.io/fanfare/#/manual/
 
 mod app;

@@ -98,9 +98,11 @@ printable!(List, Table, Diff);
 /// # Examples
 ///
 /// ```
-/// use fanfare::List;
+/// use fanfare::{List, Scope};
 ///
-/// List::new(["services/api.toml", "services/web.toml"]).print();
+/// fn show(scope: &Scope) {
+///     scope.print(List::new(["services/api.toml", "services/web.toml"]));
+/// }
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use = "a list is only shown once it is printed"]
@@ -117,7 +119,7 @@ impl List {
     /// use fanfare::List;
     ///
     /// let versions = [("api", 118), ("web", 42)];
-    /// List::new(versions.map(|(name, version)| format!("{name} {version}"))).print();
+    /// let list = List::new(versions.map(|(name, version)| format!("{name} {version}")));
     /// ```
     pub fn new(items: impl IntoIterator<Item: Into<String>>) -> Self {
         Self {
@@ -154,16 +156,18 @@ impl List {
 /// # Examples
 ///
 /// ```
-/// use fanfare::{Cell, Table};
+/// use fanfare::{Cell, Scope, Table};
 ///
-/// let mut table = Table::new()
-///     .column("service")
-///     .number("revision")
-///     .number("image");
+/// fn show(scope: &Scope) {
+///     let mut table = Table::new()
+///         .column("service")
+///         .number("revision")
+///         .number("image");
 ///
-/// table.row([Cell::from("api"), Cell::from(118), Cell::bytes(31_000_000)]);
-/// table.row([Cell::from("web"), Cell::from(42), Cell::bytes(48_200_000)]);
-/// table.print();
+///     table.row([Cell::from("api"), Cell::from(118), Cell::bytes(31_000_000)]);
+///     table.row([Cell::from("web"), Cell::from(42), Cell::bytes(48_200_000)]);
+///     scope.print(table);
+/// }
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use = "a table is only shown once it is printed"]
@@ -185,7 +189,6 @@ impl Table {
     ///
     /// ```
     /// let table = fanfare::Table::new().column("service");
-    /// # table.print();
     /// ```
     pub fn new() -> Self {
         Self::default()
@@ -197,7 +200,6 @@ impl Table {
     ///
     /// ```
     /// let table = fanfare::Table::new().column("service").column("note");
-    /// # table.print();
     /// ```
     pub fn column(self, heading: impl Into<String>) -> Self {
         self.with(heading.into(), false)
@@ -209,7 +211,6 @@ impl Table {
     ///
     /// ```
     /// let table = fanfare::Table::new().column("service").number("revision");
-    /// # table.print();
     /// ```
     pub fn number(self, heading: impl Into<String>) -> Self {
         self.with(heading.into(), true)
@@ -231,7 +232,6 @@ impl Table {
     /// let mut table = fanfare::Table::new().column("service").column("note");
     /// table.row(["api", "frozen"]);
     /// table.row(["web"]);
-    /// table.print();
     /// ```
     pub fn row(&mut self, cells: impl IntoIterator<Item: Into<Cell>>) {
         self.rows.push(cells.into_iter().map(Into::into).collect());
@@ -424,11 +424,13 @@ from_integers!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
 /// # Examples
 ///
 /// ```
-/// use fanfare::Diff;
+/// use fanfare::{Diff, Scope};
 ///
-/// Diff::changed("services/web.toml", "replicas = 2\n", "replicas = 3\n").print();
-/// Diff::created("services/worker.toml", "replicas = 1\n").print();
-/// Diff::removed("services/old.toml", "replicas = 1\n").print();
+/// fn show(scope: &Scope) {
+///     scope.print(Diff::changed("services/web.toml", "replicas = 2\n", "replicas = 3\n"));
+///     scope.print(Diff::created("services/worker.toml", "replicas = 1\n"));
+///     scope.print(Diff::removed("services/old.toml", "replicas = 1\n"));
+/// }
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use = "a diff is only shown once it is printed"]
@@ -446,7 +448,7 @@ impl Diff {
     /// # Examples
     ///
     /// ```
-    /// fanfare::Diff::changed("web.toml", "replicas = 2\n", "replicas = 3\n").print();
+    /// let diff = fanfare::Diff::changed("web.toml", "replicas = 2\n", "replicas = 3\n");
     /// ```
     pub fn changed(
         path: impl Into<String>,
@@ -465,7 +467,7 @@ impl Diff {
     /// # Examples
     ///
     /// ```
-    /// fanfare::Diff::created("worker.toml", "replicas = 1\n").print();
+    /// let diff = fanfare::Diff::created("worker.toml", "replicas = 1\n");
     /// ```
     pub fn created(path: impl Into<String>, new: impl Into<String>) -> Self {
         Self {
@@ -480,7 +482,7 @@ impl Diff {
     /// # Examples
     ///
     /// ```
-    /// fanfare::Diff::removed("old.toml", "replicas = 1\n").print();
+    /// let diff = fanfare::Diff::removed("old.toml", "replicas = 1\n");
     /// ```
     pub fn removed(path: impl Into<String>, old: impl Into<String>) -> Self {
         Self {

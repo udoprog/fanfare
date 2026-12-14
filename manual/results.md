@@ -5,13 +5,14 @@ how something would change. It goes to stdout, and everything else to stderr, so
 can be piped to another program or written to a file.
 
 There are three kinds: a list, a table and a diff. All of them are described first
-and then printed:
+and then printed through a [scope](getting-started.md#handles):
 
 ```rust
-use fanfare::List;
+use fanfare::{List, Scope};
 
-fn show(services: &[&str]) {
-    List::new(services.iter().map(|name| format!("services/{name}.toml"))).print();
+fn show(scope: &Scope, services: &[&str]) {
+    let manifests = services.iter().map(|name| format!("services/{name}.toml"));
+    scope.print(List::new(manifests));
 }
 ```
 
@@ -30,7 +31,7 @@ services/worker.toml
 * If they can't be written, the exit code is 1. Being cut short by the likes of
   `head` is fine.
 
-This is different from [`fanfare::result`](feedback.md#a-short-result), which says
+This is different from [`Scope::result`](feedback.md#a-short-result), which says
 what came out of a step in a few words.
 
 ## Tables
@@ -38,9 +39,9 @@ what came out of a step in a few words.
 Describe the columns, and then add a row at a time:
 
 ```rust
-use fanfare::{Cell, Table};
+use fanfare::{Cell, Scope, Table};
 
-fn show(services: &[(&str, u32, u64, &str)]) {
+fn show(scope: &Scope, services: &[(&str, u32, u64, &str)]) {
     let mut table = Table::new()
         .column("service")
         .number("revision")
@@ -56,7 +57,7 @@ fn show(services: &[(&str, u32, u64, &str)]) {
         ]);
     }
 
-    table.print();
+    scope.print(table);
 }
 ```
 
@@ -80,11 +81,11 @@ that fits.
 A diff is about one file, with the text before and after:
 
 ```rust
-use fanfare::Diff;
+use fanfare::{Diff, Scope};
 
-fn show(old: &str, new: &str) {
-    Diff::changed("services/web.toml", old, new).print();
-    Diff::created("services/cache.toml", "replicas = 1\n").print();
+fn show(scope: &Scope, old: &str, new: &str) {
+    scope.print(Diff::changed("services/web.toml", old, new));
+    scope.print(Diff::created("services/cache.toml", "replicas = 1\n"));
 }
 ```
 

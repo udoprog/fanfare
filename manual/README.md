@@ -7,22 +7,25 @@ library:
 ```rust
 use std::{fs, io};
 
-fn install(files: &[&str]) -> io::Result<()> {
-    fanfare::step("installing", || {
-        for (n, name) in files.iter().enumerate() {
-            fanfare::progress(n, files.len());
-            fanfare::activity(name);
-            fs::copy(format!("dist/{name}"), format!("/srv/shop/{name}"))?;
-        }
+use fanfare::Scope;
 
-        fanfare::result(format_args!("{} files", files.len()));
-        Ok(())
-    })
+fn install(scope: &Scope, files: &[&str]) -> io::Result<()> {
+    for (n, name) in files.iter().enumerate() {
+        scope.progress(n, files.len());
+        scope.activity(name);
+        fs::copy(format!("dist/{name}"), format!("/srv/shop/{name}"))?;
+    }
+
+    scope.result(format_args!("{} files", files.len()));
+    Ok(())
 }
 ```
 
 This says what happens and nothing about how it looks. There is no layout, style
 or symbol to pick, which is what makes applications built with fanfare alike.
+
+It is said to a `Scope`, which is given to a function like any other argument. So
+it is always plain to see who reports what, and where to.
 
 These are early days: the API can still change between 0.x releases.
 
@@ -34,6 +37,7 @@ What an application is made of has a few names, which are used throughout:
 | **Task** | A unit which succeeds or fails by itself. | one of the repositories |
 | **Step** | A part of a task. Steps can have steps of their own. | `fetching`, `cargo build` |
 | **Watch** | A command which keeps running, and its builds. | `serve`, which builds a site again when a file changes |
+| **Scope** | Where something is reported to: the application, a task or a step. | what `install` is given above |
 | **Feedback** | What a task or step has to say while it runs. | 3 of 10 files |
 | **Outcome** | How a task or step ended. | skipped, since there is no key |
 | **Result** | What the command was run for, which goes to stdout. | a table of what was deployed |
@@ -42,7 +46,7 @@ What an application is made of has a few names, which are used throughout:
 ## Getting started
 
 1. [Your first application](getting-started.md): a few lines which go all the
-   way from setup to exit code.
+   way from setup to exit code, and the handles everything goes through.
 2. [Groups, tasks and steps](tasks.md): what an application is made of, and the
    ways each part can end.
 3. [Feedback](feedback.md): progress, warnings, hints, and what programs print.

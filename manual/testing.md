@@ -46,17 +46,17 @@ assert_eq!(step.outcome(), Outcome::Skipped("not public"));
 
 * Ask for a task or step by its name. If there is none, or more than one, the test
   fails and prints everything which was described.
-* Call the functions of your application, and not the part with `App`. Nothing is
-  installed for the process, and tests which run at the same time don't see each
-  other.
+* Call the functions of your application, and not the part with `App`. A recorder
+  installs nothing for the process, so tests which run at the same time don't see
+  each other.
 * Other threads and spawned futures can report to it through a clone of the scope.
+* Once it has ended, what is still running is cancelled, and what is reported later
+  is ignored.
 * How long things take is not recorded.
 
 `testing::record` is a short form, which gives the scope to a closure and returns
-what that does along with what was described. It also records functions which aren't
-given a scope, such as `fanfare::step`. Threads and spawned futures only take part in
-that if they are [wrapped](tasks.md#threads-and-spawned-futures). `record_async` does
-the same for a future. Everything there is to ask for is in the docs of [`testing`].
+what that does along with what was described. `record_async` does the same for a
+future. Everything there is to ask for is in the docs of [`testing`].
 
 ## Results
 
@@ -65,7 +65,7 @@ Lists, tables and diffs are recorded as they were described:
 ```rust
 use fanfare::{List, testing};
 
-let (_, described) = testing::record(|_| List::new(["api", "web"]).print());
+let (_, described) = testing::record(|scope| scope.print(List::new(["api", "web"])));
 assert_eq!(described.list().items(), ["api", "web"]);
 ```
 
@@ -76,21 +76,19 @@ Nobody is there to answer a [question](questions.md), so it fails as it does in 
 
 ```rust
 use fanfare::testing::Recorder;
-use fanfare::{Confirm, Error};
+use fanfare::{Error, Scope};
 
-fn may_clean() -> Result<bool, Error> {
-    Confirm::new("delete 14 images?", "pass `--yes` to agree to it").ask()
+fn may_clean(scope: &Scope) -> Result<bool, Error> {
+    let confirm = scope.confirm("delete 14 images?", "pass `--yes` to agree to it");
+    confirm.ask()
 }
 
-let (answer, described) = Recorder::new()
-    .answer("delete 14 images?", "y")
-    .record(|_| may_clean());
+let recorder = Recorder::new().answer("delete 14 images?", "y");
+assert!(matches!(may_clean(&recorder), Ok(true)));
+assert_eq!(recorder.end().questions(), ["delete 14 images?"]);
 
-assert!(matches!(answer, Ok(true)));
-assert_eq!(described.questions(), ["delete 14 images?"]);
-
-let (answer, _) = Recorder::new().record(|_| may_clean());
-assert!(answer.is_err());
+let recorder = Recorder::new();
+assert!(may_clean(&recorder).is_err());
 ```
 
 ## Errors

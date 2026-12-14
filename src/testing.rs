@@ -55,18 +55,14 @@
 //!
 //! Nobody is there to answer a question, so it fails as it does without a
 //! terminal. [`Recorder::answer`] answers it instead. What was asked is in
-//! [`Described::questions`], and a program run through [`interactive`] is run.
+//! [`Described::questions`], and a program the terminal is left to with
+//! [`Scope::interactive`] is run.
 //!
 //! # Threads
 //!
 //! Tests which run at the same time don't see each other. What another thread
 //! reports through a [`Scope`] of the recorder is recorded like anything else,
 //! and is ignored once the recorder has ended.
-//!
-//! Functions such as [`warning()`](crate::warning()) have no scope, and are only
-//! recorded in what [`record`] and [`record_async`] run. A thread started there
-//! takes part through [`inherit`] or [`inherit_async`], as it has to outside of
-//! tests.
 //!
 //! # Ctrl-C
 //!
@@ -102,11 +98,6 @@
 //! Events from `tracing` are recorded by [`Recorder::log_layer`], which a test
 //! puts in a subscriber of its own. It also says how to record those from `log`.
 //! This needs the `tracing01` feature.
-//!
-//! [`Parallel`]: crate::Parallel
-//! [`interactive`]: crate::interactive()
-//! [`inherit`]: crate::inherit
-//! [`inherit_async`]: crate::inherit_async
 
 #[cfg(feature = "tracing01")]
 mod logs;
@@ -279,11 +270,11 @@ impl Recorder {
     ///
     /// ```
     /// use fanfare::testing::Recorder;
-    /// use fanfare::{Confirm, Error, Scope};
+    /// use fanfare::{Error, Scope};
     ///
     /// fn delete(scope: &Scope) -> Result<bool, Error> {
-    ///     scope.step("deleting").run(|_| {
-    ///         Confirm::new("delete 14 images?", "pass `--yes` to agree to it").ask()
+    ///     scope.step("deleting").run(|scope| {
+    ///         scope.confirm("delete 14 images?", "pass `--yes` to agree to it").ask()
     ///     })
     /// }
     ///
@@ -657,9 +648,9 @@ impl Described {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Group, testing};
+    /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| drop(Group::start("upgrade", 12)));
+    /// let (_, described) = testing::record(|scope| drop(scope.group("upgrade", 12)));
     /// assert_eq!(described.groups()[0].name(), "upgrade");
     /// ```
     pub fn groups(&self) -> Vec<DescribedGroup<'_>> {
@@ -687,10 +678,10 @@ impl Described {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Group, testing};
+    /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     let group = Group::start("upgrade", 1);
+    /// let (_, described) = testing::record(|scope| {
+    ///     let group = scope.group("upgrade", 1);
     ///     group.task("kick").ok();
     /// });
     ///
@@ -711,9 +702,9 @@ impl Described {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     fanfare::skip("signing", "no key");
-    ///     fanfare::skip("publishing", "not public");
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.step("signing").skip("no key");
+    ///     scope.step("publishing").skip("not public");
     /// });
     ///
     /// assert_eq!(described.tasks()[1].name(), "publishing");
@@ -736,7 +727,7 @@ impl Described {
     /// ```
     /// use fanfare::testing::{self, Outcome};
     ///
-    /// let (_, described) = testing::record(|_| fanfare::skip("signing", "no key"));
+    /// let (_, described) = testing::record(|scope| scope.step("signing").skip("no key"));
     /// assert_eq!(described.task("signing").outcome(), Outcome::Skipped("no key"));
     /// ```
     #[track_caller]
@@ -747,7 +738,7 @@ impl Described {
         self.only(tasks, format_args!("task `{name}`"))
     }
 
-    /// Every warning given with [`warning`](crate::warning()), no matter where.
+    /// Every warning given with [`Scope::warning`], no matter where.
     ///
     /// Those of tasks and steps come first, in the order these were started.
     /// Warnings which were logged are in [`Described::logs`], and those which are
@@ -758,8 +749,8 @@ impl Described {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     fanfare::warning("no license file");
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.warning("no license file");
     /// });
     ///
     /// assert_eq!(described.warnings(), ["no license file"]);
@@ -784,7 +775,7 @@ impl Described {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| fanfare::hint("run `cargo login` first"));
+    /// let (_, described) = testing::record(|scope| scope.hint("run `cargo login` first"));
     /// assert_eq!(described.hints(), ["run `cargo login` first"]);
     /// ```
     pub fn hints(&self) -> Vec<&str> {
@@ -805,9 +796,9 @@ impl Described {
     /// ```
     /// use fanfare::{Diagnostic, Severity, testing};
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     Diagnostic::error("unknown key `tiemout`").emit();
-    ///     Diagnostic::warning("image has no digest").emit();
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.emit(Diagnostic::error("unknown key `tiemout`"));
+    ///     scope.emit(Diagnostic::warning("image has no digest"));
     /// });
     ///
     /// let mut errors = described.diagnostics();
@@ -826,10 +817,10 @@ impl Described {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Confirm, testing};
+    /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     Confirm::new("delete 14 images?", "pass `--yes` to agree to it").ask()
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.confirm("delete 14 images?", "pass `--yes` to agree to it").ask()
     /// });
     ///
     /// assert_eq!(described.questions(), ["delete 14 images?"]);
@@ -849,9 +840,9 @@ impl Described {
     /// use fanfare::testing::{self, DescribedResult};
     /// use fanfare::{Diff, List};
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     Diff::created("api.toml", "replicas = 1\n").print();
-    ///     List::new(["api", "web"]).print();
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.print(Diff::created("api.toml", "replicas = 1\n"));
+    ///     scope.print(List::new(["api", "web"]));
     /// });
     ///
     /// let [DescribedResult::Diff(diff), DescribedResult::List(list)] = described.results()[..]
@@ -886,7 +877,7 @@ impl Described {
     /// ```
     /// use fanfare::{List, testing};
     ///
-    /// let (_, described) = testing::record(|_| List::new(["api", "web"]).print());
+    /// let (_, described) = testing::record(|scope| scope.print(List::new(["api", "web"])));
     /// assert_eq!(described.list().items(), ["api", "web"]);
     /// ```
     #[track_caller]
@@ -914,10 +905,10 @@ impl Described {
     /// ```
     /// use fanfare::{Cell, Table, testing};
     ///
-    /// let (_, described) = testing::record(|_| {
+    /// let (_, described) = testing::record(|scope| {
     ///     let mut table = Table::new().column("service").number("image");
     ///     table.row([Cell::from("api"), Cell::bytes(31_000_000)]);
-    ///     table.print();
+    ///     scope.print(table);
     /// });
     ///
     /// assert_eq!(described.table().rows(), [["api", "31000000"]]);
@@ -947,8 +938,8 @@ impl Described {
     /// ```
     /// use fanfare::{Diff, testing};
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     Diff::changed("web.toml", "replicas = 2\n", "replicas = 3\n").print();
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.print(Diff::changed("web.toml", "replicas = 2\n", "replicas = 3\n"));
     /// });
     ///
     /// assert_eq!(described.diff().new_text(), Some("replicas = 3\n"));
@@ -1079,10 +1070,9 @@ impl fmt::Display for Described {
 ///
 /// ```
 /// use fanfare::testing::{self, Outcome};
-/// use fanfare::Group;
 ///
-/// let (_, described) = testing::record(|_| {
-///     let group = Group::start("upgrade", 2);
+/// let (_, described) = testing::record(|scope| {
+///     let group = scope.group("upgrade", 2);
 ///     group.task("kick").ok();
 /// });
 ///
@@ -1103,9 +1093,9 @@ impl<'a> DescribedGroup<'a> {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Group, testing};
+    /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| drop(Group::start("upgrade", None)));
+    /// let (_, described) = testing::record(|scope| drop(scope.group("upgrade", None)));
     /// assert_eq!(described.groups()[0].name(), "upgrade");
     /// ```
     pub fn name(&self) -> &'a str {
@@ -1118,9 +1108,9 @@ impl<'a> DescribedGroup<'a> {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Group, testing};
+    /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| drop(Group::start("upgrade", 12)));
+    /// let (_, described) = testing::record(|scope| drop(scope.group("upgrade", 12)));
     /// assert_eq!(described.group("upgrade").total(), Some(12));
     /// ```
     pub fn total(&self) -> Option<u64> {
@@ -1132,9 +1122,9 @@ impl<'a> DescribedGroup<'a> {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Group, testing};
+    /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| drop(Group::start("upgrade", 12)));
+    /// let (_, described) = testing::record(|scope| drop(scope.group("upgrade", 12)));
     /// assert!(described.group("upgrade").tasks().is_empty());
     /// ```
     pub fn tasks(&self) -> Vec<DescribedNode<'a>> {
@@ -1153,11 +1143,10 @@ impl<'a> DescribedGroup<'a> {
     ///
     /// ```
     /// use fanfare::testing::{self, Outcome};
-    /// use fanfare::Group;
     ///
-    /// let (_, described) = testing::record(|_| {
+    /// let (_, described) = testing::record(|scope| {
     ///     for name in ["test", "clippy"] {
-    ///         let group = Group::start(name, 1);
+    ///         let group = scope.group(name, 1);
     ///         group.task("kick").ok();
     ///     }
     /// });
@@ -1216,10 +1205,10 @@ impl fmt::Display for DescribedGroup<'_> {
 ///
 /// use fanfare::testing::{self, Outcome};
 ///
-/// let (_, described) = testing::record(|_| {
-///     fanfare::step("upgrading", || {
-///         fanfare::step("fetching", || {
-///             fanfare::result("3 crates");
+/// let (_, described) = testing::record(|scope| {
+///     scope.step("upgrading").run(|scope| {
+///         scope.step("fetching").run(|scope| {
+///             scope.result("3 crates");
 ///             io::Result::Ok(())
 ///         })?;
 ///
@@ -1248,7 +1237,7 @@ impl<'a> DescribedNode<'a> {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| fanfare::skip("signing", "no key"));
+    /// let (_, described) = testing::record(|scope| scope.step("signing").skip("no key"));
     /// assert_eq!(described.tasks()[0].name(), "signing");
     /// ```
     pub fn name(&self) -> &'a str {
@@ -1262,7 +1251,7 @@ impl<'a> DescribedNode<'a> {
     /// ```
     /// use fanfare::testing::{self, Outcome};
     ///
-    /// let (_, described) = testing::record(|_| fanfare::skip("signing", "no key"));
+    /// let (_, described) = testing::record(|scope| scope.step("signing").skip("no key"));
     /// assert_eq!(described.task("signing").outcome(), Outcome::Skipped("no key"));
     /// ```
     pub fn outcome(&self) -> Outcome<'a> {
@@ -1284,9 +1273,9 @@ impl<'a> DescribedNode<'a> {
     ///
     /// use fanfare::testing::{self, Outcome};
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     fanfare::step("kick", || {
-    ///         fanfare::skip("publishing", "not public");
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.step("kick").run(|scope| {
+    ///         scope.step("publishing").skip("not public");
     ///         io::Result::Ok(())
     ///     })
     /// });
@@ -1311,8 +1300,8 @@ impl<'a> DescribedNode<'a> {
     ///
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     fanfare::step("printing", || Err::<(), _>(io::Error::other("out of paper")))
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.step("printing").run(|_| Err::<(), _>(io::Error::other("out of paper")))
     /// });
     ///
     /// assert_eq!(described.task("printing").error(), Some("out of paper"));
@@ -1329,9 +1318,9 @@ impl<'a> DescribedNode<'a> {
     /// use anyhow::anyhow;
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
+    /// let (_, described) = testing::record(|scope| {
     ///     let error = anyhow!("out of paper").context("Printing report");
-    ///     fanfare::step("printing", || Err::<(), _>(error))
+    ///     scope.step("printing").run(|_| Err::<(), _>(error))
     /// });
     ///
     /// assert_eq!(described.task("printing").causes(), ["out of paper"]);
@@ -1350,9 +1339,9 @@ impl<'a> DescribedNode<'a> {
     ///
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     fanfare::step("formatting", || {
-    ///         fanfare::result("3 files changed");
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.step("formatting").run(|scope| {
+    ///         scope.result("3 files changed");
     ///         io::Result::Ok(())
     ///     })
     /// });
@@ -1372,9 +1361,9 @@ impl<'a> DescribedNode<'a> {
     ///
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     fanfare::step("checking", || {
-    ///         fanfare::warning("no license file");
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.step("checking").run(|scope| {
+    ///         scope.warning("no license file");
     ///         io::Result::Ok(())
     ///     })
     /// });
@@ -1392,10 +1381,10 @@ impl<'a> DescribedNode<'a> {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Step, testing};
+    /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     let step = Step::start("publishing");
+    /// let (_, described) = testing::record(|scope| {
+    ///     let step = scope.step("publishing");
     ///     step.hint("run `cargo login` first");
     ///     step.fail();
     /// });
@@ -1415,9 +1404,9 @@ impl<'a> DescribedNode<'a> {
     ///
     /// use fanfare::{Diagnostic, testing};
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     fanfare::step("checking", || {
-    ///         Diagnostic::error("unknown key `tiemout`").rule("unknown-key").emit();
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.step("checking").run(|scope| {
+    ///         scope.emit(Diagnostic::error("unknown key `tiemout`").rule("unknown-key"));
     ///         io::Result::Ok(())
     ///     })
     /// });
@@ -1435,14 +1424,13 @@ impl<'a> DescribedNode<'a> {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::Input;
     /// use fanfare::testing::Recorder;
     ///
     /// let recorder = Recorder::new().answer("which version?", "1.8.3");
     ///
-    /// let (_, described) = recorder.record(|_| {
-    ///     fanfare::step("releasing", || {
-    ///         Input::new("which version?", "pass `--version`").ask()
+    /// let (_, described) = recorder.record(|scope| {
+    ///     scope.step("releasing").run(|scope| {
+    ///         scope.input("which version?", "pass `--version`").ask()
     ///     })
     /// });
     ///
@@ -1458,10 +1446,10 @@ impl<'a> DescribedNode<'a> {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Step, testing};
+    /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     let step = Step::start("compiling");
+    /// let (_, described) = testing::record(|scope| {
+    ///     let step = scope.step("compiling");
     ///     step.activity("lib.rs");
     ///     step.activity("main.rs");
     ///     step.ok();
@@ -1479,10 +1467,10 @@ impl<'a> DescribedNode<'a> {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Step, testing};
+    /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     let step = Step::start("copying");
+    /// let (_, described) = testing::record(|scope| {
+    ///     let step = scope.step("copying");
     ///     step.progress(1, 2);
     ///     step.progress(2, 2);
     ///     step.ok();
@@ -1500,10 +1488,10 @@ impl<'a> DescribedNode<'a> {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Step, testing};
+    /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     let step = Step::start("testing");
+    /// let (_, described) = testing::record(|scope| {
+    ///     let step = scope.step("testing");
     ///     step.output("running 3 tests\n");
     ///     step.ok();
     /// });
@@ -1522,7 +1510,7 @@ impl<'a> DescribedNode<'a> {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| fanfare::skip("signing", "no key"));
+    /// let (_, described) = testing::record(|scope| scope.step("signing").skip("no key"));
     /// assert!(described.task("signing").steps().is_empty());
     /// ```
     pub fn steps(&self) -> Vec<DescribedNode<'a>> {
@@ -1541,10 +1529,9 @@ impl<'a> DescribedNode<'a> {
     ///
     /// ```
     /// use fanfare::testing::{self, Outcome};
-    /// use fanfare::Group;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     let group = Group::start("ci", 1);
+    /// let (_, described) = testing::record(|scope| {
+    ///     let group = scope.group("ci", 1);
     ///     let task = group.task("repos/a");
     ///     task.step("cargo build").step("linking").ok();
     ///     task.ok();
@@ -1574,11 +1561,11 @@ impl<'a> DescribedNode<'a> {
     /// ```
     /// use std::io;
     ///
-    /// use fanfare::{Parallel, testing};
+    /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     fanfare::step("building", || {
-    ///         let images = Parallel::new("images");
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.step("building").run(|scope| {
+    ///         let images = scope.parallel("images");
     ///         images.run([("api", 1), ("web", 2)], |_, _| io::Result::Ok(())).into_result()
     ///     })
     /// });
@@ -1600,10 +1587,9 @@ impl<'a> DescribedNode<'a> {
     ///
     /// ```
     /// use fanfare::testing::{self, Outcome};
-    /// use fanfare::{Group, Step};
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     let step = Step::start("building");
+    /// let (_, described) = testing::record(|scope| {
+    ///     let step = scope.step("building");
     ///     step.group("images", 2).task("api").ok();
     ///     step.ok();
     /// });
@@ -1629,10 +1615,10 @@ impl<'a> DescribedNode<'a> {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Watch, testing};
+    /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     let watch = Watch::start("watch");
+    /// let (_, described) = testing::record(|scope| {
+    ///     let watch = scope.watch("watch");
     ///     watch.waiting();
     ///     watch.ok();
     /// });
@@ -1650,10 +1636,10 @@ impl<'a> DescribedNode<'a> {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Watch, testing};
+    /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     let watch = Watch::start("serve");
+    /// let (_, described) = testing::record(|scope| {
+    ///     let watch = scope.watch("serve");
     ///     watch.serving("http://127.0.0.1:8080");
     ///     watch.ok();
     /// });
@@ -1675,10 +1661,9 @@ impl<'a> DescribedNode<'a> {
     ///
     /// ```
     /// use fanfare::testing::{self, Outcome};
-    /// use fanfare::Watch;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     let watch = Watch::start("serve");
+    /// let (_, described) = testing::record(|scope| {
+    ///     let watch = scope.watch("serve");
     ///     watch.build("build").ok();
     ///     watch.rebuild("build", "quill.toml changed").fail();
     ///     watch.ok();
@@ -1701,10 +1686,10 @@ impl<'a> DescribedNode<'a> {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Watch, testing};
+    /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     let watch = Watch::start("serve");
+    /// let (_, described) = testing::record(|scope| {
+    ///     let watch = scope.watch("serve");
     ///     watch.rebuild("build", "quill.toml changed").ok();
     ///     watch.ok();
     /// });
@@ -1831,7 +1816,7 @@ impl fmt::Display for DescribedNode<'_> {
 /// ```
 /// use fanfare::testing::{self, Outcome};
 ///
-/// let (_, described) = testing::record(|_| fanfare::skip("signing", "no key"));
+/// let (_, described) = testing::record(|scope| scope.step("signing").skip("no key"));
 ///
 /// let Outcome::Skipped(reason) = described.task("signing").outcome() else {
 ///     panic!("it was signed: {described}");
@@ -1845,7 +1830,7 @@ pub enum Outcome<'a> {
     Ok,
     /// It failed, see [`DescribedNode::error`] for why.
     Failed,
-    /// It was not run, or [turned out to not be needed](crate::skip_task()), for
+    /// It was not run, or [turned out to not be needed](Scope::skip_task), for
     /// this reason.
     Skipped(&'a str),
     /// It was stopped before it was done.
@@ -1861,8 +1846,8 @@ pub enum Outcome<'a> {
 /// ```
 /// use fanfare::testing;
 ///
-/// let (_, described) = testing::record(|_| {
-///     fanfare::warning("not logged in").hint("run `cargo login` first");
+/// let (_, described) = testing::record(|scope| {
+///     scope.warning("not logged in").hint("run `cargo login` first");
 /// });
 ///
 /// assert_eq!(described.warnings(), ["not logged in"]);
@@ -1885,8 +1870,8 @@ impl<'a> DescribedWarning<'a> {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     fanfare::warning("not logged in");
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.warning("not logged in");
     /// });
     ///
     /// assert!(described.warnings()[0].message().contains("logged in"));
@@ -1902,8 +1887,8 @@ impl<'a> DescribedWarning<'a> {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     fanfare::warning("not logged in").hint("run `cargo login` first");
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.warning("not logged in").hint("run `cargo login` first");
     /// });
     ///
     /// assert_eq!(described.warnings()[0].hints(), ["run `cargo login` first"]);
@@ -1943,13 +1928,14 @@ impl fmt::Display for DescribedWarning<'_> {
 /// ```
 /// use fanfare::{Diagnostic, Severity, testing};
 ///
-/// let (_, described) = testing::record(|_| {
-///     Diagnostic::error("unknown key `tiemout`")
+/// let (_, described) = testing::record(|scope| {
+///     let diagnostic = Diagnostic::error("unknown key `tiemout`")
 ///         .rule("unknown-key")
 ///         .file("web.toml")
 ///         .line(14)
-///         .hint("did you mean `timeout`?")
-///         .emit();
+///         .hint("did you mean `timeout`?");
+///
+///     scope.emit(diagnostic);
 /// });
 ///
 /// let found = described.diagnostics()[0];
@@ -1971,7 +1957,7 @@ impl<'a> DescribedDiagnostic<'a> {
     /// ```
     /// use fanfare::{Diagnostic, Severity, testing};
     ///
-    /// let (_, described) = testing::record(|_| Diagnostic::warning("no digest").emit());
+    /// let (_, described) = testing::record(|scope| scope.emit(Diagnostic::warning("no digest")));
     /// assert_eq!(described.diagnostics()[0].severity(), Severity::Warning);
     /// ```
     pub fn severity(&self) -> Severity {
@@ -1985,7 +1971,7 @@ impl<'a> DescribedDiagnostic<'a> {
     /// ```
     /// use fanfare::{Diagnostic, testing};
     ///
-    /// let (_, described) = testing::record(|_| Diagnostic::warning("no digest").emit());
+    /// let (_, described) = testing::record(|scope| scope.emit(Diagnostic::warning("no digest")));
     /// assert_eq!(described.diagnostics()[0].message(), "no digest");
     /// ```
     pub fn message(&self) -> &'a str {
@@ -1999,7 +1985,7 @@ impl<'a> DescribedDiagnostic<'a> {
     /// ```
     /// use fanfare::{Diagnostic, testing};
     ///
-    /// let (_, described) = testing::record(|_| Diagnostic::warning("no digest").emit());
+    /// let (_, described) = testing::record(|scope| scope.emit(Diagnostic::warning("no digest")));
     /// assert_eq!(described.diagnostics()[0].rule(), None);
     /// ```
     pub fn rule(&self) -> Option<&'a str> {
@@ -2013,8 +1999,8 @@ impl<'a> DescribedDiagnostic<'a> {
     /// ```
     /// use fanfare::{Diagnostic, testing};
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     Diagnostic::warning("no digest").file("api.toml").emit();
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.emit(Diagnostic::warning("no digest").file("api.toml"));
     /// });
     ///
     /// assert_eq!(described.diagnostics()[0].file(), Some("api.toml"));
@@ -2030,8 +2016,8 @@ impl<'a> DescribedDiagnostic<'a> {
     /// ```
     /// use fanfare::{Diagnostic, testing};
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     Diagnostic::warning("no digest").file("api.toml").line(3).emit();
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.emit(Diagnostic::warning("no digest").file("api.toml").line(3));
     /// });
     ///
     /// assert_eq!(described.diagnostics()[0].line(), Some(3));
@@ -2047,8 +2033,8 @@ impl<'a> DescribedDiagnostic<'a> {
     /// ```
     /// use fanfare::{Diagnostic, testing};
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     Diagnostic::warning("no digest").file("api.toml").line(3).column(12).emit();
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.emit(Diagnostic::warning("no digest").file("api.toml").line(3).column(12));
     /// });
     ///
     /// assert_eq!(described.diagnostics()[0].column(), Some(12));
@@ -2064,8 +2050,8 @@ impl<'a> DescribedDiagnostic<'a> {
     /// ```
     /// use fanfare::{Diagnostic, testing};
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     Diagnostic::warning("no digest").note("it changes often").emit();
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.emit(Diagnostic::warning("no digest").note("it changes often"));
     /// });
     ///
     /// assert_eq!(described.diagnostics()[0].notes(), ["it changes often"]);
@@ -2081,8 +2067,8 @@ impl<'a> DescribedDiagnostic<'a> {
     /// ```
     /// use fanfare::{Diagnostic, testing};
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     Diagnostic::warning("no digest").hint("run `ship pin api`").emit();
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.emit(Diagnostic::warning("no digest").hint("run `ship pin api`"));
     /// });
     ///
     /// assert_eq!(described.diagnostics()[0].hints(), ["run `ship pin api`"]);
@@ -2134,7 +2120,7 @@ impl fmt::Display for DescribedDiagnostic<'_> {
 /// use fanfare::testing::{self, DescribedResult};
 /// use fanfare::List;
 ///
-/// let (_, described) = testing::record(|_| List::new(["api"]).print());
+/// let (_, described) = testing::record(|scope| scope.print(List::new(["api"])));
 /// assert!(matches!(described.results()[..], [DescribedResult::List(_)]));
 /// ```
 #[derive(Clone, Copy)]
@@ -2165,7 +2151,7 @@ impl DescribedResult<'_> {
 /// ```
 /// use fanfare::{List, testing};
 ///
-/// let (_, described) = testing::record(|_| List::new(["api", "web"]).print());
+/// let (_, described) = testing::record(|scope| scope.print(List::new(["api", "web"])));
 /// assert_eq!(described.list().items().len(), 2);
 /// ```
 #[derive(Clone, Copy)]
@@ -2181,7 +2167,7 @@ impl<'a> DescribedList<'a> {
     /// ```
     /// use fanfare::{List, testing};
     ///
-    /// let (_, described) = testing::record(|_| List::new(["api", "web"]).print());
+    /// let (_, described) = testing::record(|scope| scope.print(List::new(["api", "web"])));
     /// assert_eq!(described.list().items(), ["api", "web"]);
     /// ```
     pub fn items(&self) -> Vec<&'a str> {
@@ -2208,10 +2194,10 @@ impl<'a> DescribedList<'a> {
 /// ```
 /// use fanfare::{Table, testing};
 ///
-/// let (_, described) = testing::record(|_| {
+/// let (_, described) = testing::record(|scope| {
 ///     let mut table = Table::new().column("service").number("revision");
 ///     table.row(["api", "118"]);
-///     table.print();
+///     scope.print(table);
 /// });
 ///
 /// let table = described.table();
@@ -2231,7 +2217,7 @@ impl<'a> DescribedTable<'a> {
     /// ```
     /// use fanfare::{Table, testing};
     ///
-    /// let (_, described) = testing::record(|_| Table::new().column("service").print());
+    /// let (_, described) = testing::record(|scope| scope.print(Table::new().column("service")));
     /// assert_eq!(described.table().headings(), ["service"]);
     /// ```
     pub fn headings(&self) -> Vec<&'a str> {
@@ -2249,11 +2235,11 @@ impl<'a> DescribedTable<'a> {
     /// ```
     /// use fanfare::{Cell, Table, testing};
     ///
-    /// let (_, described) = testing::record(|_| {
+    /// let (_, described) = testing::record(|scope| {
     ///     let mut table = Table::new().column("service").number("image");
     ///     table.row([Cell::from("api"), Cell::bytes(31_000_000)]);
     ///     table.row([Cell::from("web"), Cell::bytes(48_200_000)]);
-    ///     table.print();
+    ///     scope.print(table);
     /// });
     ///
     /// let rows = described.table().rows();
@@ -2284,8 +2270,8 @@ impl<'a> DescribedTable<'a> {
 /// ```
 /// use fanfare::{Diff, testing};
 ///
-/// let (_, described) = testing::record(|_| {
-///     Diff::created("worker.toml", "replicas = 1\n").print();
+/// let (_, described) = testing::record(|scope| {
+///     scope.print(Diff::created("worker.toml", "replicas = 1\n"));
 /// });
 ///
 /// let diff = described.diff();
@@ -2306,7 +2292,7 @@ impl<'a> DescribedDiff<'a> {
     /// ```
     /// use fanfare::{Diff, testing};
     ///
-    /// let (_, described) = testing::record(|_| Diff::removed("old.toml", "").print());
+    /// let (_, described) = testing::record(|scope| scope.print(Diff::removed("old.toml", "")));
     /// assert_eq!(described.diff().path(), "old.toml");
     /// ```
     pub fn path(&self) -> &'a str {
@@ -2320,7 +2306,8 @@ impl<'a> DescribedDiff<'a> {
     /// ```
     /// use fanfare::{Diff, testing};
     ///
-    /// let (_, described) = testing::record(|_| Diff::changed("web.toml", "a\n", "b\n").print());
+    /// let diff = Diff::changed("web.toml", "a\n", "b\n");
+    /// let (_, described) = testing::record(|scope| scope.print(diff));
     /// assert_eq!(described.diff().old_text(), Some("a\n"));
     /// ```
     pub fn old_text(&self) -> Option<&'a str> {
@@ -2334,7 +2321,7 @@ impl<'a> DescribedDiff<'a> {
     /// ```
     /// use fanfare::{Diff, testing};
     ///
-    /// let (_, described) = testing::record(|_| Diff::removed("old.toml", "a\n").print());
+    /// let (_, described) = testing::record(|scope| scope.print(Diff::removed("old.toml", "a\n")));
     /// assert_eq!(described.diff().new_text(), None);
     /// ```
     pub fn new_text(&self) -> Option<&'a str> {

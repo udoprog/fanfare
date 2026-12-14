@@ -1,26 +1,27 @@
 # Many tasks at once
 
-`Parallel` runs the same thing for many items, each as a [task](tasks.md) of one
-group. Every item comes with the name of its task, and the closure is given the
-`Scope` of that task along with the item:
+`Scope::parallel` runs the same thing for many items, each as a [task](tasks.md) of
+one group. Every item comes with the name of its task, and the closure is given the
+scope of that task along with the item:
 
 ```rust
 use std::{fs, io};
 
-use fanfare::{Error, Parallel};
+use fanfare::{Error, Scope};
 
-fn check_all(services: &[&str]) -> Result<usize, Error> {
-    let sizes = Parallel::new("check")
+fn check_all(scope: &Scope, services: &[&str]) -> Result<usize, Error> {
+    let sizes = scope
+        .parallel("check")
         .at_once(4)
-        .run(services.iter().map(|name| (name, name)), |_, name| check(name))
+        .run(services.iter().map(|name| (name, *name)), check)
         .into_result()?;
 
     Ok(sizes.iter().sum())
 }
 
-fn check(service: &str) -> io::Result<usize> {
+fn check(scope: &Scope, service: &str) -> io::Result<usize> {
     let manifest = fs::read_to_string(format!("services/{service}.toml"))?;
-    fanfare::result(format_args!("{} lines", manifest.lines().count()));
+    scope.result(format_args!("{} lines", manifest.lines().count()));
     Ok(manifest.len())
 }
 ```
@@ -61,11 +62,11 @@ Go through the outcomes if you have to know how each of them went:
 ```rust
 use std::{fs, io};
 
-use fanfare::{Outcome, Parallel};
+use fanfare::{Outcome, Scope};
 
 /// Returns which of the files are to be tried again.
-fn remove_all<'a>(paths: &[&'a str]) -> Vec<&'a str> {
-    let remove = Parallel::new("remove");
+fn remove_all<'a>(scope: &Scope, paths: &[&'a str]) -> Vec<&'a str> {
+    let remove = scope.parallel("remove");
     let outcomes = remove.run(paths.iter().map(|p| (p, p)), |_, path| fs::remove_file(path));
     let mut again = Vec::new();
 
@@ -85,24 +86,26 @@ A task which was skipped is `Outcome::Ok`, since its body returned that.
 
 ## Async
 
-`run_async` takes a closure which returns a future. They are all polled in place,
-with any runtime and on the thread of whoever awaits it:
+`run_async` takes a function which returns a future, and gives each a `Scope` to
+keep. They are all polled in place, with any runtime and on the thread of whoever
+awaits it:
 
 ```rust
 use std::io;
 
-use fanfare::{Error, Parallel};
+use fanfare::{Error, Scope};
 
-async fn fetch_all(urls: Vec<String>) -> Result<Vec<usize>, Error> {
-    Parallel::new("fetch")
+async fn fetch_all(scope: &Scope, urls: Vec<String>) -> Result<Vec<usize>, Error> {
+    scope
+        .parallel("fetch")
         .at_once(32)
-        .run_async(urls.into_iter().map(|url| (url.clone(), url)), |_, url| fetch(url))
+        .run_async(urls.into_iter().map(|url| (url.clone(), url)), fetch)
         .await
         .into_result()
 }
 
-async fn fetch(url: String) -> io::Result<usize> {
-    fanfare::activity(&url);
+async fn fetch(scope: Scope, url: String) -> io::Result<usize> {
+    scope.activity(&url);
     Ok(url.len())
 }
 ```
@@ -113,16 +116,17 @@ on.
 ## Ctrl-C
 
 At the first Ctrl-C, `Parallel` starts nothing new. What already runs goes on until
-it is done, unless it looks at `Interrupt` and stops early by returning an error:
+it is done, unless it looks at the `Interrupt` of its scope and stops early by
+returning an error:
 
 ```rust
 use std::io;
 use std::time::Duration;
 
-use fanfare::Interrupt;
+use fanfare::Scope;
 
-fn wait_until(mut is_ready: impl FnMut() -> bool) -> io::Result<()> {
-    let interrupt = Interrupt::current();
+fn wait_until(scope: &Scope, mut is_ready: impl FnMut() -> bool) -> io::Result<()> {
+    let interrupt = scope.interrupt();
 
     while !is_ready() {
         // Waits for a second, or until Ctrl-C.
@@ -140,10 +144,13 @@ In a future, wait for the interrupt next to the work:
 ```rust
 use std::io;
 
-use fanfare::Interrupt;
+use fanfare::Scope;
 
-async fn stop_early(work: impl Future<Output = io::Result<()>>) -> io::Result<()> {
-    let interrupt = Interrupt::current();
+async fn stop_early(
+    scope: Scope,
+    work: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    let interrupt = scope.interrupt();
 
     tokio::select! {
         result = work => result,
@@ -168,13 +175,10 @@ Hint: run `ship build api` to build it on its own
 ✗   2.1s ship deploy · 1 skipped · 1 failed · 4 cancelled · 3 not started
 ```
 
-Threads and futures which you spawn yourself have to be
-[wrapped](tasks.md#threads-and-spawned-futures), or `Interrupt::current` is one
-which is never set.
-
-To stop a group for a reason of your own, give it an `Interrupt` with
-`Parallel::interrupt` and set that. It stops the group and what is inside of it,
-and nothing around it.
+To stop a group for a reason of your own, make an `Interrupt::new`, give it to the
+group with `Parallel::interrupt`, and set it. It stops the group and what is inside
+of it, and nothing around it. `scope.interrupt()` in a task is set by either of the
+two.
 
 ## A scheduler of your own
 
@@ -185,11 +189,11 @@ them by hand. The group is told how many there will be, if that is known:
 use std::io;
 use std::process::{Child, Command, Stdio};
 
-use fanfare::{Group, Interrupt, Task};
+use fanfare::{Scope, Task};
 
-fn run_jobs(jobs: &[&str]) -> io::Result<()> {
-    let interrupt = Interrupt::current();
-    let group = Group::start("ci", jobs.len());
+fn run_jobs(scope: &Scope, jobs: &[&str]) -> io::Result<()> {
+    let interrupt = scope.interrupt();
+    let group = scope.group("ci", jobs.len());
     let mut running = Vec::<(Task, Child)>::new();
 
     for job in jobs {
@@ -231,9 +235,9 @@ fn run_jobs(jobs: &[&str]) -> io::Result<()> {
 * `fail_with` tells the user about an error, and cancels the task instead after
   Ctrl-C. `fail` is for a failure which was already told, such as by the output of
   a program, and always means that it failed.
-* A task has the same functions for [feedback](feedback.md) as there are outside
-  of it. `Task::run` makes it the current one for a piece of code, so that
-  `fanfare::step` and the like are about it.
+* A `Task` can be used as a `&Scope`, to report to it or to start steps in it. Any
+  thread can do so, and one thread can report to many tasks.
+* `Task::run` is there as well, for a task which is a piece of your code.
 * If the time is known better than from when the task was started and ended here,
   say so with `took`.
 

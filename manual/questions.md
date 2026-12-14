@@ -6,19 +6,20 @@ A command can ask the user something while it runs:
 use std::fs;
 
 use anyhow::Result;
-use fanfare::Confirm;
+use fanfare::Scope;
 
-fn clean(yes: bool) -> Result<()> {
+fn clean(scope: &Scope, yes: bool) -> Result<()> {
     if !yes {
-        let confirm = Confirm::new("delete 14 images?", "pass `--yes` to agree to it");
+        let confirm = scope.confirm("delete 14 images?", "pass `--yes` to agree to it");
 
         if !confirm.ask()? {
-            fanfare::skip("deleting images", "not agreed to");
+            scope.step("deleting images").skip("not agreed to");
             return Ok(());
         }
     }
 
-    fanfare::step("deleting images", || fs::remove_dir_all("images"))?;
+    let step = scope.step("deleting images");
+    step.run(|_| fs::remove_dir_all("images"))?;
     Ok(())
 }
 ```
@@ -35,9 +36,9 @@ others go on:
 
 | | Answered with | Enter alone |
 |---|---|---|
-| `Confirm` | yes or no | no, or yes with `default_yes` |
-| `Input` | something which is typed | asks again, or what is given to `default` |
-| `Secret` | something nobody should see | asks again |
+| `confirm` | yes or no | no, or yes with `default_yes` |
+| `input` | something which is typed | asks again, or what is given to `default` |
+| `secret` | something nobody should see | asks again |
 
 * What is drawn makes way for the question. Other tasks go on behind it, and are
   shown again after it.
@@ -50,7 +51,7 @@ others go on:
 ?    ask web    publish web for everyone to see? [y/N]
 ```
 
-What is typed for a `Secret` is not shown, and is in no error and no
+What is typed for a `secret` is not shown, and is in no error and no
 [test](testing.md). What you do with it after that is up to you.
 
 ## Without a terminal
@@ -74,7 +75,8 @@ goes to a file.
 
 ## Ctrl-C
 
-At Ctrl-C a question ends with an error. Pass it on, as with any other.
+At Ctrl-C a question ends with an error. Pass it on, as with any other. It also fails
+once the task or step it is asked in is over.
 
 ## In a future
 
@@ -82,10 +84,11 @@ At Ctrl-C a question ends with an error. Pass it on, as with any other.
 `ask_async` there:
 
 ```rust
-use fanfare::{Error, Input};
+use fanfare::{Error, Scope};
 
-async fn version(next: &str) -> Result<String, Error> {
-    Input::new("which version?", "pass `--version`")
+async fn version(scope: &Scope, next: &str) -> Result<String, Error> {
+    scope
+        .input("which version?", "pass `--version`")
         .default(next)
         .ask_async()
         .await
@@ -94,18 +97,27 @@ async fn version(next: &str) -> Result<String, Error> {
 
 ## Programs which need the terminal
 
-An editor, `ssh` or `sudo` needs the terminal for itself. Run it in `interactive`, or
-in `interactive_async` for a future. As with a question, what is drawn makes way for
-it:
+An editor, `ssh` or `sudo` needs the terminal for itself. `interactive` waits for its
+turn and then leaves it the terminal, until what it returns is dropped. As with a
+question, what is drawn makes way for it:
 
 ```rust
 use std::io;
 use std::process::{Command, ExitStatus};
 
-fn edit(path: &str) -> io::Result<ExitStatus> {
-    fanfare::interactive(|| Command::new("vi").arg(path).status())
+use fanfare::Scope;
+
+fn edit(scope: &Scope, path: &str) -> io::Result<ExitStatus> {
+    let _terminal = scope.interactive();
+    Command::new("vi").arg(path).status()
 }
 ```
+
+In a future use `interactive_async`, which lets others go on until it is its turn.
+
+Only the task or step which has the terminal, and the steps in it, can ask a question
+in the meantime. Those of others wait until it is dropped. So don't wait for another
+task while you have it: if that one asks something, neither of them goes on.
 
 This doesn't fail without a terminal, since many such programs can do without. If the
 one you run can't, it says so itself.

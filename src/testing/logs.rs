@@ -14,13 +14,11 @@ impl Recorder {
     /// An event is from the task or step whose [`Scope::span`] it happened in.
     ///
     /// The subscriber is usually only there for one thread, and a future is given
-    /// one with [`with_subscriber`]. What is run by [`Parallel`], or wrapped in
-    /// [`inherit`] or [`inherit_async`], has it as well.
+    /// one with [`with_subscriber`]. What is run by [`Parallel`] has it as well, and
+    /// any other thread has to be given it.
     ///
     /// [`Parallel`]: crate::Parallel
     /// [`Scope::span`]: crate::Scope::span
-    /// [`inherit_async`]: crate::inherit_async
-    /// [`inherit`]: crate::inherit
     /// [`with_subscriber`]: tracing::instrument::WithSubscriber::with_subscriber
     ///
     /// # Examples

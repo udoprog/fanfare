@@ -9,19 +9,20 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 use std::{fs, io};
 
-use fanfare::{Interrupt, Watch};
+use fanfare::Scope;
 
-fn serve(changes: &Receiver<String>) -> io::Result<()> {
-    Watch::start("serve").run(|watch| {
-        watch.build("build").run(|_| build())?;
+fn serve(scope: &Scope, changes: &Receiver<String>) -> io::Result<()> {
+    scope.watch("serve").run(|watch| {
+        watch.build("build").run(build)?;
         watch.serving("http://127.0.0.1:8080");
+        let interrupt = watch.interrupt();
 
-        while !Interrupt::current().is_set() {
+        while !interrupt.is_set() {
             if let Ok(path) = changes.recv_timeout(Duration::from_millis(100)) {
                 // The build says why it failed, and there is another one to come.
                 _ = watch
                     .rebuild("build", format_args!("{path} changed"))
-                    .run(|_| build());
+                    .run(build);
             }
         }
 
@@ -29,12 +30,14 @@ fn serve(changes: &Receiver<String>) -> io::Result<()> {
     })
 }
 
-fn build() -> io::Result<()> {
-    fanfare::step("rendering", || fs::write("dist/index.html", "<h1>Docs</h1>"))
+fn build(scope: &Scope) -> io::Result<()> {
+    let step = scope.step("rendering");
+    step.run(|_| fs::write("dist/index.html", "<h1>Docs</h1>"))
 }
 ```
 
-This only describes it. Watching files, serving them and waiting are up to you.
+This only describes it. Watching files, serving them and waiting are up to you. The
+closure is given the `Watch`, which can be used as a `&Scope` too.
 
 In a terminal there is a last line which stays, and says where it can be reached and
 what it is doing:
@@ -60,7 +63,7 @@ Hint: run `quill themes` to list them
 ## Builds
 
 * `build` is for the first one, and `rebuild` for any other, with what it is because
-  of. Both give a [step](tasks.md#by-hand) to `run`.
+  of. Both give a [step](tasks.md#ending) to `run`.
 * A build which fails doesn't fail the command. Leave its error at that, as above,
   unless it makes no sense to go on. The first build is one where it often doesn't.
 * If it turns out that there is nothing to build, `skip` it with the reason.
@@ -80,4 +83,5 @@ then 130:
 ✓   5.0s quill serve · 2 builds
 ```
 
-A `Watch` is always a task of its own, even if it is started in another one.
+A `Watch` is always a task of its own, even if it is started in another one. It is
+cancelled if it is dropped without being ended.

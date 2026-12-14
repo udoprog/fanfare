@@ -23,7 +23,7 @@ use crate::report::AnyError;
 /// Run the same thing for many items, each as a task of one group.
 ///
 /// Each item comes with the name of its task, and the body is given the [`Scope`]
-/// of that task. A task ends with what its body returns, as a [`step()`] does, and
+/// of that task. A task ends with what its body returns, as with [`Step::run`], and
 /// an error is told by the task it failed. Call [`Scope::skip_task`] in the body if
 /// it turns out that there is nothing to do.
 ///
@@ -38,23 +38,24 @@ use crate::report::AnyError;
 /// ```
 /// use std::io;
 ///
-/// use fanfare::Parallel;
+/// use fanfare::{Error, Scope};
 ///
-/// let repos = [("kick", 3), ("trug", 4)];
+/// fn upgrade_all(scope: &Scope, repos: &[&str]) -> Result<Vec<usize>, Error> {
+///     scope
+///         .parallel("upgrade")
+///         .at_once(8)
+///         .run(repos.iter().map(|repo| (repo, *repo)), upgrade)
+///         .into_result()
+/// }
 ///
-/// let changed = Parallel::new("upgrade")
-///     .at_once(8)
-///     .run(repos, |scope, files| {
-///         scope.result(format_args!("{files} files changed"));
-///         io::Result::Ok(files)
-///     })
-///     .into_result()?;
-///
-/// assert_eq!(changed, [3, 4]);
-/// # Ok::<_, fanfare::Error>(())
+/// fn upgrade(scope: &Scope, repo: &str) -> io::Result<usize> {
+///     scope.activity(repo);
+///     scope.result("3 files changed");
+///     Ok(3)
+/// }
 /// ```
 ///
-/// [`step()`]: crate::step()
+/// [`Step::run`]: crate::Step::run
 #[derive(Debug)]
 #[must_use = "nothing is done until this is run"]
 pub struct Parallel {
@@ -106,9 +107,11 @@ impl Parallel {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::Parallel;
+    /// use fanfare::{Parallel, Scope};
     ///
-    /// let fetch = Parallel::new("fetch").at_once(32);
+    /// fn fetch(scope: &Scope) -> Parallel {
+    ///     scope.parallel("fetch").at_once(32)
+    /// }
     /// ```
     pub fn at_once(mut self, tasks: usize) -> Self {
         self.at_once = tasks.max(1);
@@ -122,9 +125,13 @@ impl Parallel {
     /// ```
     /// use std::io;
     ///
-    /// use fanfare::{Outcome, Parallel};
+    /// use fanfare::Outcome;
+    /// use fanfare::testing::Recorder;
     ///
-    /// let outcomes = Parallel::new("publish")
+    /// let recorder = Recorder::new();
+    ///
+    /// let outcomes = recorder
+    ///     .parallel("publish")
     ///     .at_once(1)
     ///     .stop_on_failure()
     ///     .run([("core", 1), ("cli", 2)], |_, _| {
@@ -156,11 +163,14 @@ impl Parallel {
     /// ```
     /// use std::io;
     ///
-    /// use fanfare::{Interrupt, Outcome, Parallel};
+    /// use fanfare::testing::Recorder;
+    /// use fanfare::{Interrupt, Outcome};
     ///
+    /// let recorder = Recorder::new();
     /// let interrupt = Interrupt::new();
     ///
-    /// let outcomes = Parallel::new("upgrade")
+    /// let outcomes = recorder
+    ///     .parallel("upgrade")
     ///     .interrupt(&interrupt)
     ///     .run([("kick", ())], |scope, ()| {
     ///         interrupt.set();
@@ -175,7 +185,8 @@ impl Parallel {
         self
     }
 
-    /// Run `body` for each item with the scope of its task, on as many threads as there are tasks at once.
+    /// Run `body` for each item, given the scope of its task, on as many threads as
+    /// there are tasks at once.
     ///
     /// The thread which calls this is one of them. If `body` panics nothing new is
     /// started, and the panic goes on from here once what runs has ended.
@@ -185,11 +196,13 @@ impl Parallel {
     /// ```
     /// use std::fs;
     ///
-    /// use fanfare::Parallel;
+    /// use fanfare::testing::Recorder;
     ///
+    /// let recorder = Recorder::new();
     /// let paths = ["not/there", "not/there/either"];
     ///
-    /// let error = Parallel::new("check")
+    /// let error = recorder
+    ///     .parallel("check")
     ///     .run(paths.map(|path| (path, path)), |_, path| fs::read(path))
     ///     .into_result()
     ///     .unwrap_err();
@@ -269,15 +282,16 @@ impl Parallel {
     /// ```
     /// use std::io;
     ///
-    /// use fanfare::{Parallel, Scope};
+    /// use fanfare::{Error, Scope};
     ///
     /// async fn fetch(scope: Scope, url: &str) -> io::Result<usize> {
     ///     scope.activity(url);
     ///     Ok(url.len())
     /// }
     ///
-    /// async fn fetch_all(urls: &[String]) -> Result<Vec<usize>, fanfare::Error> {
-    ///     Parallel::new("fetch")
+    /// async fn fetch_all(scope: &Scope, urls: &[String]) -> Result<Vec<usize>, Error> {
+    ///     scope
+    ///         .parallel("fetch")
     ///         .run_async(urls.iter().map(|url| (url, url.as_str())), fetch)
     ///         .await
     ///         .into_result()
@@ -440,9 +454,11 @@ impl<I> Run<I> {
 /// ```
 /// use std::io;
 ///
-/// use fanfare::{Outcome, Parallel};
+/// use fanfare::Outcome;
+/// use fanfare::testing::Recorder;
 ///
-/// let outcomes = Parallel::new("check").run([("kick", 1)], |_, n| io::Result::Ok(n));
+/// let recorder = Recorder::new();
+/// let outcomes = recorder.parallel("check").run([("kick", 1)], |_, n| io::Result::Ok(n));
 ///
 /// for outcome in outcomes {
 ///     match outcome {
@@ -455,7 +471,7 @@ impl<I> Run<I> {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome<T, E> {
-    /// It went well, or was [skipped](crate::skip_task()).
+    /// It went well, or was [skipped](Scope::skip_task).
     Ok(T),
     /// It failed, which the user was told.
     Failed(E),
@@ -472,11 +488,13 @@ pub enum Outcome<T, E> {
 /// ```
 /// use std::io;
 ///
-/// use fanfare::{Outcome, Parallel};
+/// use fanfare::Outcome;
+/// use fanfare::testing::Recorder;
 ///
 /// let repos = ["kick", "trug"];
+/// let recorder = Recorder::new();
 ///
-/// let outcomes = Parallel::new("check").run(repos.map(|r| (r, r)), |_, repo| {
+/// let outcomes = recorder.parallel("check").run(repos.map(|r| (r, r)), |_, repo| {
 ///     if repo == "trug" {
 ///         return Err(io::Error::other("no license file"));
 ///     }
@@ -503,9 +521,11 @@ impl<T, E> Outcomes<T, E> {
     /// ```
     /// use std::io;
     ///
-    /// use fanfare::{Outcome, Parallel};
+    /// use fanfare::Outcome;
+    /// use fanfare::testing::Recorder;
     ///
-    /// let outcomes = Parallel::new("check").run([("kick", 1)], |_, n| io::Result::Ok(n));
+    /// let recorder = Recorder::new();
+    /// let outcomes = recorder.parallel("check").run([("kick", 1)], |_, n| io::Result::Ok(n));
     /// assert!(outcomes.iter().all(|outcome| matches!(outcome, Outcome::Ok(1))));
     /// ```
     pub fn iter(&self) -> impl Iterator<Item = &Outcome<T, E>> {
@@ -513,7 +533,7 @@ impl<T, E> Outcomes<T, E> {
     }
 
     /// Get what every task returned, or an error unless all of them went well.
-    /// That includes those which were [skipped](crate::skip_task()).
+    /// That includes those which were [skipped](Scope::skip_task).
     ///
     /// The error says which tasks failed but not why, since the user was already
     /// told by the tasks.
@@ -523,9 +543,11 @@ impl<T, E> Outcomes<T, E> {
     /// ```
     /// use std::io;
     ///
-    /// use fanfare::Parallel;
+    /// use fanfare::testing::Recorder;
     ///
-    /// let outcomes = Parallel::new("check").run([("kick", 1), ("trug", 2)], |_, n| {
+    /// let recorder = Recorder::new();
+    ///
+    /// let outcomes = recorder.parallel("check").run([("kick", 1), ("trug", 2)], |_, n| {
     ///     if n == 2 {
     ///         return Err(io::Error::other("no license file"));
     ///     }
@@ -578,18 +600,22 @@ impl<T, E> IntoIterator for Outcomes<T, E> {
 
 /// What tells [`Parallel`] to start nothing new, such as Ctrl-C.
 ///
-/// Clones of this are one and the same.
+/// [`Scope::interrupt`] is the one to ask whether to stop. Clones of this are one
+/// and the same.
 ///
 /// # Examples
 ///
 /// ```
 /// use std::io;
 ///
-/// use fanfare::{Interrupt, Outcome, Parallel};
+/// use fanfare::testing::Recorder;
+/// use fanfare::{Interrupt, Outcome};
 ///
+/// let recorder = Recorder::new();
 /// let interrupt = Interrupt::new();
 ///
-/// let outcomes = Parallel::new("upgrade")
+/// let outcomes = recorder
+///     .parallel("upgrade")
 ///     .at_once(1)
 ///     .interrupt(&interrupt)
 ///     .run([("kick", 1), ("trug", 2)], |_, n| {
@@ -875,12 +901,13 @@ impl Interrupt {
     /// ```
     /// use std::time::Duration;
     ///
-    /// use fanfare::Interrupt;
+    /// use fanfare::Scope;
+    /// use fanfare::testing::Recorder;
     ///
     /// /// Look for something every now and then. Returns `None` if it was
     /// /// interrupted.
-    /// fn poll<T>(mut look: impl FnMut() -> Option<T>) -> Option<T> {
-    ///     let interrupt = Interrupt::current();
+    /// fn poll<T>(scope: &Scope, mut look: impl FnMut() -> Option<T>) -> Option<T> {
+    ///     let interrupt = scope.interrupt();
     ///
     ///     loop {
     ///         if let Some(found) = look() {
@@ -894,7 +921,7 @@ impl Interrupt {
     /// }
     ///
     /// let mut answers = [None, Some(42)].into_iter();
-    /// assert_eq!(poll(|| answers.next()?), Some(42));
+    /// assert_eq!(poll(&Recorder::new(), || answers.next()?), Some(42));
     /// ```
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
         if let Some(host) = &self.host {
@@ -929,12 +956,15 @@ impl Interrupt {
     /// ```
     /// use std::pin::pin;
     ///
-    /// use fanfare::Interrupt;
+    /// use fanfare::Scope;
     /// use futures_util::future::{Either, select};
     ///
     /// /// Returns `None` if it was interrupted.
-    /// async fn unless_interrupted<T>(work: impl Future<Output = T>) -> Option<T> {
-    ///     let interrupt = Interrupt::current();
+    /// async fn unless_interrupted<T>(
+    ///     scope: Scope,
+    ///     work: impl Future<Output = T>,
+    /// ) -> Option<T> {
+    ///     let interrupt = scope.interrupt();
     ///
     ///     match select(pin!(work), pin!(interrupt.wait_async())).await {
     ///         Either::Left((output, _)) => Some(output),

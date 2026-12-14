@@ -138,7 +138,8 @@ pub fn skip(name: impl fmt::Display, reason: impl fmt::Display) {
 /// }
 ///
 /// let services = [("api", false), ("ledger", true)];
-/// let (_, described) = testing::record(|_| Parallel::new("deploy").run(services, |_, is_frozen| deploy(is_frozen)));
+/// let deploy = |_: &_, is_frozen| deploy(is_frozen);
+/// let (_, described) = testing::record(|_| Parallel::new("deploy").run(services, deploy));
 ///
 /// assert_eq!(described.task("api").outcome(), Outcome::Ok);
 /// assert_eq!(described.task("ledger").outcome(), Outcome::Skipped("frozen until Monday"));
@@ -222,17 +223,20 @@ pub fn result(result: impl fmt::Display) {
 
 /// A size in text, with a unit that fits, such as `48.2 MB`.
 ///
-/// It looks the same as in [`progress_bytes()`] and [`Cell::bytes`].
+/// It looks the same as in [`Scope::progress_bytes`] and [`Cell::bytes`].
 ///
 /// [`Cell::bytes`]: crate::Cell::bytes
 ///
 /// # Examples
 ///
 /// ```
-/// let image = 48_200_000;
+/// use fanfare::Scope;
 ///
-/// fanfare::result(fanfare::bytes(image));
-/// fanfare::result(format_args!("2 layers, {}", fanfare::bytes(image)));
+/// fn pack(scope: &Scope, layers: usize, size: u64) {
+///     scope.result(format_args!("{layers} layers, {}", fanfare::bytes(size)));
+/// }
+///
+/// assert_eq!(fanfare::bytes(48_200_000).to_string(), "48.2 MB");
 /// ```
 pub fn bytes(bytes: u64) -> impl fmt::Display + fmt::Debug + Copy {
     Bytes(bytes)
@@ -282,7 +286,7 @@ pub fn hint(hint: impl fmt::Display) {
     Scope::current().hint(hint);
 }
 
-/// A warning, see [`warning()`].
+/// A warning, see [`Scope::warning`].
 ///
 /// The user is told once this is dropped, which is right away unless it is kept.
 /// It is about the task or step it was made in, wherever that happens, and is
@@ -291,9 +295,14 @@ pub fn hint(hint: impl fmt::Display) {
 /// # Examples
 ///
 /// ```
-/// fanfare::warning("one replica was slow to start")
-///     .hint("run `ship logs web` to see why")
-///     .hint("run `ship scale web` to add another");
+/// use fanfare::Scope;
+///
+/// fn check(scope: &Scope) {
+///     scope
+///         .warning("one replica was slow to start")
+///         .hint("run `ship logs web` to see why")
+///         .hint("run `ship scale web` to add another");
+/// }
 /// ```
 pub struct Warning {
     /// Where it is told, or `None` if there is nobody to tell.
@@ -316,7 +325,11 @@ impl Warning {
     /// # Examples
     ///
     /// ```
-    /// fanfare::warning("not logged in").hint("run `cargo login` first");
+    /// use fanfare::Scope;
+    ///
+    /// fn check(scope: &Scope) {
+    ///     scope.warning("not logged in").hint("run `cargo login` first");
+    /// }
     /// ```
     pub fn hint(mut self, hint: impl fmt::Display) -> Self {
         if self.current.is_some() {
@@ -434,23 +447,24 @@ where
     follow(Surroundings::get(), future)
 }
 
-/// Where something is reported to, which is a task, a step or what is outside of
-/// them.
+/// Where something is reported to, which is an application, a task or a step.
 ///
-/// [`Task`], [`Step`] and [`Watch`] dereference to theirs, so a function which
-/// takes a `&Scope` works for any of them. It can report and start things, but
-/// not end what it belongs to.
+/// [`App`], [`Task`], [`Step`] and [`Watch`] dereference to theirs, so a function
+/// which takes a `&Scope` works for any of them. It can report and start things,
+/// but not end what it belongs to.
 ///
 /// A clone is cheap and reports to the same place, so give one to a thread or a
 /// future which runs by itself. Once the task or step is over, what is reported
 /// is ignored.
+///
+/// [`App`]: crate::App
 ///
 /// # Examples
 ///
 /// ```
 /// use std::{io, thread};
 ///
-/// use fanfare::{Scope, Step};
+/// use fanfare::Scope;
 ///
 /// fn copy(scope: &Scope) -> io::Result<()> {
 ///     thread::scope(|threads| {
@@ -463,8 +477,9 @@ where
 ///     Ok(())
 /// }
 ///
-/// Step::start("copying").run(copy)?;
-/// # io::Result::Ok(())
+/// fn install(scope: &Scope) -> io::Result<()> {
+///     scope.step("copying").run(copy)
+/// }
 /// ```
 #[derive(Clone)]
 pub struct Scope(
@@ -663,12 +678,11 @@ impl Scope {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::Step;
+    /// use fanfare::Scope;
     ///
-    /// let changed = 3;
-    /// let step = Step::start("formatting");
-    /// step.result(format_args!("{changed} files changed"));
-    /// step.ok();
+    /// fn format(scope: &Scope, changed: usize) {
+    ///     scope.result(format_args!("{changed} files changed"));
+    /// }
     /// ```
     pub fn result(&self, result: impl fmt::Display) {
         self.tell(|| Feedback::Result(text(result)));
@@ -723,12 +737,12 @@ impl Scope {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::Step;
+    /// use fanfare::Scope;
     ///
-    /// let step = Step::start("publishing");
-    /// step.result("uploaded as a draft");
-    /// step.hint("run `ship release` to make it public");
-    /// step.ok();
+    /// fn publish(scope: &Scope) {
+    ///     scope.result("uploaded as a draft");
+    ///     scope.hint("run `ship release` to make it public");
+    /// }
     /// ```
     pub fn hint(&self, hint: impl fmt::Display) {
         self.tell(|| Feedback::Hint(text(hint)));
@@ -797,17 +811,13 @@ impl Scope {
     /// # Examples
     ///
     /// ```
-    /// use std::io;
+    /// use fanfare::{Diagnostic, Scope};
     ///
-    /// use fanfare::{Diagnostic, Group};
-    ///
-    /// let group = Group::start("check", 1);
-    ///
-    /// group.task("web").run(|scope| {
-    ///     scope.emit(Diagnostic::error("unknown key `tiemout`"));
-    ///     io::Result::Ok(())
-    /// })?;
-    /// # io::Result::Ok(())
+    /// fn check(scope: &Scope, manifest: &str) {
+    ///     if manifest.contains("tiemout") {
+    ///         scope.emit(Diagnostic::error("unknown key `tiemout`"));
+    ///     }
+    /// }
     /// ```
     pub fn emit(&self, diagnostic: Diagnostic) {
         if let Some(current) = self.running() {
@@ -926,19 +936,18 @@ impl fmt::Debug for Scope {
 /// Tasks which belong together, such as a command and everything it is run for.
 ///
 /// This is for applications which start and end tasks by hand, such as with a
-/// scheduler of their own. Use [`Parallel`](crate::Parallel) for any other. The
-/// group is over once this is dropped, which cancels the tasks still running in
-/// it.
+/// scheduler of their own. Use [`Scope::parallel`] for any other. The group is over
+/// once this is dropped, which cancels the tasks still running in it.
 ///
-/// A group which is started in a task or step is a part of that, and is over
-/// once that ends.
+/// One which is started from the scope of a task or step is a part of that, and is
+/// over once that ends.
 ///
 /// # Examples
 ///
 /// ```
 /// use std::collections::HashMap;
 ///
-/// use fanfare::Group;
+/// use fanfare::Scope;
 ///
 /// enum Event {
 ///     Started(u32, &'static str),
@@ -946,35 +955,29 @@ impl fmt::Debug for Scope {
 ///     Exited(u32, i32),
 /// }
 ///
-/// let events = [
-///     Event::Started(1, "test"),
-///     Event::Started(2, "clippy"),
-///     Event::Printed(1, "running 3 tests\n"),
-///     Event::Exited(2, 0),
-///     Event::Exited(1, 101),
-/// ];
+/// fn run(scope: &Scope, events: impl IntoIterator<Item = Event>) {
+///     let group = scope.group("ci", None);
+///     let mut tasks = HashMap::new();
 ///
-/// let group = Group::start("ci", 2);
-/// let mut tasks = HashMap::new();
-///
-/// for event in events {
-///     match event {
-///         Event::Started(id, name) => {
-///             tasks.insert(id, group.task(name));
-///         }
-///         Event::Printed(id, line) => {
-///             if let Some(task) = tasks.get(&id) {
-///                 task.output(line);
+///     for event in events {
+///         match event {
+///             Event::Started(id, name) => {
+///                 tasks.insert(id, group.task(name));
 ///             }
-///         }
-///         Event::Exited(id, code) => {
-///             if let Some(task) = tasks.remove(&id) {
-///                 task.result(format_args!("exit code {code}"));
+///             Event::Printed(id, line) => {
+///                 if let Some(task) = tasks.get(&id) {
+///                     task.output(line);
+///                 }
+///             }
+///             Event::Exited(id, code) => {
+///                 if let Some(task) = tasks.remove(&id) {
+///                     task.result(format_args!("exit code {code}"));
 ///
-///                 if code == 0 {
-///                     task.ok();
-///                 } else {
-///                     task.fail();
+///                     if code == 0 {
+///                         task.ok();
+///                     } else {
+///                         task.fail();
+///                     }
 ///                 }
 ///             }
 ///         }
@@ -1035,10 +1038,13 @@ impl Group {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::Group;
+    /// use fanfare::Scope;
     ///
-    /// let group = Group::start("upgrade", None);
-    /// group.total(12);
+    /// fn upgrade(scope: &Scope, repos: impl Iterator<Item = String>) {
+    ///     let group = scope.group("upgrade", None);
+    ///     let repos = repos.collect::<Vec<_>>();
+    ///     group.total(repos.len());
+    /// }
     /// ```
     pub fn total(&self, total: usize) {
         if let Some(current) = &self.current {
@@ -1054,23 +1060,27 @@ impl Group {
     /// # Examples
     ///
     /// ```
-    /// use std::fs;
+    /// use std::path::Path;
+    /// use std::{fs, io};
     ///
-    /// use fanfare::Group;
+    /// use fanfare::Scope;
     ///
-    /// let group = Group::start("clean", 2);
+    /// fn clean(scope: &Scope, paths: &[&Path]) -> io::Result<()> {
+    ///     let group = scope.group("clean", paths.len());
     ///
-    /// for path in ["target/a", "target/b"] {
-    ///     let task = group.task(path);
+    ///     for path in paths {
+    ///         let task = group.task(path.display());
     ///
-    ///     if !fs::exists(path)? {
-    ///         task.skip("not there");
-    ///         continue;
+    ///         if !path.exists() {
+    ///             task.skip("not there");
+    ///             continue;
+    ///         }
+    ///
+    ///         task.run(|_| fs::remove_dir_all(path))?;
     ///     }
     ///
-    ///     task.run(|_| fs::remove_dir_all(path))?;
+    ///     Ok(())
     /// }
-    /// # std::io::Result::Ok(())
     /// ```
     pub fn task(&self, name: impl fmt::Display) -> Task {
         Task(self.start_task(name))
@@ -1115,23 +1125,25 @@ impl fmt::Debug for Group {
 /// it once it ends.
 ///
 /// What is said about it goes through its [`Scope`], which this dereferences to.
-/// That is about the task no matter what is current. Functions like
-/// [`activity()`] and [`step()`] only apply to it in [`run`].
 ///
 /// # Examples
 ///
 /// ```
-/// use fanfare::Group;
+/// use fanfare::{Scope, Task};
 ///
-/// let group = Group::start("deploy", 1);
-/// let task = group.task("moore");
+/// fn deploy(task: Task) {
+///     let step = task.step("uploading");
+///     step.progress_bytes(512, 1024);
+///     step.ok();
 ///
-/// let step = task.step("uploading");
-/// step.progress_bytes(512, 1024);
-/// step.ok();
+///     task.result("2 services restarted");
+///     task.ok();
+/// }
 ///
-/// task.result("2 services restarted");
-/// task.ok();
+/// fn deploy_all(scope: &Scope) {
+///     let group = scope.group("deploy", 1);
+///     deploy(group.task("moore"));
+/// }
 /// ```
 ///
 /// [`ok`]: Task::ok
@@ -1143,11 +1155,12 @@ impl fmt::Debug for Group {
 #[must_use = "the task is cancelled if this is dropped"]
 pub struct Task(pub(crate) Node);
 
-/// A step which is started and ended by hand.
+/// A step, see [`Scope::step`].
 ///
-/// This is for steps which don't begin and end with a piece of code, such as
-/// those of another program which tells about them. Use [`step()`] for any
-/// other.
+/// Use [`run`] for what can fail, as it ends this with the error. Returning early
+/// with a `?` otherwise drops this, which is then shown as cancelled. Ending it by
+/// hand is for what can't fail, or doesn't begin and end with a piece of code, such
+/// as the steps of another program which tells about them.
 ///
 /// It is cancelled if it is dropped before it was ended with [`ok`], [`fail`],
 /// [`fail_with`], [`skip`], [`end`] or [`run`]. So are the steps still running in
@@ -1161,31 +1174,33 @@ pub struct Task(pub(crate) Node);
 /// use std::collections::HashMap;
 /// use std::time::Duration;
 ///
-/// use fanfare::Step;
+/// use fanfare::Scope;
 ///
-/// let messages = ["start unit", "start docs", "ok docs 120", "failed unit 2500"];
-/// let mut steps = HashMap::new();
+/// /// Takes messages such as `start unit` and `ok unit 120`.
+/// fn follow<'a>(scope: &Scope, messages: impl IntoIterator<Item = &'a str>) {
+///     let mut steps = HashMap::new();
 ///
-/// for message in messages {
-///     let mut words = message.split(' ');
-///     let (Some(kind), Some(name)) = (words.next(), words.next()) else {
-///         continue;
-///     };
+///     for message in messages {
+///         let mut words = message.split(' ');
+///         let (Some(kind), Some(name)) = (words.next(), words.next()) else {
+///             continue;
+///         };
 ///
-///     if kind == "start" {
-///         steps.insert(name, Step::start(name));
-///         continue;
-///     }
+///         if kind == "start" {
+///             steps.insert(name, scope.step(name));
+///             continue;
+///         }
 ///
-///     let millis = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+///         let millis = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);
 ///
-///     if let Some(step) = steps.remove(name) {
-///         let step = step.took(Duration::from_millis(millis));
+///         if let Some(step) = steps.remove(name) {
+///             let step = step.took(Duration::from_millis(millis));
 ///
-///         if kind == "ok" {
-///             step.ok();
-///         } else {
-///             step.fail();
+///             if kind == "ok" {
+///                 step.ok();
+///             } else {
+///                 step.fail();
+///             }
 ///         }
 ///     }
 /// }
@@ -1221,9 +1236,9 @@ impl Step {
 }
 
 /// How tasks and steps end, which is the same for both. `$var` is what one is
-/// called in the examples, and `$start` starts it.
+/// called in the examples.
 macro_rules! handle {
-    ($ty:ident, $var:literal, $start:literal) => {
+    ($ty:ident, $var:literal) => {
         impl $ty {
             /// Run `body` as all that is left of this.
             ///
@@ -1236,16 +1251,16 @@ macro_rules! handle {
             /// ```
             /// use std::{fs, io};
             ///
-            /// use fanfare::{Group, Scope, Step};
+            #[doc = concat!("use fanfare::{Scope, ", stringify!($ty), "};")]
             ///
-            /// fn read(scope: &Scope) -> io::Result<Vec<u8>> {
-            ///     scope.activity("not/there");
-            ///     fs::read("not/there")
+            /// fn read(scope: &Scope) -> io::Result<String> {
+            ///     scope.activity("ship.toml");
+            ///     fs::read_to_string("ship.toml")
             /// }
             ///
-            #[doc = $start]
-            #[doc = concat!("let error = ", $var, ".run(read).unwrap_err();")]
-            /// assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            #[doc = concat!("fn run(", $var, ": ", stringify!($ty), ") -> io::Result<String> {")]
+            #[doc = concat!("    ", $var, ".run(read)")]
+            /// }
             /// ```
             pub fn run<T, E, M>(self, body: impl FnOnce(&Scope) -> Result<T, E>) -> Result<T, E>
             where
@@ -1266,15 +1281,14 @@ macro_rules! handle {
             /// ```
             /// use std::io;
             ///
-            /// use fanfare::{Group, Scope, Step};
+            #[doc = concat!("use fanfare::{Scope, ", stringify!($ty), "};")]
             ///
             /// async fn fetch(scope: Scope) -> io::Result<()> {
             ///     scope.result("up to date");
             ///     Ok(())
             /// }
             ///
-            /// async fn run() -> io::Result<()> {
-            #[doc = concat!("    ", $start)]
+            #[doc = concat!("async fn run(", $var, ": ", stringify!($ty), ") -> io::Result<()> {")]
             #[doc = concat!("    ", $var, ".run_async(fetch).await")]
             /// }
             /// ```
@@ -1297,13 +1311,14 @@ macro_rules! handle {
             /// # Examples
             ///
             /// ```
-            /// use std::fs;
+            /// use std::{fs, io};
             ///
-            /// use fanfare::{Group, Step};
+            #[doc = concat!("use fanfare::", stringify!($ty), ";")]
             ///
-            #[doc = $start]
-            #[doc = concat!("let result = ", $var, ".end(fs::read(\"not/there\"));")]
-            /// assert!(result.is_err());
+            #[doc = concat!("fn read(", $var, ": ", stringify!($ty), ") -> io::Result<String> {")]
+            ///     let settings = fs::read_to_string("ship.toml");
+            #[doc = concat!("    ", $var, ".end(settings)")]
+            /// }
             /// ```
             pub fn end<T, E, M>(self, result: Result<T, E>) -> Result<T, E>
             where
@@ -1321,10 +1336,11 @@ macro_rules! handle {
             /// ```
             /// use std::time::Duration;
             ///
-            /// use fanfare::{Group, Step};
+            #[doc = concat!("use fanfare::", stringify!($ty), ";")]
             ///
-            #[doc = $start]
-            #[doc = concat!($var, ".took(Duration::from_millis(1500)).ok();")]
+            #[doc = concat!("fn end(", $var, ": ", stringify!($ty), ") {")]
+            #[doc = concat!("    ", $var, ".took(Duration::from_millis(1500)).ok();")]
+            /// }
             /// ```
             pub fn took(mut self, took: Duration) -> Self {
                 self.0.took = Some(took);
@@ -1336,10 +1352,11 @@ macro_rules! handle {
             /// # Examples
             ///
             /// ```
-            /// use fanfare::{Group, Step};
+            #[doc = concat!("use fanfare::", stringify!($ty), ";")]
             ///
-            #[doc = $start]
-            #[doc = concat!($var, ".ok();")]
+            #[doc = concat!("fn end(", $var, ": ", stringify!($ty), ") {")]
+            #[doc = concat!("    ", $var, ".ok();")]
+            /// }
             /// ```
             pub fn ok(self) {
                 self.0.end(Outcome::Ok);
@@ -1354,11 +1371,12 @@ macro_rules! handle {
             /// # Examples
             ///
             /// ```
-            /// use fanfare::{Group, Step};
+            #[doc = concat!("use fanfare::", stringify!($ty), ";")]
             ///
-            #[doc = $start]
-            #[doc = concat!($var, ".result(\"exit code 1\");")]
-            #[doc = concat!($var, ".fail();")]
+            #[doc = concat!("fn end(", $var, ": ", stringify!($ty), ") {")]
+            #[doc = concat!("    ", $var, ".result(\"exit code 1\");")]
+            #[doc = concat!("    ", $var, ".fail();")]
+            /// }
             /// ```
             pub fn fail(self) {
                 self.0.end(Outcome::Failed(None));
@@ -1372,13 +1390,13 @@ macro_rules! handle {
             /// ```
             /// use std::fs;
             ///
-            /// use fanfare::{Group, Step};
+            #[doc = concat!("use fanfare::", stringify!($ty), ";")]
             ///
-            #[doc = $start]
-            ///
-            /// match fs::read("not/there") {
-            #[doc = concat!("    Ok(..) => ", $var, ".ok(),")]
-            #[doc = concat!("    Err(error) => ", $var, ".fail_with(&error),")]
+            #[doc = concat!("fn end(", $var, ": ", stringify!($ty), ") {")]
+            ///     match fs::remove_dir_all("dist") {
+            #[doc = concat!("        Ok(()) => ", $var, ".ok(),")]
+            #[doc = concat!("        Err(error) => ", $var, ".fail_with(&error),")]
+            ///     }
             /// }
             /// ```
             pub fn fail_with<M>(self, error: &impl AnyError<M>) {
@@ -1390,10 +1408,11 @@ macro_rules! handle {
             /// # Examples
             ///
             /// ```
-            /// use fanfare::{Group, Step};
+            #[doc = concat!("use fanfare::", stringify!($ty), ";")]
             ///
-            #[doc = $start]
-            #[doc = concat!($var, ".skip(\"already up to date\");")]
+            #[doc = concat!("fn end(", $var, ": ", stringify!($ty), ") {")]
+            #[doc = concat!("    ", $var, ".skip(\"already up to date\");")]
+            /// }
             /// ```
             pub fn skip(self, reason: impl fmt::Display) {
                 let reason = text(reason);
@@ -1417,12 +1436,8 @@ macro_rules! handle {
     };
 }
 
-handle!(
-    Task,
-    "task",
-    "let task = Group::start(\"upgrade\", 1).task(\"kick\");"
-);
-handle!(Step, "step", "let step = Step::start(\"building\");");
+handle!(Task, "task");
+handle!(Step, "step");
 
 /// A task or step, which is cancelled when dropped unless it was ended.
 pub(crate) struct Node {

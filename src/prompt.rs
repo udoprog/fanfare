@@ -38,7 +38,7 @@ use crate::terminal::{Suspended, Terminal};
 /// How often whoever waits for the user looks whether that is still needed.
 const INTERVAL: Duration = Duration::from_millis(50);
 
-/// A question which is answered with yes or no.
+/// A question which is answered with yes or no, see [`Scope::confirm`].
 ///
 /// While it is asked, what is running makes way for it and goes on behind it. One
 /// question is asked at a time, and others wait for their turn. An answer which
@@ -53,14 +53,8 @@ const INTERVAL: Duration = Duration::from_millis(50);
 ///
 /// # Ctrl-C
 ///
-/// In an [`App`], Ctrl-C ends the question with an error. It is to be passed on,
-/// and the run then ends with the exit code 130.
-///
-/// # Outside of an `App`
-///
-/// Questions work without an [`App`] too, and look the same. Nothing is drawn
-/// then which has to make way, and Ctrl-C ends the program as it does anywhere
-/// else.
+/// Ctrl-C ends the question with an error. It is to be passed on, and the [`App`]
+/// then ends with the exit code 130.
 ///
 /// # Tests
 ///
@@ -71,24 +65,23 @@ const INTERVAL: Duration = Duration::from_millis(50);
 ///
 /// ```
 /// use fanfare::testing::Recorder;
-/// use fanfare::{Confirm, Error};
+/// use fanfare::{Error, Scope};
 ///
-/// fn clean(yes: bool) -> Result<bool, Error> {
-///     fanfare::step("removing old images", || {
+/// fn clean(scope: &Scope, yes: bool) -> Result<bool, Error> {
+///     scope.step("removing old images").run(|scope| {
 ///         let question = "delete 14 images older than 90 days?";
 ///
-///         if !yes && !Confirm::new(question, "pass `--yes` to agree to it").ask()? {
+///         if !yes && !scope.confirm(question, "pass `--yes` to agree to it").ask()? {
 ///             return Ok(false);
 ///         }
 ///
-///         fanfare::result("14 images");
+///         scope.result("14 images");
 ///         Ok(true)
 ///     })
 /// }
 ///
 /// let recorder = Recorder::new().answer("delete 14 images older than 90 days?", "y");
-/// let (cleaned, _) = recorder.record(|_| clean(false));
-/// assert!(cleaned?);
+/// assert!(clean(&recorder, false)?);
 /// # Ok::<_, Error>(())
 /// ```
 ///
@@ -125,19 +118,17 @@ impl Confirm {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::Confirm;
     /// use fanfare::testing::Recorder;
+    /// use fanfare::{Error, Scope};
+    ///
+    /// fn may_open(scope: &Scope) -> Result<bool, Error> {
+    ///     let question = scope.confirm("open the changelog?", "pass `--open` or `--no-open`");
+    ///     question.default_yes().ask()
+    /// }
     ///
     /// let recorder = Recorder::new().answer("open the changelog?", "");
-    ///
-    /// let (open, _) = recorder.record(|_| {
-    ///     Confirm::new("open the changelog?", "pass `--open` or `--no-open`")
-    ///         .default_yes()
-    ///         .ask()
-    /// });
-    ///
-    /// assert!(open?);
-    /// # Ok::<_, fanfare::Error>(())
+    /// assert!(may_open(&recorder)?);
+    /// # Ok::<_, Error>(())
     /// ```
     pub fn default_yes(mut self) -> Self {
         self.0.kind = Kind::Confirm { default: true };
@@ -156,10 +147,10 @@ impl Confirm {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Confirm, Error};
+    /// use fanfare::{Error, Scope};
     ///
-    /// fn may_publish() -> Result<bool, Error> {
-    ///     Confirm::new("publish 3 crates?", "pass `--yes` to publish them").ask()
+    /// fn may_publish(scope: &Scope) -> Result<bool, Error> {
+    ///     scope.confirm("publish 3 crates?", "pass `--yes` to publish them").ask()
     /// }
     /// ```
     pub fn ask(self) -> Result<bool, Error> {
@@ -177,10 +168,11 @@ impl Confirm {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Confirm, Error};
+    /// use fanfare::{Error, Scope};
     ///
-    /// async fn may_publish() -> Result<bool, Error> {
-    ///     Confirm::new("publish 3 crates?", "pass `--yes` to publish them")
+    /// async fn may_publish(scope: Scope) -> Result<bool, Error> {
+    ///     scope
+    ///         .confirm("publish 3 crates?", "pass `--yes` to publish them")
     ///         .ask_async()
     ///         .await
     /// }
@@ -190,7 +182,8 @@ impl Confirm {
     }
 }
 
-/// A question which is answered by typing something, such as a name.
+/// A question which is answered by typing something, such as a name, see
+/// [`Scope::input`].
 ///
 /// See [`Confirm`] for what all questions have in common, and [`Secret`] for what
 /// nobody should see.
@@ -199,20 +192,19 @@ impl Confirm {
 ///
 /// ```
 /// use fanfare::testing::Recorder;
-/// use fanfare::{Error, Input};
+/// use fanfare::{Error, Scope};
 ///
-/// fn version(next: &str) -> Result<String, Error> {
-///     Input::new("which version?", "pass `--version`").default(next).ask()
+/// fn version(scope: &Scope, next: &str) -> Result<String, Error> {
+///     let question = scope.input("which version?", "pass `--version`");
+///     question.default(next).ask()
 /// }
 ///
 /// let recorder = Recorder::new()
 ///     .answer("which version?", "2.0.0")
 ///     .answer("which version?", "");
 ///
-/// let (versions, _) = recorder.record(|_| [version("1.8.3"), version("1.8.3")]);
-/// let [typed, default] = versions;
-/// assert_eq!(typed?, "2.0.0");
-/// assert_eq!(default?, "1.8.3");
+/// assert_eq!(version(&recorder, "1.8.3")?, "2.0.0");
+/// assert_eq!(version(&recorder, "1.8.3")?, "1.8.3");
 /// # Ok::<_, Error>(())
 /// ```
 #[derive(Clone, Debug)]
@@ -248,10 +240,11 @@ impl Input {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::Input;
+    /// use fanfare::{Input, Scope};
     ///
-    /// let input = Input::new("which version?", "pass `--version`").default("1.8.3");
-    /// # drop(input);
+    /// fn version(scope: &Scope) -> Input {
+    ///     scope.input("which version?", "pass `--version`").default("1.8.3")
+    /// }
     /// ```
     pub fn default(mut self, answer: impl fmt::Display) -> Self {
         self.0.kind = Kind::Input {
@@ -272,10 +265,10 @@ impl Input {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Error, Input};
+    /// use fanfare::{Error, Scope};
     ///
-    /// fn name() -> Result<String, Error> {
-    ///     Input::new("what is it called?", "pass `--name`").ask()
+    /// fn name(scope: &Scope) -> Result<String, Error> {
+    ///     scope.input("what is it called?", "pass `--name`").ask()
     /// }
     /// ```
     pub fn ask(self) -> Result<String, Error> {
@@ -293,10 +286,10 @@ impl Input {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Error, Input};
+    /// use fanfare::{Error, Scope};
     ///
-    /// async fn name() -> Result<String, Error> {
-    ///     Input::new("what is it called?", "pass `--name`").ask_async().await
+    /// async fn name(scope: Scope) -> Result<String, Error> {
+    ///     scope.input("what is it called?", "pass `--name`").ask_async().await
     /// }
     /// ```
     pub async fn ask_async(self) -> Result<String, Error> {
@@ -305,7 +298,7 @@ impl Input {
 }
 
 /// A question which is answered with something nobody should see, such as a
-/// password.
+/// password, see [`Scope::secret`].
 ///
 /// Nothing is shown while it is typed, and only that it was given is shown after
 /// that. It is in no error and in nothing a test records. What happens to it
@@ -317,18 +310,17 @@ impl Input {
 ///
 /// ```
 /// use fanfare::testing::Recorder;
-/// use fanfare::{Error, Secret};
+/// use fanfare::{Error, Scope};
 ///
-/// fn login(registry: &str) -> Result<usize, Error> {
+/// fn login(scope: &Scope, registry: &str) -> Result<usize, Error> {
 ///     let question = format!("password for {registry}?");
-///     let password = Secret::new(question, "set `REGISTRY_PASSWORD`").ask()?;
+///     let password = scope.secret(question, "set `REGISTRY_PASSWORD`").ask()?;
 ///     Ok(password.len())
 /// }
 ///
 /// let recorder = Recorder::new().answer("password for example.com?", "hunter2");
-/// let (length, described) = recorder.record(|_| login("example.com"));
-/// assert_eq!(length?, 7);
-/// assert!(!described.to_string().contains("hunter2"));
+/// assert_eq!(login(&recorder, "example.com")?, 7);
+/// assert!(!recorder.end().to_string().contains("hunter2"));
 /// # Ok::<_, Error>(())
 /// ```
 #[derive(Clone, Debug)]
@@ -365,10 +357,10 @@ impl Secret {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Error, Secret};
+    /// use fanfare::{Error, Scope};
     ///
-    /// fn password() -> Result<String, Error> {
-    ///     Secret::new("password for example.com?", "set `REGISTRY_PASSWORD`").ask()
+    /// fn password(scope: &Scope) -> Result<String, Error> {
+    ///     scope.secret("password for example.com?", "set `REGISTRY_PASSWORD`").ask()
     /// }
     /// ```
     pub fn ask(self) -> Result<String, Error> {
@@ -386,10 +378,11 @@ impl Secret {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::{Error, Secret};
+    /// use fanfare::{Error, Scope};
     ///
-    /// async fn password() -> Result<String, Error> {
-    ///     Secret::new("password for example.com?", "set `REGISTRY_PASSWORD`")
+    /// async fn password(scope: Scope) -> Result<String, Error> {
+    ///     scope
+    ///         .secret("password for example.com?", "set `REGISTRY_PASSWORD`")
     ///         .ask_async()
     ///         .await
     /// }

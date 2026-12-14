@@ -139,6 +139,7 @@ dependencies = [
  "rustix",
  "similar",
  "terminal_size",
+ "tracing",
  "tracing-core",
  "tracing-log",
  "tracing-subscriber",

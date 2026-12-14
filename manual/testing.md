@@ -148,10 +148,30 @@ assert_eq!(described.task("uploading").outcome(), Outcome::Cancelled);
 
 ## Logs
 
-What is logged with `tracing` in `testing::record` is recorded at every level. The `log` crate only has one
-logger for the whole process, so its events aren't recorded unless you install one.
-The docs of [`testing`](https://docs.rs/fanfare/latest/fanfare/testing/index.html#log-events)
-show how.
+Give your test a `tracing` subscriber with the layer of the recorder to record what is
+logged:
+
+```rust
+use fanfare::testing::Recorder;
+use tracing_subscriber::prelude::*;
+
+let recorder = Recorder::new();
+let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
+
+tracing::subscriber::with_default(subscriber, || {
+    let step = recorder.step("pulling");
+    step.span().in_scope(|| tracing::info!("using cached layers"));
+    step.ok();
+});
+
+let described = recorder.end();
+assert_eq!(described.task("pulling").logs()[0].message(), "using cached layers");
+```
+
+The `log` crate only has one logger for the whole process, so its events aren't
+recorded unless you install one. The docs of
+[`testing`](https://docs.rs/fanfare/latest/fanfare/testing/index.html#log-events) show
+how.
 
 [`testing`]: https://docs.rs/fanfare/latest/fanfare/testing/index.html
 [`Scope`]: https://docs.rs/fanfare/latest/fanfare/struct.Scope.html

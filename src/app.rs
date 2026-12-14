@@ -37,7 +37,7 @@ use self::presenter::Presenter;
 use crate::describe::{Scope, inherit_async};
 use crate::error::Error;
 use crate::host::Host;
-use crate::log::Filter;
+use crate::log::{Filter, LogLayer};
 use crate::model::{Current, Entered, Level};
 use crate::prompt::Keyboard;
 use crate::report::{AnyError, Errors, Report};
@@ -94,8 +94,11 @@ const PANICKED: u8 = 101;
 ///
 /// The application is heard from `info` and everything else from `warn`. The
 /// [`Flags`] change the former, and `RUST_LOG` both, as in
-/// `RUST_LOG=debug,hyper=off`. An application which has set up a subscriber or a
-/// logger before this keeps it, see [`LogLayer`].
+/// `RUST_LOG=debug,hyper=off`. Use [`Scope::span`] to say which task an event is
+/// from.
+///
+/// An application which has set up a subscriber or a logger before this keeps it.
+/// Its logs are only shown if it is connected with [`AppBuilder::logs`].
 ///
 /// # Examples
 ///
@@ -120,7 +123,6 @@ const PANICKED: u8 = 101;
 /// ```
 ///
 /// [Results]: crate::List
-/// [`LogLayer`]: crate::LogLayer
 /// [`Parallel`]: crate::Parallel
 /// [`end`]: App::end
 /// [`run_async`]: App::run_async
@@ -156,6 +158,7 @@ impl App {
             accent: Accent::default(),
             flags: Flags::default(),
             errors: Errors::new(),
+            logs: None,
             host: None,
         }
     }
@@ -306,6 +309,7 @@ pub struct AppBuilder {
     flags: Flags,
     errors: Errors,
     crates: Vec<String>,
+    logs: Option<LogLayer>,
     host: Option<Arc<dyn Host>>,
 }
 
@@ -398,6 +402,33 @@ impl AppBuilder {
         self
     }
 
+    /// Take in what is logged through `layer`, which the application has put in a
+    /// subscriber of its own.
+    ///
+    /// No subscriber or logger is installed then, and neither the [`Flags`] nor
+    /// `RUST_LOG` have a say in what is logged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{App, LogLayer};
+    /// use tracing_subscriber::filter::LevelFilter;
+    /// use tracing_subscriber::prelude::*;
+    ///
+    /// let layer = LogLayer::new();
+    ///
+    /// tracing_subscriber::registry()
+    ///     .with(layer.clone().with_filter(LevelFilter::INFO))
+    ///     .init();
+    ///
+    /// let app = App::builder("ship").logs(&layer).start();
+    /// # drop(app);
+    /// ```
+    pub fn logs(mut self, layer: &LogLayer) -> Self {
+        self.logs = Some(layer.clone());
+        self
+    }
+
     /// Run in something other than this process, see [`Host`].
     #[doc(hidden)]
     pub fn host(mut self, host: Arc<dyn Host>) -> Self {
@@ -425,7 +456,7 @@ impl AppBuilder {
     pub fn start(mut self) -> App {
         if let Some(host) = self.host.take() {
             let (mut app, filter) = App::new(self, hosted::outside(&host));
-            app.dispatch = Some(hosted::install(&host, &app.presenter, filter));
+            app.dispatch = hosted::install(&host, &app.presenter, filter);
             return app;
         }
 
@@ -464,8 +495,10 @@ type SizeFn = dyn Fn() -> Option<Size> + Send + Sync;
 
 impl App {
     /// Set up a run which leaves the process alone. Nothing is logged until the
-    /// filter is in place.
-    fn new(builder: AppBuilder, outside: Outside) -> (Self, Filter) {
+    /// filter is in place. There is none if the application takes in logs itself.
+    fn new(mut builder: AppBuilder, outside: Outside) -> (Self, Option<Filter>) {
+        let logs = builder.logs.take();
+
         let AppBuilder {
             name,
             accent,
@@ -484,10 +517,17 @@ impl App {
             Verbosity::Trace => Level::Trace,
         };
 
-        let directives = env("RUST_LOG");
-        let directives = directives.as_ref().map(|value| value.to_string_lossy());
-        let filter = Filter::new(crates, level, directives.as_deref());
+        let filter = logs.is_none().then(|| {
+            let directives = env("RUST_LOG");
+            let directives = directives.as_ref().map(|value| value.to_string_lossy());
+            Filter::new(crates, level, directives.as_deref())
+        });
+
         let presenter = Arc::new(Presenter::new(builder, &settings, outside));
+
+        if let Some(layer) = logs {
+            layer.connect(Arc::downgrade(&presenter) as _);
+        }
 
         let app = Self {
             scope: Scope(Some(Current::new(presenter.clone(), None))),

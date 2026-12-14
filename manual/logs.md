@@ -35,6 +35,31 @@ dependencies:
 
 Logging an error doesn't make anything fail. Return one for that.
 
+## Which task it is from
+
+An event doesn't say which task or step it is from, only which `tracing` span it
+happened in. Every scope has one to enter, on any thread:
+
+```rust
+use fanfare::Scope;
+use tracing::Instrument;
+
+fn pull(scope: &Scope) {
+    let _logs = scope.span().entered();
+    tracing::info!(count = 12, "using cached layers");
+}
+
+async fn pull_async(scope: Scope) {
+    fetch().instrument(scope.span()).await;
+}
+
+async fn fetch() {
+    tracing::info!(count = 12, "using cached layers");
+}
+```
+
+If there are several, the innermost one counts. The span itself is never shown.
+
 ## Log or describe?
 
 Logs are for somebody who looks into a problem. What everybody should see is better
@@ -98,26 +123,33 @@ warning.
 ## A subscriber of your own
 
 If a `tracing` subscriber or a logger was installed before the `App` is started,
-it stays. The flags and `RUST_LOG` then have no say in what is logged. Add [`LogLayer`]
-to your subscriber to still have events shown with the rest, along with a filter,
-as the layer has none:
+it stays. Add a [`LogLayer`] to your subscriber and give it to the `App` to still have
+events shown with the rest. The flags and `RUST_LOG` then have no say in what is
+logged, so add a filter too, as the layer has none:
 
 ```rust
-use fanfare::LogLayer;
+use fanfare::{App, LogLayer};
 use tracing::Level;
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::prelude::*;
 
-fn install() {
+fn start() -> App {
     let filter = Targets::new()
         .with_default(Level::WARN)
         .with_target("ship", Level::INFO);
 
+    let layer = LogLayer::new();
+
     tracing_subscriber::registry()
-        .with(LogLayer::new().with_filter(filter))
+        .with(layer.clone().with_filter(filter))
         .init();
+
+    App::builder("ship").logs(&layer).start()
 }
 ```
+
+A filter which drops the spans of scopes leaves events without the task they are
+from. Their target is `fanfare::scope` and their level `error`.
 
 [`log`]: https://docs.rs/log
 [`tracing`]: https://docs.rs/tracing

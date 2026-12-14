@@ -23,6 +23,7 @@ pub(crate) mod record;
 pub(crate) mod state;
 
 use std::cell::Cell;
+use std::fmt;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -56,6 +57,12 @@ pub(crate) struct NodeId(u64);
 impl NodeId {
     pub(crate) fn next() -> Self {
         Self(next_id())
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
     }
 }
 
@@ -437,6 +444,10 @@ impl Current {
         }
     }
 
+    pub(crate) fn sink(&self) -> &Arc<dyn Sink> {
+        &self.sink
+    }
+
     pub(crate) fn node(&self) -> Option<NodeId> {
         self.path.last().copied()
     }
@@ -523,14 +534,6 @@ impl Current {
         self.send(Change::Feedback {
             node: self.node(),
             feedback,
-        });
-    }
-
-    /// Log something in the current task or step.
-    pub(crate) fn log(&self, event: LogEvent) {
-        self.send(Change::Log {
-            node: self.node(),
-            event,
         });
     }
 }

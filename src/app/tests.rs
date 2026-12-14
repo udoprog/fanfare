@@ -12,6 +12,7 @@ use std::thread;
 
 use futures_util::future::BoxFuture;
 use tracing::{debug, info, warn};
+use tracing_subscriber::prelude::*;
 
 use super::*;
 use crate::terminal::tests::Buf;
@@ -214,7 +215,9 @@ impl Fake {
     {
         let (app, filter) = App::new(app, outside);
         let presenter = app.presenter.clone();
-        let (dispatch, _) = filter.into_dispatch();
+        let layer = LogLayer::new();
+        layer.connect(Arc::downgrade(&presenter) as _);
+        let (dispatch, _) = filter.unwrap().into_dispatch(layer);
         tracing::dispatcher::with_default(&dispatch, || app.run(|_| body(&presenter)))
     }
 
@@ -2027,4 +2030,36 @@ fn results_which_are_lost_are_told() {
 
     assert_eq!(code, ExitCode::FAILURE);
     fake.assert_shown("✗  error Writing to stdout\n   cause no space left\n");
+}
+
+#[test]
+fn logs_of_a_subscriber_of_the_application() {
+    let fake = Fake::piped().env("RUST_LOG", "off");
+    let layer = LogLayer::new();
+    let subscriber = tracing_subscriber::registry().with(layer.clone());
+
+    tracing::subscriber::with_default(subscriber, || {
+        info!(target: "ship", "too early");
+
+        let (app, filter) = App::new(app().logs(&layer), fake.outside());
+        assert!(filter.is_none());
+
+        let step = app.step("building");
+        step.span().in_scope(|| warn!(target: "ship", "in a step"));
+        info!(target: "ship", "outside");
+        step.ok();
+
+        let presenter = Arc::downgrade(&app.presenter);
+        assert_eq!(app.end(ok()), ExitCode::SUCCESS);
+        assert!(presenter.upgrade().is_none());
+        info!(target: "ship", "too late");
+    });
+
+    fake.assert_shown(
+        "
+!   warn in a step
+    info outside
+✓   0.0s ship building
+",
+    );
 }

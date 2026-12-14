@@ -55,12 +55,15 @@ pub(super) struct Installed {
     _ticker: Sender<()>,
 }
 
-pub(super) fn install(presenter: &Arc<Presenter>, filter: Filter) -> Installed {
+/// Without a `filter`, logs are taken in by the application.
+pub(super) fn install(presenter: &Arc<Presenter>, filter: Option<Filter>) -> Installed {
     Current::set_default(presenter);
 
-    // NB: It only fails if the application has a subscriber or a logger of its
-    // own, which it keeps.
-    _ = log::install(filter);
+    if let Some(filter) = filter {
+        // NB: It only fails if the application has a subscriber or a logger of its
+        // own, which it keeps.
+        _ = log::install(filter, Arc::downgrade(presenter) as _);
+    }
 
     show_panics(Arc::downgrade(presenter));
 

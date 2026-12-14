@@ -1,8 +1,10 @@
 //! Log events from `tracing` and `log`.
 
-use std::cell::Cell;
 use std::error::Error as StdError;
 use std::fmt;
+use std::ptr;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread::{self, ThreadId};
 
 use because::Context as _;
 use tracing_core::dispatcher::{self, Dispatch};
@@ -17,20 +19,32 @@ use tracing_subscriber::registry::{LookupSpan, Registry};
 
 use crate::describe::text;
 use crate::error::{Error, Message};
-use crate::model::{Current, Field, Level, LogEvent, Span};
+use crate::model::{Change, Current, Field, Level, LogEvent, NodeId, Sink, Span};
+
+/// The target of the spans which say what a scope is about.
+const SCOPE_TARGET: &str = "fanfare::scope";
 
 /// Makes `tracing` events part of the output of fanfare.
 ///
-/// Each event is shown with the task or step it happened in. While fanfare is
-/// not running there is nowhere to show them, and they are dropped.
+/// This is for applications with a subscriber of their own. Put it in there, and
+/// connect it to the application with [`AppBuilder::logs`]. Events are dropped
+/// while it isn't connected, or once the application is over.
 ///
-/// This is for applications with a subscriber of their own. It does not filter,
-/// so combine it with a filter such as [`Targets`].
+/// An event is shown with the task or step whose [`Scope::span`] it happened in.
+///
+/// It does not filter, so combine it with a filter such as [`Targets`]. One which
+/// drops the spans of fanfare, which have the target `fanfare::scope` and the
+/// level `error`, leaves events without the task they are from.
+///
+/// A clone is connected to the same application.
+///
+/// [`AppBuilder::logs`]: crate::AppBuilder::logs
+/// [`Scope::span`]: crate::Scope::span
 ///
 /// # Examples
 ///
 /// ```
-/// use fanfare::LogLayer;
+/// use fanfare::{App, LogLayer};
 /// use tracing::Level;
 /// use tracing_subscriber::filter::Targets;
 /// use tracing_subscriber::prelude::*;
@@ -39,15 +53,28 @@ use crate::model::{Current, Field, Level, LogEvent, Span};
 ///     .with_default(Level::WARN)
 ///     .with_target("app", Level::INFO);
 ///
-/// let subscriber = tracing_subscriber::registry().with(LogLayer::new().with_filter(filter));
+/// let layer = LogLayer::new();
+/// let subscriber = tracing_subscriber::registry().with(layer.clone().with_filter(filter));
+/// tracing::subscriber::set_global_default(subscriber)?;
 ///
-/// tracing::subscriber::with_default(subscriber, || {
-///     tracing::info!(target: "app", files = 3, "updated");
-/// });
+/// let app = App::builder("app").logs(&layer).start();
+/// tracing::info!(target: "app", files = 3, "updated");
+/// # drop(app);
+/// # Ok::<_, Box<dyn std::error::Error>>(())
 /// ```
-#[derive(Clone, Debug, Default)]
-#[non_exhaustive]
-pub struct LogLayer;
+#[derive(Clone, Default)]
+pub struct LogLayer(Arc<Connection>);
+
+#[derive(Default)]
+struct Connection {
+    /// `None` until it is connected.
+    sink: Mutex<Option<Weak<dyn Sink>>>,
+    /// The threads which are handling an event.
+    handling: Mutex<Vec<ThreadId>>,
+    /// Has `tracing` know of more than one dispatcher, see
+    /// [`LogLayer::for_threads`].
+    _other: Option<Dispatch>,
+}
 
 impl LogLayer {
     /// Construct the layer.
@@ -58,12 +85,133 @@ impl LogLayer {
     /// use fanfare::LogLayer;
     /// use tracing_subscriber::prelude::*;
     ///
-    /// let subscriber = tracing_subscriber::registry().with(LogLayer::new());
+    /// let layer = LogLayer::new();
+    /// let subscriber = tracing_subscriber::registry().with(layer.clone());
     /// # drop(subscriber);
     /// ```
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
+
+    /// Construct a layer for a subscriber which only some threads have.
+    ///
+    /// `tracing` remembers for each place which logs whether anybody is
+    /// interested. As long as there is a single dispatcher, it only asks that of
+    /// the thread which gets there first. If that thread has none, the event
+    /// would then be lost to those which do. So this keeps another one around,
+    /// which is never used.
+    pub(crate) fn for_threads() -> Self {
+        Self(Arc::new(Connection {
+            _other: Some(Dispatch::new(NoSubscriber::new())),
+            ..Connection::default()
+        }))
+    }
+
+    /// Send events to `sink` from here on, for as long as something else keeps it.
+    pub(crate) fn connect(&self, sink: Weak<dyn Sink>) {
+        *lock(&self.0.sink) = Some(sink);
+    }
+
+    /// Handle an event, unless there is nobody to tell.
+    ///
+    /// What the same thread logs while an event is handled is dropped. It would
+    /// otherwise lead to another event each time, or wait for a lock its own
+    /// thread holds.
+    fn handle(&self, f: impl FnOnce(&Arc<dyn Sink>)) {
+        struct Handling<'a>(&'a Connection, ThreadId);
+
+        impl Drop for Handling<'_> {
+            fn drop(&mut self) {
+                let Self(connection, thread) = self;
+                lock(&connection.handling).retain(|id| id != thread);
+            }
+        }
+
+        let thread = thread::current().id();
+
+        // NB: Neither lock is held while anything else is called.
+        {
+            let mut handling = lock(&self.0.handling);
+
+            if handling.contains(&thread) {
+                return;
+            }
+
+            handling.push(thread);
+        }
+
+        let _handling = Handling(&self.0, thread);
+        let sink = lock(&self.0.sink).as_ref().and_then(Weak::upgrade);
+
+        if let Some(sink) = sink {
+            f(&sink);
+        }
+    }
+}
+
+impl fmt::Debug for LogLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LogLayer").finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the span of a scope is about.
+///
+/// It is an error since that is the only kind of value which a subscriber can get
+/// back from a span as what it was.
+#[derive(Clone, Debug)]
+struct Origin {
+    /// This also keeps its address from being used for another one.
+    sink: Weak<dyn Sink>,
+    node: Option<NodeId>,
+}
+
+impl Origin {
+    fn is_from(&self, sink: &Arc<dyn Sink>) -> bool {
+        ptr::addr_eq(self.sink.as_ptr(), Arc::as_ptr(sink))
+    }
+}
+
+/// This is what other subscribers show.
+impl fmt::Display for Origin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.node {
+            Some(node) => node.fmt(f),
+            None => f.write_str("app"),
+        }
+    }
+}
+
+impl StdError for Origin {}
+
+/// The span for events which are from the task or step of `current`.
+pub(crate) fn span(current: &Current) -> tracing::Span {
+    let origin = Origin {
+        sink: Arc::downgrade(current.sink()),
+        node: current.node(),
+    };
+
+    // NB: The level is the one which the fewest filters drop.
+    tracing::error_span!(
+        target: SCOPE_TARGET,
+        "fanfare",
+        scope = &origin as &(dyn StdError + 'static)
+    )
+}
+
+/// The current task or step, for an event which isn't in the span of any.
+fn current_node(sink: &Arc<dyn Sink>) -> Option<NodeId> {
+    let current = Current::get()?;
+
+    if !ptr::addr_eq(Arc::as_ptr(current.sink()), Arc::as_ptr(sink)) {
+        return None;
+    }
+
+    current.node()
 }
 
 // NB: Formatting a value can run any code, which can log an event of its own.
@@ -77,9 +225,15 @@ where
         let mut visitor = FieldVisitor::default();
         attrs.record(&mut visitor);
 
-        if let Some(span) = ctx.span(id) {
-            span.extensions_mut()
-                .replace(SpanFields(visitor.into_span_fields()));
+        let Some(span) = ctx.span(id) else {
+            return;
+        };
+
+        let mut extensions = span.extensions_mut();
+
+        match visitor.origin.take() {
+            Some(origin) => _ = extensions.replace(origin),
+            None => _ = extensions.replace(SpanFields(visitor.into_span_fields())),
         }
     }
 
@@ -108,67 +262,54 @@ where
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        // Events which come from `log` all have the same metadata, and what they
-        // are really about in fields.
-        let normalized = event.normalized_metadata();
-        let metadata = normalized.as_ref().unwrap_or_else(|| event.metadata());
+        self.handle(|sink| {
+            // Events which come from `log` all have the same metadata, and what
+            // they are really about in fields.
+            let normalized = event.normalized_metadata();
+            let metadata = normalized.as_ref().unwrap_or_else(|| event.metadata());
 
-        let mut visitor = FieldVisitor {
-            from_log: normalized.is_some(),
-            ..FieldVisitor::default()
-        };
+            let mut visitor = FieldVisitor {
+                from_log: normalized.is_some(),
+                ..FieldVisitor::default()
+            };
 
-        event.record(&mut visitor);
+            event.record(&mut visitor);
 
-        let spans = ctx
-            .event_scope(event)
-            .into_iter()
-            .flat_map(|scope| scope.from_root())
-            .map(|span| Span {
-                name: span.name().to_owned(),
-                fields: span
-                    .extensions()
-                    .get::<SpanFields>()
-                    .map(|SpanFields(fields)| fields.clone())
-                    .unwrap_or_default(),
-            })
-            .collect();
+            let mut node = None;
+            let mut spans = Vec::new();
 
-        forward(LogEvent {
-            level: from_tracing(*metadata.level()),
-            target: metadata.target().to_owned(),
-            message: visitor.message.unwrap_or_default(),
-            fields: visitor.fields,
-            spans,
+            let scope = ctx.event_scope(event);
+
+            for span in scope.into_iter().flat_map(|scope| scope.from_root()) {
+                let extensions = span.extensions();
+
+                if let Some(origin) = extensions.get::<Origin>() {
+                    if origin.is_from(sink) {
+                        node = Some(origin.node);
+                    }
+
+                    continue;
+                }
+
+                let fields = extensions.get::<SpanFields>();
+
+                spans.push(Span {
+                    name: span.name().to_owned(),
+                    fields: fields.map(|f| f.0.clone()).unwrap_or_default(),
+                });
+            }
+
+            sink.send(Change::Log {
+                node: node.unwrap_or_else(|| current_node(sink)),
+                event: LogEvent {
+                    level: from_tracing(*metadata.level()),
+                    target: metadata.target().to_owned(),
+                    message: visitor.message.unwrap_or_default(),
+                    fields: visitor.fields,
+                    spans,
+                },
+            });
         });
-    }
-}
-
-thread_local! {
-    static FORWARDING: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Send an event to what is current.
-///
-/// What is logged while an event is handled is dropped. It would otherwise lead
-/// to another event each time, or wait for a lock its own thread holds.
-fn forward(event: LogEvent) {
-    struct Reset;
-
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            _ = FORWARDING.try_with(|cell| cell.set(false));
-        }
-    }
-
-    if !matches!(FORWARDING.try_with(|cell| cell.replace(true)), Ok(false)) {
-        return;
-    }
-
-    let _reset = Reset;
-
-    if let Some(current) = Current::get() {
-        current.log(event);
     }
 }
 
@@ -181,6 +322,8 @@ struct FieldVisitor {
     from_log: bool,
     message: Option<String>,
     fields: Vec<Field>,
+    /// Only a span of fanfare has it.
+    origin: Option<Origin>,
 }
 
 impl FieldVisitor {
@@ -223,6 +366,11 @@ impl Visit for FieldVisitor {
     }
 
     fn record_error(&mut self, field: &tracing_core::Field, value: &(dyn StdError + 'static)) {
+        if let Some(origin) = value.downcast_ref::<Origin>() {
+            self.origin = Some(origin.clone());
+            return;
+        }
+
         let mut out = text(value);
         let mut source = value.source();
 
@@ -302,15 +450,17 @@ impl Filter {
         }
 
         Self {
-            targets: targets.with_targets(wanted),
+            targets: targets
+                .with_targets(wanted)
+                .with_target(SCOPE_TARGET, LevelFilter::ERROR),
             invalid,
         }
     }
 
-    /// What takes in the events which are let through, and the directives which
-    /// make no sense.
-    pub(crate) fn into_dispatch(self) -> (Dispatch, Vec<String>) {
-        let subscriber = Registry::default().with(self.targets).with(LogLayer::new());
+    /// What gives the events which are let through to `layer`, and the directives
+    /// which make no sense.
+    pub(crate) fn into_dispatch(self, layer: LogLayer) -> (Dispatch, Vec<String>) {
+        let subscriber = Registry::default().with(self.targets).with(layer);
 
         (subscriber.into(), self.invalid)
     }
@@ -368,16 +518,17 @@ pub(crate) fn forward_log() {
         .init();
 }
 
-/// Take in what is logged through `tracing` and `log` in the whole process.
-///
-/// The default sink should be set before this, since it warns about directives
-/// of the filter which are ignored.
+/// Take in what is logged through `tracing` and `log` in the whole process, for
+/// as long as something else keeps `sink`.
 ///
 /// # Errors
 ///
 /// Errors if the process has a subscriber or a logger already.
-pub(crate) fn install(filter: Filter) -> Result<(), Error> {
-    let (dispatch, invalid) = filter.into_dispatch();
+pub(crate) fn install(filter: Filter, sink: Weak<dyn Sink>) -> Result<(), Error> {
+    let layer = LogLayer::new();
+    layer.connect(sink);
+
+    let (dispatch, invalid) = filter.into_dispatch(layer.clone());
     dispatcher::set_global_default(dispatch).context(Message::InstallSubscriber)?;
 
     // NB: The level is only known once the subscriber is in place.
@@ -387,13 +538,15 @@ pub(crate) fn install(filter: Filter) -> Result<(), Error> {
         .context(Message::InstallLogger)?;
 
     for directive in invalid {
-        forward(LogEvent {
+        let event = LogEvent {
             level: Level::Warn,
             target: String::from(module_path!()),
             message: format!("ignoring `{directive}` in RUST_LOG, expected `target=level`"),
             fields: Vec::new(),
             spans: Vec::new(),
-        });
+        };
+
+        layer.handle(|sink| sink.send(Change::Log { node: None, event }));
     }
 
     Ok(())
@@ -410,7 +563,6 @@ mod tests {
     use tracing::{Dispatch, debug, error, info, info_span, trace, warn};
 
     use super::*;
-    use crate::model::{Change, NodeId, Sink};
 
     #[derive(Default)]
     struct Record(Mutex<Vec<(Option<NodeId>, LogEvent)>>);
@@ -423,15 +575,26 @@ mod tests {
         }
     }
 
-    fn dispatch(filter: Filter) -> Dispatch {
-        filter.into_dispatch().0
+    fn layer(sink: &Arc<impl Sink + 'static>) -> LogLayer {
+        let layer = LogLayer::for_threads();
+        layer.connect(Arc::downgrade(sink) as _);
+        layer
+    }
+
+    fn dispatch(filter: Filter, sink: &Arc<Record>) -> Dispatch {
+        filter.into_dispatch(layer(sink)).0
+    }
+
+    fn messages(sink: &Record) -> Vec<(Option<NodeId>, String)> {
+        let events = sink.0.lock().unwrap();
+        let events = events.iter();
+        events.map(|(node, e)| (*node, e.message.clone())).collect()
     }
 
     /// Everything logged by `f`, with a filter.
     fn filtered(filter: Filter, f: impl FnOnce()) -> Vec<LogEvent> {
         let sink = Arc::new(Record::default());
-        let _entered = Current::new(sink.clone(), None).enter();
-        tracing::dispatcher::with_default(&dispatch(filter), f);
+        tracing::dispatcher::with_default(&dispatch(filter, &sink), f);
         let events = std::mem::take(&mut *sink.0.lock().unwrap());
         events.into_iter().map(|(_, event)| event).collect()
     }
@@ -614,29 +777,98 @@ mod tests {
     }
 
     #[test]
-    fn event_belongs_to_the_current_node() {
+    fn event_without_a_span_belongs_to_the_current_node() {
         let sink = Arc::new(Record::default());
         let outside = Current::new(sink.clone(), None);
-        let step = NodeId::next();
+        let (task, step) = (NodeId::next(), NodeId::next());
 
-        with_default(Registry::default().with(LogLayer::new()), || {
-            // There is nowhere to send this.
-            info!("dropped");
-
-            let _entered = outside.clone().enter();
-            info!("outside");
+        with_default(Registry::default().with(layer(&sink)), || {
+            info!("on its own");
 
             let _entered = outside.with_node(step).enter();
             info!("inside");
+            span(&outside.with_node(task)).in_scope(|| info!("in a span"));
+            span(&outside).in_scope(|| info!("outside"));
+
+            // That of something else says nothing about this.
+            let other = Current::new(Arc::new(Record::default()), Some(task));
+            span(&other).in_scope(|| info!("inside"));
+            let _entered = other.enter();
+            info!("elsewhere");
         });
 
-        let events = sink.0.lock().unwrap();
-        let events = events
-            .iter()
-            .map(|(node, event)| (*node, event.message.as_str()))
-            .collect::<Vec<_>>();
+        let expected = [
+            (None, "on its own"),
+            (Some(step), "inside"),
+            (Some(task), "in a span"),
+            (None, "outside"),
+            (Some(step), "inside"),
+            (None, "elsewhere"),
+        ];
 
-        assert_eq!(events, [(None, "outside"), (Some(step), "inside")]);
+        assert_eq!(
+            messages(&sink),
+            expected.map(|(node, message)| (node, message.to_owned()))
+        );
+    }
+
+    #[test]
+    fn layer_which_is_not_connected() {
+        let layer = LogLayer::new();
+        let first = Arc::new(Record::default());
+        let second = Arc::new(Record::default());
+
+        with_default(Registry::default().with(layer.clone()), || {
+            info!("dropped");
+            layer.connect(Arc::downgrade(&first) as _);
+            info!("first");
+            layer.connect(Arc::downgrade(&second) as _);
+            info!("second");
+        });
+
+        assert_eq!(messages(&first), [(None, String::from("first"))]);
+        assert_eq!(messages(&second), [(None, String::from("second"))]);
+
+        let weak = Arc::downgrade(&second);
+        drop(second);
+        assert!(weak.upgrade().is_none());
+        with_default(Registry::default().with(layer), || info!("dropped"));
+    }
+
+    #[test]
+    fn filter_lets_the_spans_of_scopes_through() {
+        for directives in [
+            "off,app=info",
+            "fanfare=off,app=info",
+            "off,fanfare::scope=off,app",
+        ] {
+            let sink = Arc::new(Record::default());
+            let node = NodeId::next();
+            let filter = Filter::new(["fanfare"], Level::Info, Some(directives));
+
+            tracing::dispatcher::with_default(&dispatch(filter, &sink), || {
+                let _span = span(&Current::new(sink.clone(), Some(node))).entered();
+                info!(target: "app", "shown");
+                error!(target: "fanfare::other", "not shown");
+            });
+
+            assert_eq!(messages(&sink), [(Some(node), String::from("shown"))]);
+        }
+    }
+
+    #[test]
+    fn filter_which_drops_the_spans_of_scopes() {
+        let sink = Arc::new(Record::default());
+        let current = Current::new(sink.clone(), Some(NodeId::next()));
+        let filter = Targets::new().with_target("app", LevelFilter::INFO);
+        let layer = layer(&sink).with_filter(filter);
+
+        with_default(Registry::default().with(layer), || {
+            let _span = span(&current).entered();
+            info!(target: "app", "shown");
+        });
+
+        assert_eq!(messages(&sink), [(None, String::from("shown"))]);
     }
 
     #[test]
@@ -760,7 +992,10 @@ mod tests {
 
     #[test]
     fn logging_while_an_event_is_handled_does_not_deadlock() {
-        struct Locked(Mutex<Vec<String>>);
+        struct Locked {
+            layer: LogLayer,
+            messages: Mutex<Vec<String>>,
+        }
 
         impl Sink for Locked {
             fn send(&self, change: Change) {
@@ -768,28 +1003,39 @@ mod tests {
                     return;
                 };
 
-                let mut messages = self.0.lock().unwrap();
+                let mut messages = self.messages.lock().unwrap();
 
                 // NB: Not through `tracing`, which by itself drops what happens
                 // in here when its subscriber is that of a thread.
-                forward(LogEvent {
-                    message: String::from("nested"),
-                    ..event.clone()
+                self.layer.handle(|_| panic!("it is dropped"));
+
+                // That of another thread isn't.
+                let mut is_handled = false;
+
+                thread::scope(|scope| {
+                    scope.spawn(|| self.layer.handle(|_| is_handled = true));
                 });
 
+                assert!(is_handled);
                 messages.push(event.message);
             }
         }
 
-        let sink = Arc::new(Locked(Mutex::default()));
-        let _entered = Current::new(sink.clone(), None).enter();
+        let layer = LogLayer::new();
 
-        with_default(Registry::default().with(LogLayer::new()), || {
+        let sink = Arc::new(Locked {
+            layer: layer.clone(),
+            messages: Mutex::default(),
+        });
+
+        layer.connect(Arc::downgrade(&sink) as _);
+
+        with_default(Registry::default().with(layer), || {
             info!("first");
             info!("second");
         });
 
-        assert_eq!(*sink.0.lock().unwrap(), ["first", "second"]);
+        assert_eq!(*sink.messages.lock().unwrap(), ["first", "second"]);
     }
 
     #[test]
@@ -798,7 +1044,6 @@ mod tests {
         /// `tracing` drops it on this one.
         struct Logs {
             dispatch: Dispatch,
-            current: Current,
             span: tracing::Span,
         }
 
@@ -806,8 +1051,6 @@ mod tests {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 thread::scope(|s| {
                     s.spawn(|| {
-                        let _entered = self.current.clone().enter();
-
                         tracing::dispatcher::with_default(&self.dispatch, || {
                             info!(parent: &self.span, "formatting");
                         });
@@ -819,20 +1062,17 @@ mod tests {
         }
 
         let sink = Arc::new(Record::default());
-        let current = Current::new(sink.clone(), None);
-        let dispatch = dispatch(everything());
+        let dispatch = dispatch(everything(), &sink);
 
         tracing::dispatcher::with_default(&dispatch, || {
             let span = info_span!("span", value = tracing::field::Empty);
 
             let value = Logs {
                 dispatch: dispatch.clone(),
-                current: current.clone(),
                 span: span.clone(),
             };
 
             span.record("value", tracing::field::debug(&value));
-            let _entered = current.enter();
             info!(parent: &span, "done");
         });
 

@@ -99,41 +99,54 @@
 //!
 //! # Log events
 //!
-//! Events from `tracing` are recorded in what [`record`] and [`record_async`]
-//! run, at every level, for as long as no other subscriber is put in place by it.
-//! Those of other threads are too, if they take part through [`inherit`].
+//! Events from `tracing` are recorded by [`Recorder::log_layer`], which a test
+//! puts in a subscriber of its own. An event is from the task or step whose
+//! [`Scope::span`] it happened in:
 //!
-//! Nothing global is installed for this, so events from the `log` crate are not
-//! seen, since it only has a global logger. Tests which need them can install one
-//! themselves. This still keeps them apart:
+//! ```
+//! use fanfare::Scope;
+//! use fanfare::testing::Recorder;
+//! use tracing_subscriber::prelude::*;
+//!
+//! fn update(scope: &Scope) {
+//!     let step = scope.step("updating");
+//!     step.span().in_scope(|| tracing::info!(files = 3, "updated"));
+//!     step.ok();
+//! }
+//!
+//! let recorder = Recorder::new();
+//! let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
+//! tracing::subscriber::with_default(subscriber, || update(&recorder));
+//!
+//! let described = recorder.end();
+//! assert_eq!(described.task("updating").logs()[0].message(), "updated");
+//! ```
+//!
+//! That subscriber is only there for one thread, and a future is given one with
+//! [`with_subscriber`]. What is run by [`Parallel`], or
+//! wrapped in [`inherit`] or [`inherit_async`], has it as well.
+//!
+//! Events from the `log` crate are not seen, since it only has a logger for the
+//! whole process. Tests which need them can install one which passes them on to
+//! the subscriber of each thread. This still keeps them apart:
 //!
 //! ```standalone_crate
-//! use std::{io, thread};
-//!
-//! use fanfare::testing;
+//! use fanfare::testing::Recorder;
 //! use tracing_log::LogTracer;
+//! use tracing_subscriber::prelude::*;
 //!
 //! // Only once for all tests.
 //! LogTracer::init()?;
 //!
-//! let (_, described) = testing::record(|_| {
-//!     fanfare::step("updating", || {
-//!         thread::scope(|scope| {
-//!             scope.spawn(fanfare::inherit(|| tracing::info!("from a thread")));
-//!         });
-//!
-//!         log::info!("from the log crate");
-//!         io::Result::Ok(())
-//!     })
-//! });
-//!
-//! let logs = described.task("updating").logs();
-//! assert_eq!(logs.len(), 2);
-//! assert_eq!(logs[0].message(), "from a thread");
-//! assert_eq!(logs[1].message(), "from the log crate");
+//! let recorder = Recorder::new();
+//! let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
+//! tracing::subscriber::with_default(subscriber, || log::info!("from the log crate"));
+//! assert_eq!(recorder.end().logs()[0].message(), "from the log crate");
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! [`Parallel`]: crate::Parallel
+//! [`with_subscriber`]: tracing::instrument::WithSubscriber::with_subscriber
 //! [`interactive`]: crate::interactive()
 //! [`inherit`]: crate::inherit
 //! [`inherit_async`]: crate::inherit_async
@@ -142,12 +155,8 @@ use std::collections::HashMap;
 use std::fmt::{self, Write};
 use std::mem;
 use std::ops::Deref;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
-
-use tracing_core::dispatcher::{self, Dispatch};
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::registry::Registry;
 
 use crate::describe::{Scope, inherit_async, text};
 use crate::diagnostic::{Diagnostic, Severity};
@@ -245,6 +254,7 @@ where
 pub struct Recorder {
     state: Arc<State>,
     scope: Scope,
+    logs: OnceLock<LogLayer>,
 }
 
 impl Recorder {
@@ -260,18 +270,23 @@ impl Recorder {
     /// assert_eq!(recorder.end().hints(), ["try again"]);
     /// ```
     pub fn new() -> Self {
-        Self::with_state(Arc::default(), None)
+        Self::with_state(Arc::default(), None, OnceLock::new())
     }
 
-    fn with_state(state: Arc<State>, errors: Option<Errors>) -> Self {
+    fn with_state(state: Arc<State>, errors: Option<Errors>, logs: OnceLock<LogLayer>) -> Self {
         let sink = Arc::new(Recording {
             state: state.clone(),
             errors,
         });
 
+        if let Some(layer) = logs.get() {
+            layer.connect(Arc::downgrade(&sink) as _);
+        }
+
         Self {
             state,
             scope: Scope(Some(Current::new(sink, None))),
+            logs,
         }
     }
 
@@ -290,7 +305,7 @@ impl Recorder {
     /// # drop(recorder);
     /// ```
     pub fn errors(self, errors: Errors) -> Self {
-        Self::with_state(self.state, Some(errors))
+        Self::with_state(self.state, Some(errors), self.logs)
     }
 
     /// Answer `question` by typing `answer`, where an empty one is Enter alone.
@@ -326,6 +341,40 @@ impl Recorder {
         self
     }
 
+    /// What records the events of a `tracing` subscriber it is put in, at every
+    /// level which that lets through.
+    ///
+    /// See the [module](self#log-events) for more.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::Recorder;
+    /// use tracing_subscriber::prelude::*;
+    ///
+    /// let recorder = Recorder::new();
+    /// let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
+    ///
+    /// let (_, described) = tracing::subscriber::with_default(subscriber, || {
+    ///     recorder.record(|_| tracing::info!("updated"))
+    /// });
+    ///
+    /// assert_eq!(described.logs()[0].message(), "updated");
+    /// ```
+    pub fn log_layer(&self) -> LogLayer {
+        let layer = self.logs.get_or_init(|| {
+            let layer = LogLayer::for_threads();
+
+            if let Some(current) = &self.scope.0 {
+                layer.connect(Arc::downgrade(current.sink()));
+            }
+
+            layer
+        });
+
+        layer.clone()
+    }
+
     /// End this, and return what was described.
     ///
     /// Tasks and steps which are still running are cancelled. What is reported
@@ -357,7 +406,7 @@ impl Recorder {
     /// assert_eq!(described.tasks().len(), 1);
     /// ```
     pub fn record<T>(self, f: impl FnOnce(&Scope) -> T) -> (T, Described) {
-        let value = self.enter(|| dispatcher::with_default(dispatch(), || f(&self)));
+        let value = self.enter(|| f(&self));
         (value, self.end())
     }
 
@@ -380,10 +429,7 @@ impl Recorder {
     where
         F: Future,
     {
-        let future = self.enter(|| {
-            dispatcher::with_default(dispatch(), || inherit_async(f(self.scope.clone())))
-        });
-
+        let future = self.enter(|| inherit_async(f(self.scope.clone())));
         (future.await, self.end())
     }
 }
@@ -406,21 +452,6 @@ impl fmt::Debug for Recorder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Recorder").finish_non_exhaustive()
     }
-}
-
-/// Where events go while something is recorded. One is enough for every
-/// recording, since the layer sends them to what is current.
-fn dispatch() -> &'static Dispatch {
-    // NB: There are two since `tracing` remembers for each place which logs
-    // whether anybody is interested. As long as there is a single dispatcher, it
-    // only asks that of the thread which gets there first. If that thread isn't
-    // recording, the event would then be lost to those which are.
-    static DISPATCH: LazyLock<[Dispatch; 2]> = LazyLock::new(|| {
-        [(); 2].map(|()| Dispatch::new(Registry::default().with(LogLayer::new())))
-    });
-
-    let [dispatch, _] = &*DISPATCH;
-    dispatch
 }
 
 struct Recording {
@@ -847,9 +878,13 @@ impl Described {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::testing;
+    /// use fanfare::testing::Recorder;
+    /// use tracing_subscriber::prelude::*;
     ///
-    /// let (_, described) = testing::record(|_| tracing::info!("updated"));
+    /// let recorder = Recorder::new();
+    /// let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
+    /// tracing::subscriber::with_default(subscriber, || tracing::info!("updated"));
+    /// let described = recorder.end();
     /// assert_eq!(described.logs()[0].message(), "updated");
     /// ```
     pub fn logs(&self) -> Vec<DescribedLog<'_>> {
@@ -1584,17 +1619,19 @@ impl<'a> DescribedNode<'a> {
     /// # Examples
     ///
     /// ```
-    /// use std::io;
+    /// use fanfare::testing::Recorder;
+    /// use tracing_subscriber::prelude::*;
     ///
-    /// use fanfare::testing;
+    /// let recorder = Recorder::new();
+    /// let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
     ///
-    /// let (_, described) = testing::record(|_| {
-    ///     fanfare::step("updating", || {
-    ///         tracing::info!("updated");
-    ///         io::Result::Ok(())
-    ///     })
+    /// tracing::subscriber::with_default(subscriber, || {
+    ///     let step = recorder.step("updating");
+    ///     step.span().in_scope(|| tracing::info!("updated"));
+    ///     step.ok();
     /// });
     ///
+    /// let described = recorder.end();
     /// assert_eq!(described.task("updating").logs()[0].message(), "updated");
     /// ```
     pub fn logs(&self) -> Vec<DescribedLog<'a>> {
@@ -2217,13 +2254,18 @@ impl fmt::Display for DescribedDiagnostic<'_> {
 /// # Examples
 ///
 /// ```
-/// use fanfare::testing;
+/// use fanfare::testing::Recorder;
 /// use tracing::Level;
+/// use tracing_subscriber::prelude::*;
 ///
-/// let (_, described) = testing::record(|_| {
+/// let recorder = Recorder::new();
+/// let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
+///
+/// tracing::subscriber::with_default(subscriber, || {
 ///     tracing::warn!(target: "app::index", crates = 3, "index is old");
 /// });
 ///
+/// let described = recorder.end();
 /// let log = described.logs()[0];
 /// assert_eq!(log.level(), Level::WARN);
 /// assert_eq!(log.target(), "app::index");
@@ -2241,10 +2283,14 @@ impl<'a> DescribedLog<'a> {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::testing;
+    /// use fanfare::testing::Recorder;
     /// use tracing::Level;
+    /// use tracing_subscriber::prelude::*;
     ///
-    /// let (_, described) = testing::record(|_| tracing::debug!("updated"));
+    /// let recorder = Recorder::new();
+    /// let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
+    /// tracing::subscriber::with_default(subscriber, || tracing::debug!("updated"));
+    /// let described = recorder.end();
     /// assert_eq!(described.logs()[0].level(), Level::DEBUG);
     /// ```
     pub fn level(&self) -> tracing_core::Level {
@@ -2263,9 +2309,13 @@ impl<'a> DescribedLog<'a> {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::testing;
+    /// use fanfare::testing::Recorder;
+    /// use tracing_subscriber::prelude::*;
     ///
-    /// let (_, described) = testing::record(|_| tracing::info!(target: "app", "updated"));
+    /// let recorder = Recorder::new();
+    /// let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
+    /// tracing::subscriber::with_default(subscriber, || tracing::info!(target: "app", "updated"));
+    /// let described = recorder.end();
     /// assert_eq!(described.logs()[0].target(), "app");
     /// ```
     pub fn target(&self) -> &'a str {
@@ -2277,9 +2327,13 @@ impl<'a> DescribedLog<'a> {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::testing;
+    /// use fanfare::testing::Recorder;
+    /// use tracing_subscriber::prelude::*;
     ///
-    /// let (_, described) = testing::record(|_| tracing::info!("updated {}", "index"));
+    /// let recorder = Recorder::new();
+    /// let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
+    /// tracing::subscriber::with_default(subscriber, || tracing::info!("updated {}", "index"));
+    /// let described = recorder.end();
     /// assert_eq!(described.logs()[0].message(), "updated index");
     /// ```
     pub fn message(&self) -> &'a str {
@@ -2292,9 +2346,13 @@ impl<'a> DescribedLog<'a> {
     /// # Examples
     ///
     /// ```
-    /// use fanfare::testing;
+    /// use fanfare::testing::Recorder;
+    /// use tracing_subscriber::prelude::*;
     ///
-    /// let (_, described) = testing::record(|_| tracing::info!(files = 3, "updated"));
+    /// let recorder = Recorder::new();
+    /// let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
+    /// tracing::subscriber::with_default(subscriber, || tracing::info!(files = 3, "updated"));
+    /// let described = recorder.end();
     /// assert_eq!(described.logs()[0].field("files"), Some("3"));
     /// assert_eq!(described.logs()[0].field("crates"), None);
     /// ```
@@ -2303,16 +2361,23 @@ impl<'a> DescribedLog<'a> {
         Some(&field.value)
     }
 
-    /// The names of the spans it happened in, outermost first.
+    /// The names of the spans it happened in, outermost first. Those from
+    /// [`Scope::span`] are not among them.
     ///
     /// # Examples
     ///
     /// ```
-    /// use fanfare::testing;
+    /// use fanfare::testing::Recorder;
+    /// use tracing_subscriber::prelude::*;
     ///
-    /// let (_, described) = testing::record(|_| {
+    /// let recorder = Recorder::new();
+    /// let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
+    ///
+    /// tracing::subscriber::with_default(subscriber, || {
     ///     tracing::info_span!("request").in_scope(|| tracing::info!("sent"));
     /// });
+    ///
+    /// let described = recorder.end();
     ///
     /// assert_eq!(described.logs()[0].spans(), ["request"]);
     /// ```
@@ -2718,7 +2783,10 @@ mod tests {
     use std::task::{Context, Poll, Waker};
     use std::thread;
 
-    use tracing::{info, info_span, trace};
+    use tracing::instrument::WithSubscriber;
+    use tracing::subscriber::with_default;
+    use tracing::{info, info_span};
+    use tracing_subscriber::prelude::*;
 
     use super::*;
     use crate::{Group, Parallel, Step, Watch};
@@ -2726,6 +2794,13 @@ mod tests {
     fn panic_of(f: impl FnOnce()) -> String {
         let panic = catch_unwind(AssertUnwindSafe(f)).unwrap_err();
         panic.downcast_ref::<String>().unwrap().clone()
+    }
+
+    /// As [`record`], along with what is logged.
+    fn record_logs<T>(f: impl FnOnce(&Scope) -> T) -> (T, Described) {
+        let recorder = Recorder::new();
+        let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
+        with_default(subscriber, || recorder.record(f))
     }
 
     fn upgrade() {
@@ -2740,7 +2815,9 @@ mod tests {
         step.output("\x1b[31merror\x1b[0m: no\nfailed\n");
         step.progress(1, 2);
         step.warning("old\nindex");
-        step.enter(|| info_span!("request", id = 7).in_scope(|| info!(target: "app", n = 1, "hi")));
+        step.span().in_scope(|| {
+            info_span!("request", id = 7).in_scope(|| info!(target: "app", n = 1, "hi"));
+        });
         step.hint("try again");
         step.fail_with(&io::Error::other("exit code 1"));
         drop(task);
@@ -2750,7 +2827,7 @@ mod tests {
 
     #[test]
     fn failure_shows_everything() {
-        let (_, described) = record(|_| upgrade());
+        let (_, described) = record_logs(|_| upgrade());
 
         let panic = panic_of(|| {
             described.task("repos/a").step("cargo test");
@@ -3086,7 +3163,7 @@ results
         let barrier = Barrier::new(2);
 
         let run = |name: &'static str| {
-            let (_, described) = record(|_| {
+            let (_, described) = record_logs(|_| {
                 let step = Step::start(name);
                 barrier.wait();
                 step.enter(|| info!("{name}"));
@@ -3105,25 +3182,93 @@ results
         });
     }
 
-    /// The first thread to get to an event decides whether it is of interest, if
-    /// `tracing` knows of a single dispatcher.
     #[test]
-    fn event_first_logged_elsewhere() {
-        fn log() {
-            trace!("shared");
-        }
+    fn events_are_from_the_span_they_are_in() {
+        let (one, two) = (Recorder::new(), Recorder::new());
 
-        let (_, described) = record(|_| {
-            thread::spawn(log).join().unwrap();
-            log();
+        let subscriber = tracing_subscriber::registry()
+            .with(one.log_layer())
+            .with(two.log_layer());
+
+        // It is connected to what there is in the end.
+        let one = one.errors(Errors::new());
+
+        with_default(subscriber, || {
+            let task = one.step("task");
+            let step = task.step("step");
+            let other = two.step("other");
+
+            task.span().in_scope(|| {
+                info!("in task");
+                let _request = info_span!("request").entered();
+                let _other = other.span().entered();
+                info!("in other");
+                let _step = step.span().entered();
+                info!("in step");
+                one.span().in_scope(|| info!("in neither"));
+            });
+
+            info!("without");
         });
 
-        assert_eq!(described.logs().len(), 1);
+        let messages = |logs: Vec<DescribedLog<'_>>| {
+            logs.iter()
+                .map(|log| (log.message().to_owned(), log.spans().concat()))
+                .collect::<Vec<_>>()
+        };
+
+        let log = |message: &str, spans: &str| (message.to_owned(), spans.to_owned());
+
+        let (one, two) = (one.end(), two.end());
+        assert_eq!(one.logs().len(), 5);
+        assert_eq!(two.logs().len(), 5);
+
+        assert_eq!(
+            messages(one.task("task").logs()),
+            [log("in task", ""), log("in other", "request")]
+        );
+
+        let step = one.task("task").step("step");
+        assert_eq!(messages(step.logs()), [log("in step", "request")]);
+
+        assert_eq!(
+            messages(two.task("other").logs()),
+            [
+                log("in other", "request"),
+                log("in step", "request"),
+                log("in neither", "request")
+            ]
+        );
+    }
+
+    #[test]
+    fn one_thread_logs_for_many_tasks() {
+        let recorder = Recorder::new();
+        let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
+
+        with_default(subscriber, || {
+            let (a, b) = (recorder.step("a"), recorder.step("b"));
+            a.span().in_scope(|| info!("from a"));
+            b.span().in_scope(|| info!("from b"));
+
+            let late = a.span();
+            a.ok();
+            late.in_scope(|| info!("too late"));
+        });
+
+        let layer = recorder.log_layer();
+        let described = recorder.end();
+        assert_eq!(described.task("a").logs()[0].message(), "from a");
+        assert_eq!(described.task("b").logs()[0].message(), "from b");
+        assert_eq!(described.logs().len(), 3);
+
+        // There is nobody to tell any more.
+        with_default(tracing_subscriber::registry().with(layer), || info!("lost"));
     }
 
     #[test]
     fn threads_take_part() {
-        let (handle, described) = record(|_| {
+        let (handle, described) = record_logs(|_| {
             let step = Step::start("copying");
 
             step.enter(|| {
@@ -3169,7 +3314,7 @@ results
         let names = ["a", "b", "c"];
         let barrier = Barrier::new(names.len());
 
-        let (_, described) = record(|_| {
+        let (_, described) = record_logs(|_| {
             Parallel::new("upgrade").at_once(names.len()).run(
                 names.map(|name| (name, name)),
                 |_, name| {
@@ -3189,7 +3334,10 @@ results
     #[test]
     fn futures_are_apart() {
         async fn run(name: &str) -> (io::Result<()>, Described) {
-            record_async(|_| {
+            let recorder = Recorder::new();
+            let subscriber = tracing_subscriber::registry().with(recorder.log_layer());
+
+            let recording = recorder.record_async(|_| {
                 crate::step_async(name, async {
                     let mut paused = false;
 
@@ -3206,8 +3354,9 @@ results
                     crate::result(name);
                     Ok(())
                 })
-            })
-            .await
+            });
+
+            recording.with_subscriber(subscriber).await
         }
 
         fn poll<F>(future: Pin<&mut F>) -> Poll<F::Output>
@@ -3271,7 +3420,7 @@ results
 
     #[test]
     fn groups_in_steps() {
-        let (_, described) = record(|_| {
+        let (_, described) = record_logs(|_| {
             let deploy = Parallel::new("deploy").at_once(1);
 
             let deployed = deploy.run([("eu", 1), ("us", 2)], |_, n| {

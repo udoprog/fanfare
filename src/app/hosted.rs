@@ -9,7 +9,7 @@ use tracing_core::Dispatch;
 use super::Outside;
 use super::presenter::Presenter;
 use crate::host::Host;
-use crate::log::{self, Filter};
+use crate::log::{self, Filter, LogLayer};
 use crate::settings::Terminals;
 use crate::terminal::Size;
 
@@ -44,14 +44,19 @@ pub(super) fn outside(host: &Arc<dyn Host>) -> Outside {
     }
 }
 
-/// Returns where what is logged by the run goes.
+/// Returns where what is logged by the run goes. Without a `filter`, that is up to
+/// the application.
 pub(super) fn install(
     host: &Arc<dyn Host>,
     presenter: &Arc<Presenter>,
-    filter: Filter,
-) -> Dispatch {
-    let (dispatch, _) = filter.into_dispatch();
-    log::forward_log();
+    filter: Option<Filter>,
+) -> Option<Dispatch> {
+    let dispatch = filter.map(|filter| {
+        let layer = LogLayer::new();
+        layer.connect(Arc::downgrade(presenter) as _);
+        log::forward_log();
+        filter.into_dispatch(layer).0
+    });
 
     // NB: The presenter has the host, which is free to keep this.
     let weak = Arc::downgrade(presenter);

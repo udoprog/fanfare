@@ -16,7 +16,7 @@ use crate::diagnostic::Diagnostic;
 use crate::error::Error;
 use crate::host;
 use crate::line::format_bytes;
-use crate::log::scoped_dispatch;
+use crate::log::{self, scoped_dispatch};
 use crate::model::{
     self, Change, Current, Entered, Feedback, GroupId, NodeId, Outcome, Progress, Unit,
 };
@@ -851,6 +851,35 @@ impl Scope {
 
         let interrupt = current.interrupt().cloned().unwrap_or_default();
         interrupt.in_host(current.host().cloned())
+    }
+
+    /// A `tracing` span for what is logged in this task or step.
+    ///
+    /// An event from `tracing` or `log` is shown with the task or step whose span
+    /// it happened in, the innermost one if there are several. Nothing enters the
+    /// span by itself. It is not shown, unlike other spans.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Scope;
+    /// use tracing::Instrument;
+    ///
+    /// fn pull(scope: &Scope) {
+    ///     let _logs = scope.span().entered();
+    ///     tracing::info!(count = 12, "using cached layers");
+    /// }
+    ///
+    /// async fn pull_async(scope: Scope) {
+    ///     fetch().instrument(scope.span()).await;
+    /// }
+    ///
+    /// async fn fetch() {
+    ///     tracing::info!(count = 12, "using cached layers");
+    /// }
+    /// ```
+    pub fn span(&self) -> tracing::Span {
+        self.0.as_ref().map_or_else(tracing::Span::none, log::span)
     }
 
     /// Make this the current one while `f` runs.

@@ -115,7 +115,7 @@ impl Record {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Level, Outcome};
+    use super::super::{Level, Outcome, Warning};
     use super::*;
 
     fn log(message: &str) -> LogEvent {
@@ -134,7 +134,7 @@ mod tests {
         let mut record = Record::default();
         let group = GroupId::next();
         let [one, two, step, unknown] = [(); 4].map(|()| NodeId::next());
-        let outside = Feedback::Warning(String::from("outside"));
+        let outside = Feedback::Warning(Warning::new("outside"));
 
         let skipped = Outcome::Skipped {
             reason: String::from("not needed"),

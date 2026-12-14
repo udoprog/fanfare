@@ -2,6 +2,7 @@
 
 use std::fmt::{self, Write};
 use std::future;
+use std::mem;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -9,7 +10,9 @@ use std::time::Duration;
 use tracing_core::dispatcher::{self, DefaultGuard, Dispatch};
 
 use crate::log::scoped_dispatch;
-use crate::model::{Change, Current, Entered, Feedback, GroupId, NodeId, Outcome, Progress, Unit};
+use crate::model::{
+    self, Change, Current, Entered, Feedback, GroupId, NodeId, Outcome, Progress, Unit,
+};
 use crate::report::{AnyError, Errors};
 
 /// Run a step of what is currently going on.
@@ -216,27 +219,96 @@ pub fn result(result: impl fmt::Display) {
 
 /// Warn about something in the current task or step, which goes on regardless.
 ///
+/// Use [`Warning::hint`] to say what the user can do about it.
+///
 /// # Examples
 ///
 /// ```
 /// fanfare::warning("no license file");
+/// fanfare::warning("not logged in").hint("run `cargo login` first");
 /// ```
-pub fn warning(warning: impl fmt::Display) {
-    tell(|| Feedback::Warning(text(warning)));
+pub fn warning(warning: impl fmt::Display) -> Warning {
+    Warning::new(Current::get(), warning)
 }
 
-/// Say what the user can do about how the current task or step went.
+/// Say what the user can do about how the current task or step ends.
 ///
-/// See [`Errors`] for hints about a type of error.
+/// It is shown once that is over. Use [`Warning::hint`] for what can be done
+/// about a warning, and [`Errors`] for hints about a type of error.
 ///
 /// # Examples
 ///
 /// ```
-/// fanfare::warning("not logged in");
-/// fanfare::hint("run `cargo login` first");
+/// use std::io;
+///
+/// fanfare::step("publishing", || {
+///     fanfare::result("uploaded as a draft");
+///     fanfare::hint("run `ship release` to make it public");
+///     io::Result::Ok(())
+/// })?;
+/// # io::Result::Ok(())
 /// ```
 pub fn hint(hint: impl fmt::Display) {
     tell(|| Feedback::Hint(text(hint)));
+}
+
+/// A warning, see [`warning()`].
+///
+/// The user is told once this is dropped, which is right away unless it is kept.
+/// It is about the task or step it was made in, wherever that happens, and is
+/// ignored if that is over by then.
+///
+/// # Examples
+///
+/// ```
+/// fanfare::warning("one replica was slow to start")
+///     .hint("run `ship logs web` to see why")
+///     .hint("run `ship scale web` to add another");
+/// ```
+pub struct Warning {
+    /// Where it is told, or `None` if there is nobody to tell.
+    current: Option<Current>,
+    warning: model::Warning,
+}
+
+impl Warning {
+    fn new(current: Option<Current>, message: impl fmt::Display) -> Self {
+        let warning = match &current {
+            Some(..) => model::Warning::new(text(message)),
+            None => model::Warning::default(),
+        };
+
+        Self { current, warning }
+    }
+
+    /// Add what the user can do about it. There can be several.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// fanfare::warning("not logged in").hint("run `cargo login` first");
+    /// ```
+    pub fn hint(mut self, hint: impl fmt::Display) -> Self {
+        if self.current.is_some() {
+            self.warning.hints.push(text(hint));
+        }
+
+        self
+    }
+}
+
+impl Drop for Warning {
+    fn drop(&mut self) {
+        if let Some(current) = &self.current {
+            current.feedback(Feedback::Warning(mem::take(&mut self.warning)));
+        }
+    }
+}
+
+impl fmt::Debug for Warning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Warning").finish_non_exhaustive()
+    }
 }
 
 /// Pass on what a program run by the current task or step printed.
@@ -806,12 +878,14 @@ macro_rules! handle {
             ///
             #[doc = $start]
             #[doc = concat!($var, ".warning(\"no license file\");")]
+            #[doc = concat!($var, ".warning(\"not logged in\").hint(\"run `cargo login` first\");")]
             /// ```
-            pub fn warning(&self, warning: impl fmt::Display) {
-                self.0.tell(|| Feedback::Warning(text(warning)));
+            pub fn warning(&self, warning: impl fmt::Display) -> Warning {
+                Warning::new(self.0.current.clone(), warning)
             }
 
-            /// Say what the user can do about how this went, as [`hint()`] does.
+            /// Say what the user can do about how this ends, as [`hint()`] does. Use
+            /// [`Warning::hint`] for what can be done about a warning.
             ///
             /// # Examples
             ///
@@ -1256,7 +1330,7 @@ mod tests {
             progress(1, 2);
             progress_bytes(1, None);
             result("result");
-            warning("warning");
+            warning("warning").hint("hint");
             hint("hint");
             output("output");
             skip("skipped", "reason");
@@ -1314,7 +1388,7 @@ mod tests {
                     activity("inner");
                     progress(1, 2);
                     result(3);
-                    warning("careful");
+                    warning("careful").hint("slow down").hint("look");
                     hint("do this");
                     output("one");
                     output(b"two");
@@ -1341,7 +1415,9 @@ mod tests {
         let p = inner.progress.unwrap();
         assert_eq!((p.unit, p.done, p.total), (Unit::Items, 1, Some(2)));
         assert_eq!(inner.result.as_deref(), Some("3"));
-        assert_eq!(inner.warnings, ["careful"]);
+        assert_eq!(inner.warnings.len(), 1);
+        assert_eq!(inner.warnings[0].message, "careful");
+        assert_eq!(inner.warnings[0].hints, ["slow down", "look"]);
         assert_eq!(inner.hints, ["do this"]);
         assert_eq!(inner.output, b"onetwo");
     }
@@ -1361,7 +1437,7 @@ mod tests {
         ]);
 
         assert_eq!(outcomes(&described), expected);
-        let warning = Feedback::Warning(String::from("outside"));
+        let warning = Feedback::Warning(model::Warning::new("outside"));
         assert_eq!(described.outside, [warning]);
 
         let groups = described.groups.iter();
@@ -1575,7 +1651,38 @@ mod tests {
 
         let expected = ended([("polled", Outcome::Cancelled)]);
         assert_eq!(outcomes(&described), expected);
-        assert_eq!(described.nodes[0].node.warnings, ["left behind"]);
+        let expected = [model::Warning::new("left behind")];
+        assert_eq!(described.nodes[0].node.warnings, expected);
+    }
+
+    #[test]
+    fn warnings_are_about_where_they_were_made() {
+        let described = describe(|| {
+            let outer = Step::start("outer");
+            let inner = outer.step("inner");
+            let late = inner.scope(|| warning("from inner"));
+            let by_handle = inner.warning("by handle");
+
+            outer.scope(|| {
+                drop(late);
+                drop(by_handle.hint("look"));
+            });
+
+            let too_late = inner.warning("too late");
+            inner.ok();
+            drop(too_late);
+            outer.ok();
+        });
+
+        let [outer, inner] = &described.nodes[..] else {
+            panic!("{described:?}");
+        };
+
+        assert_eq!(outer.node.warnings, []);
+        let messages = inner.node.warnings.iter().map(|w| w.message.as_str());
+        assert_eq!(messages.collect::<Vec<_>>(), ["from inner", "by handle"]);
+        assert_eq!(inner.node.warnings[1].hints, ["look"]);
+        assert_eq!(described.outside, []);
     }
 
     #[test]
@@ -1616,6 +1723,7 @@ mod tests {
         check::<Group>();
         check::<Task>();
         check::<Step>();
+        check::<Warning>();
     }
 
     #[test]

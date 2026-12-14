@@ -13,7 +13,7 @@ use terminal_size::{Height, Width, terminal_size_of};
 use super::presenter::Presenter;
 use super::{INTERRUPTED, Outside};
 use crate::log::{self, Filter};
-use crate::model::{Current, Feedback};
+use crate::model::{Current, Feedback, Warning};
 use crate::parallel::on_ctrl_c;
 use crate::settings::Terminals;
 use crate::terminal::Size;
@@ -69,7 +69,7 @@ pub(super) fn install(presenter: &Arc<Presenter>, filter: Filter) -> Installed {
     if let Err(error) = on_ctrl_c(presenter.interrupt(), end) {
         let warning = presenter.errors().report(&error);
         let causes = warning.causes().join(": ");
-        let warning = format!("{}: {causes}", warning.message());
+        let warning = Warning::new(format!("{}: {causes}", warning.message()));
         Current::new(presenter.clone(), None).feedback(Feedback::Warning(warning));
     }
 

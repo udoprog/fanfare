@@ -1272,12 +1272,12 @@ Hint: j k
 #[test]
 fn warnings_and_hints() {
     let mut run = Run::live();
-    run.tell(None, Feedback::Warning(String::from("no settings")));
+    run.tell(None, Feedback::Warning(Warning::new("no settings")));
     run.hint(None, "run `ship init`");
     let group = run.group("deploy", 2);
     let api = run.task(group, "api");
     let step = run.step(api, "checking");
-    run.tell(step, Feedback::Warning(String::from("image is old")));
+    run.tell(step, Feedback::Warning(Warning::new("image is old")));
     run.hint(step, "run `ship pin api`");
     // A step only leaves a line here since it has a hint.
     run.ok(step, "");
@@ -1294,6 +1294,28 @@ Hint: run `ship pin api`
 ✓   0.0s api deploy 1/2
 ",
     );
+}
+
+#[test]
+fn hints_of_a_warning_are_below_it() {
+    let mut run = Run::live();
+    run.warn_with(None, "no settings", &["run `ship init`"]);
+    let group = run.group("deploy", 1);
+    let api = run.task(group, "api");
+    let step = run.step(api, "switching traffic");
+    run.warn_with(step, "one was slow", &["look at the logs", "add a replica"]);
+    run.assert_kept(
+        "
+!   warn no settings
+Hint: run `ship init`
+!   warn one was slow
+Hint: look at the logs
+Hint: add a replica
+",
+    );
+
+    run.ok(step, "revision 42");
+    run.assert_kept("✓   0.0s switching traffic · revision 42\n");
 }
 
 #[test]
@@ -1628,7 +1650,13 @@ impl Run {
     }
 
     fn warn(&mut self, node: impl Into<Option<NodeId>>, warning: &str) {
-        self.tell(node, Feedback::Warning(warning.to_owned()));
+        self.tell(node, Feedback::Warning(Warning::new(warning)));
+    }
+
+    fn warn_with(&mut self, node: impl Into<Option<NodeId>>, warning: &str, hints: &[&str]) {
+        let hints = hints.iter().map(|h| (*h).to_owned()).collect();
+        let message = warning.to_owned();
+        self.tell(node, Feedback::Warning(Warning { message, hints }));
     }
 }
 
@@ -2007,6 +2035,36 @@ fn a_repeated_warning_is_counted() {
 ✓   0.1s build · a.md changed
 !   warn proxy: connection refused
 !   warn proxy: timed out
+",
+    );
+}
+
+#[test]
+fn a_repeated_warning_has_the_same_hints() {
+    let mut run = Run::live();
+
+    for _ in 0..3 {
+        run.warn_with(None, "refused", &["is it running?", "try again"]);
+    }
+
+    // It was just said.
+    run.hint(None, "try again");
+    run.warn_with(None, "refused", &["is it running?"]);
+    run.warn(None, "refused");
+    run.warn(None, "refused");
+    let lines = run.renderer.finish(run.now);
+    run.keep(lines);
+
+    run.assert_kept(
+        "
+!   warn refused
+Hint: is it running?
+Hint: try again
+!   warn refused · 3 times
+!   warn refused
+Hint: is it running?
+!   warn refused
+!   warn refused · 2 times
 ",
     );
 }

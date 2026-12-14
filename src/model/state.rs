@@ -3,7 +3,7 @@
 use std::iter;
 use std::time::Duration;
 
-use super::{Change, Failure, Feedback, GroupId, NodeId, Outcome, Progress};
+use super::{Change, Failure, Feedback, GroupId, NodeId, Outcome, Progress, Warning};
 use crate::diagnostic::Severity;
 
 /// How many tasks of a group, or steps of a task or step, there have been.
@@ -172,7 +172,7 @@ pub(crate) struct Node {
     pub(crate) progress: Option<Progress>,
     /// Everything printed so far.
     pub(crate) output: Vec<u8>,
-    pub(crate) warnings: Vec<String>,
+    pub(crate) warnings: Vec<Warning>,
     pub(crate) hints: Vec<String>,
     pub(crate) result: Option<String>,
     pub(crate) steps: Tally,
@@ -970,8 +970,8 @@ mod tests {
             Feedback::Progress(progress(12)),
             Feedback::Output(b"half a ".to_vec()),
             Feedback::Output(b"line\n".to_vec()),
-            Feedback::Warning(String::from("w1")),
-            Feedback::Warning(String::from("w2")),
+            Feedback::Warning(Warning::new("w1")),
+            Feedback::Warning(Warning::new("w2")),
             Feedback::Hint(String::from("h1")),
             Feedback::Hint(String::from("h2")),
             Feedback::Result(String::from("1 file")),
@@ -984,7 +984,7 @@ mod tests {
         assert_eq!(node.activity.as_deref(), Some("second"));
         assert_eq!(node.progress, Some(progress(12)));
         assert_eq!(node.output, b"half a line\n");
-        assert_eq!(node.warnings, ["w1", "w2"]);
+        assert_eq!(node.warnings, ["w1", "w2"].map(Warning::new));
         assert_eq!(node.hints, ["h1", "h2"]);
         assert_eq!(node.result.as_deref(), Some("2 files"));
 

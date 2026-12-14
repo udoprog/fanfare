@@ -32,6 +32,7 @@ use crate::model::state::{
 };
 use crate::model::{
     Change, Failure, Feedback, Field, GroupId, Level, LogEvent, NodeId, Outcome, Progress, Unit,
+    Warning,
 };
 use crate::settings::Verbosity;
 use crate::terminal::{Kept, OutputLines, Size};
@@ -110,6 +111,8 @@ pub(crate) struct Renderer {
 /// each time it is given.
 struct Repeated {
     line: Line,
+    /// Its own hints, which have to be the same too.
+    own_hints: Vec<Line>,
     /// What followed it.
     hints: Vec<Line>,
     count: u64,
@@ -121,9 +124,10 @@ struct Repeated {
 }
 
 impl Repeated {
-    fn new(line: Line, now: Duration) -> Self {
+    fn new(line: Line, own_hints: Vec<Line>, now: Duration) -> Self {
         Self {
             line,
+            own_hints,
             hints: Vec::new(),
             count: 1,
             told: 1,
@@ -190,19 +194,20 @@ impl Renderer {
     /// How often it was given comes before the next line, and every now and then
     /// from [`Renderer::remind`]. It is drawn until then.
     pub(crate) fn apply(&mut self, change: Change, now: Duration) -> Vec<Kept> {
-        let is_warning = matches!(
-            &change,
+        // The hints of a warning, if it is one.
+        let own_hints = match &change {
             Change::Feedback {
-                feedback: Feedback::Warning(..),
+                feedback: Feedback::Warning(warning),
                 ..
-            } | Change::Log {
+            } => Some(warning.hints.iter().map(|h| hint_line(h)).collect()),
+            Change::Log {
                 event: LogEvent {
-                    level: Level::Warn,
-                    ..
+                    level: Level::Warn, ..
                 },
                 ..
-            }
-        );
+            } => Some(Vec::new()),
+            _ => None,
+        };
 
         let is_hint = matches!(
             &change,
@@ -214,20 +219,24 @@ impl Renderer {
 
         let out = self.lines(change, now);
 
-        let Some(Kept::Line(line)) = out.last() else {
+        // The last line, or that of the warning in front of its hints.
+        let below = own_hints.as_ref().map_or(0, Vec::len);
+        let mut lines = out.iter().rev().skip(below);
+
+        let Some(Kept::Line(line)) = lines.next() else {
             return self.end_row(out);
         };
 
         if let Some(repeated) = &mut self.repeated
-            && out.len() == 1
+            && lines.next().is_none()
         {
-            if is_warning && repeated.line == *line {
+            if own_hints.as_ref() == Some(&repeated.own_hints) && repeated.line == *line {
                 repeated.count = repeated.count.saturating_add(1);
                 return Vec::new();
             }
 
             if is_hint {
-                if repeated.hints.contains(line) {
+                if repeated.own_hints.contains(line) || repeated.hints.contains(line) {
                     return Vec::new();
                 }
 
@@ -236,7 +245,7 @@ impl Renderer {
             }
         }
 
-        let next = is_warning.then(|| Repeated::new(line.clone(), now));
+        let next = own_hints.map(|hints| Repeated::new(line.clone(), hints, now));
         let out = self.end_row(out);
         self.repeated = next;
         out
@@ -300,7 +309,7 @@ impl Renderer {
                 if let Some(node) = self.state.node(id) {
                     let name = self.task_column(node);
                     let path = self.nested_path(Some(node));
-                    out.push(warning_line(name, path, &warning).into());
+                    warning_lines(&warning, name, path, &mut out);
                 }
 
                 return out;
@@ -1112,9 +1121,7 @@ impl Renderer {
     /// What is told outside of any task.
     fn outside(&mut self, feedback: Feedback, out: &mut Vec<Kept>) {
         match feedback {
-            Feedback::Warning(warning) => {
-                out.push(warning_line(None, Line::default(), &warning).into())
-            }
+            Feedback::Warning(warning) => warning_lines(&warning, None, Line::default(), out),
             Feedback::Hint(hint) => out.push(hint_line(&hint).into()),
             // NB: It is not known whether what printed this fails.
             Feedback::Output(output) if self.options.verbosity >= Verbosity::Verbose => {
@@ -1382,11 +1389,12 @@ pub(crate) fn hint_line(hint: &str) -> Line {
     line
 }
 
-fn warning_line(task: Option<(&str, usize)>, path: Line, warning: &str) -> Line {
+fn warning_lines(warning: &Warning, task: Option<(&str, usize)>, path: Line, out: &mut Vec<Kept>) {
     let mut line = columns(WARNING, WARNING_WORD, task);
     line.append(path);
-    line.push(Role::Plain, warning);
-    line
+    line.push(Role::Plain, &warning.message);
+    out.push(line.into());
+    out.extend(warning.hints.iter().map(|h| hint_line(h).into()));
 }
 
 fn diagnostic_lines(

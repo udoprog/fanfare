@@ -380,7 +380,7 @@ struct NodeData {
     activity: Option<String>,
     progress: Option<Progress>,
     output: Vec<u8>,
-    warnings: Vec<String>,
+    warnings: Vec<model::Warning>,
     hints: Vec<String>,
     result: Option<String>,
 }
@@ -598,7 +598,7 @@ impl Described {
     ///
     /// assert_eq!(described.warnings(), ["no license file"]);
     /// ```
-    pub fn warnings(&self) -> Vec<&str> {
+    pub fn warnings(&self) -> Vec<DescribedWarning<'_>> {
         let nodes = self.nodes.iter().flat_map(|n| &n.warnings);
 
         let outside = self.outside.iter().filter_map(|feedback| match feedback {
@@ -606,12 +606,12 @@ impl Described {
             _ => None,
         });
 
-        nodes.chain(outside).map(String::as_str).collect()
+        nodes.chain(outside).map(DescribedWarning::new).collect()
     }
 
     /// Every hint, no matter where, in the same order as
-    /// [`Described::warnings`]. Those of a diagnostic are only found there, see
-    /// [`DescribedDiagnostic::hints`].
+    /// [`Described::warnings`]. Those of a warning or a diagnostic are only found
+    /// there, see [`DescribedWarning::hints`] and [`DescribedDiagnostic::hints`].
     ///
     /// # Examples
     ///
@@ -867,7 +867,7 @@ impl fmt::Display for Described {
                 Feedback::Output(output) => {
                     entry(f, "  ", "output", &String::from_utf8_lossy(output))?;
                 }
-                Feedback::Warning(warning) => entry(f, "  ", "warning", warning)?,
+                Feedback::Warning(warning) => DescribedWarning::new(warning).write(f, "  ")?,
                 Feedback::Hint(hint) => entry(f, "  ", "hint", hint)?,
                 Feedback::Result(result) => entry(f, "  ", "result", result)?,
             }
@@ -1201,11 +1201,13 @@ impl<'a> DescribedNode<'a> {
     ///
     /// assert_eq!(described.task("checking").warnings(), ["no license file"]);
     /// ```
-    pub fn warnings(&self) -> Vec<&'a str> {
-        self.data.warnings.iter().map(String::as_str).collect()
+    pub fn warnings(&self) -> Vec<DescribedWarning<'a>> {
+        let warnings = self.data.warnings.iter();
+        warnings.map(DescribedWarning::new).collect()
     }
 
     /// The hints given in it, followed by those about the error it failed with.
+    /// Those of a warning are in [`DescribedWarning::hints`].
     ///
     /// # Examples
     ///
@@ -1593,7 +1595,7 @@ impl<'a> DescribedNode<'a> {
         }
 
         for warning in self.warnings() {
-            entry(f, indent, "warning", warning)?;
+            warning.write(f, indent)?;
         }
 
         for hint in self.hints() {
@@ -1664,6 +1666,90 @@ pub enum Outcome<'a> {
     Skipped(&'a str),
     /// It was stopped before it was done.
     Cancelled,
+}
+
+/// A warning, see [`Described::warnings`].
+///
+/// It can be compared with a string, which is then its message.
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::testing;
+///
+/// let (_, described) = testing::record(|| {
+///     fanfare::warning("not logged in").hint("run `cargo login` first");
+/// });
+///
+/// assert_eq!(described.warnings(), ["not logged in"]);
+/// assert_eq!(described.warnings()[0].hints(), ["run `cargo login` first"]);
+/// ```
+#[derive(Clone, Copy)]
+pub struct DescribedWarning<'a> {
+    warning: &'a model::Warning,
+}
+
+impl<'a> DescribedWarning<'a> {
+    fn new(warning: &'a model::Warning) -> Self {
+        Self { warning }
+    }
+
+    /// What it warns about.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     fanfare::warning("not logged in");
+    /// });
+    ///
+    /// assert!(described.warnings()[0].message().contains("logged in"));
+    /// ```
+    pub fn message(&self) -> &'a str {
+        &self.warning.message
+    }
+
+    /// Its hints, in order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     fanfare::warning("not logged in").hint("run `cargo login` first");
+    /// });
+    ///
+    /// assert_eq!(described.warnings()[0].hints(), ["run `cargo login` first"]);
+    /// ```
+    pub fn hints(&self) -> Vec<&'a str> {
+        self.warning.hints.iter().map(String::as_str).collect()
+    }
+
+    fn write(&self, f: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {
+        entry(f, indent, "warning", self.message())?;
+        let indent = &format!("{indent}  ");
+
+        for hint in self.hints() {
+            entry(f, indent, "hint", hint)?;
+        }
+
+        Ok(())
+    }
+}
+
+impl PartialEq<&str> for DescribedWarning<'_> {
+    fn eq(&self, other: &&str) -> bool {
+        self.message() == *other
+    }
+}
+
+impl fmt::Display for DescribedWarning<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(f, "")
+    }
 }
 
 /// A finding, see [`Described::diagnostics`].
@@ -2275,6 +2361,7 @@ debug_as_display!(
     Described,
     DescribedGroup<'_>,
     DescribedNode<'_>,
+    DescribedWarning<'_>,
     DescribedDiagnostic<'_>,
     DescribedLog<'_>,
     DescribedResult<'_>,
@@ -2388,7 +2475,7 @@ mod tests {
         step.fail_with(&io::Error::other("exit code 1"));
         drop(task);
 
-        crate::warning("no license file");
+        crate::warning("no license file").hint("add one");
     }
 
     #[test]
@@ -2419,6 +2506,7 @@ group upgrade (of 3)
       log: INFO app: hi n=1 in request id=7
 outside of any task
   warning: no license file
+    hint: add one
 ";
 
         assert_eq!(panic, expected);

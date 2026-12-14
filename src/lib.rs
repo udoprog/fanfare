@@ -213,8 +213,8 @@ mod watch;
 
 pub use self::app::App;
 pub use self::describe::{
-    Group, Step, Task, activity, hint, inherit, inherit_async, output, progress, progress_bytes,
-    result, skip, skip_task, step, step_async, warning,
+    Group, Step, Task, Warning, activity, hint, inherit, inherit_async, output, progress,
+    progress_bytes, result, skip, skip_task, step, step_async, warning,
 };
 pub use self::diagnostic::{Diagnostic, Severity};
 pub use self::error::Error;

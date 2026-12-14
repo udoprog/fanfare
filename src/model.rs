@@ -179,12 +179,28 @@ pub(crate) enum Feedback {
     /// What a program printed, as it was printed: it can hold anything, escape
     /// sequences and parts of lines included.
     Output(Vec<u8>),
-    Warning(String),
-    /// What the user can do about it.
+    Warning(Warning),
+    /// What the user can do about how it ends.
     Hint(String),
     /// What came out of it, such as `3 files changed`. Replaces the one before
     /// it.
     Result(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Warning {
+    pub(crate) message: String,
+    /// What the user can do about it.
+    pub(crate) hints: Vec<String>,
+}
+
+impl Warning {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            hints: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

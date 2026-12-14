@@ -57,8 +57,7 @@ fn deploy() -> Result<()> {
     fanfare::step("switching traffic", || {
         fanfare::activity("waiting for 2 of 3 replicas");
         work(1200)?;
-        fanfare::warning("one replica was slow to start");
-        fanfare::hint("run `ship logs web` to see why");
+        fanfare::warning("one replica was slow to start").hint("run `ship logs web` to see why");
         fanfare::result("revision 42");
         anyhow::Ok(())
     })?;

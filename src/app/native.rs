@@ -126,6 +126,8 @@ fn end_now(presenter: Arc<Presenter>) -> i32 {
 
     let thread = thread::Builder::new().spawn(move || {
         presenter.finish(None);
+        // NB: Let go before saying so, or whoever waits can find it still held.
+        drop(presenter);
         _ = sender.send(());
     });
 

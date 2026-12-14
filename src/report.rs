@@ -2,6 +2,8 @@
 
 use std::error::Error;
 use std::ops::Deref;
+#[cfg(feature = "anyhow")]
+use std::{any::Any, fmt, ptr};
 
 use crate::describe::text;
 use crate::model::{Failure, Feedback, Outcome};
@@ -66,7 +68,7 @@ pub struct Errors {
     functions: Vec<Box<Function>>,
 }
 
-type Function = dyn Fn(&(dyn Error + 'static), &mut Report) + Send + Sync;
+type Function = dyn Fn(&Level<'_>, &mut Report) + Send + Sync;
 
 impl Errors {
     /// Know nothing about any error yet.
@@ -89,6 +91,18 @@ impl Errors {
     /// as long as they are an `E`. The outermost comes first, and functions for
     /// the same error are called in the order they were added.
     ///
+    /// # Errors of `anyhow`
+    ///
+    /// An error which was turned into an `anyhow::Error` is found like any other.
+    /// One which was given to its `context` is only found with the `anyhow`
+    /// feature. Without it the message is shown, but `f` is not called.
+    ///
+    /// With the feature, these are still not found:
+    ///
+    /// * A context below another one of the same type. Only the outermost is.
+    /// * A context of an `anyhow::Error` which is the cause of some other type of
+    ///   error, or was converted into a `Box<dyn Error>`.
+    ///
     /// # Examples
     ///
     /// A hint which is only given if there is no better one:
@@ -107,13 +121,40 @@ impl Errors {
     /// let report = errors.report(&io::Error::from(io::ErrorKind::PermissionDenied));
     /// assert_eq!(report.hints(), ["check file or directory permissions"]);
     /// ```
+    ///
+    /// A hint for the context of an `anyhow::Error`:
+    ///
+    #[cfg_attr(feature = "anyhow", doc = "```")]
+    #[cfg_attr(not(feature = "anyhow"), doc = "```ignore")]
+    /// use anyhow::anyhow;
+    /// use fanfare::Errors;
+    ///
+    /// #[derive(Debug)]
+    /// struct CannotCompile(&'static str);
+    ///
+    /// impl std::fmt::Display for CannotCompile {
+    ///     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    ///         write!(f, "cannot compile `{}`", self.0)
+    ///     }
+    /// }
+    ///
+    /// impl std::error::Error for CannotCompile {}
+    ///
+    /// let errors = Errors::new().on(|CannotCompile(name): &CannotCompile, report| {
+    ///     report.hint(format!("run `ship build {name}` to build it on its own"));
+    /// });
+    ///
+    /// let error = anyhow!("`cargo build` exited with 101").context(CannotCompile("api"));
+    /// let report = errors.report(&error);
+    /// assert_eq!(report.hints(), ["run `ship build api` to build it on its own"]);
+    /// ```
     pub fn on<E, F>(mut self, f: F) -> Self
     where
-        E: Error + 'static,
+        E: Error + Send + Sync + 'static,
         F: Fn(&E, &mut Report) + Send + Sync + 'static,
     {
-        self.functions.push(Box::new(move |error, report| {
-            if let Some(error) = error.downcast_ref::<E>() {
+        self.functions.push(Box::new(move |level, report| {
+            if let Some(error) = level.downcast_ref::<E>() {
                 f(error, report);
             }
         }));
@@ -148,20 +189,123 @@ impl Errors {
     /// ```
     pub fn report<M>(&self, error: &impl AnyError<M>) -> Report {
         let mut report = Report::default();
-        let mut next = Some(error.as_error());
+        let mut next = Some(Level::new(error));
 
-        while let Some(error) = next {
-            report.push(&text(error));
+        while let Some(level) = next {
+            report.push(&text(level.error));
 
             for f in &self.functions {
-                f(error, &mut report);
+                f(&level, &mut report);
             }
 
-            next = error.source();
+            next = level.source();
         }
 
         report
     }
+}
+
+/// One of the errors in a chain of causes.
+struct Level<'a> {
+    error: &'a (dyn Error + 'static),
+    #[cfg(feature = "anyhow")]
+    context: Context<'a>,
+}
+
+impl<'a> Level<'a> {
+    fn new<M>(error: &'a impl AnyError<M>) -> Self {
+        Self {
+            error: error.as_error(),
+            #[cfg(feature = "anyhow")]
+            context: Context {
+                root: error.as_anyhow(),
+                parent: None,
+            },
+        }
+    }
+
+    fn source(&self) -> Option<Self> {
+        Some(Self {
+            error: self.error.source()?,
+            #[cfg(feature = "anyhow")]
+            context: Context {
+                root: self.context.root,
+                parent: Some(self.error),
+            },
+        })
+    }
+
+    fn downcast_ref<E>(&self) -> Option<&'a E>
+    where
+        E: Error + Send + Sync + 'static,
+    {
+        let error = self.error.downcast_ref::<E>();
+
+        #[cfg(feature = "anyhow")]
+        let error = error.or_else(|| self.context.downcast_ref(self.error));
+
+        error
+    }
+}
+
+/// Finds what `anyhow` wraps in types of its own, which can't be downcast to.
+///
+/// Only the `anyhow::Error` at the root knows where those are, but not which
+/// level of the chain they belong to. That is told by their address, since a
+/// level contains its context.
+#[cfg(feature = "anyhow")]
+struct Context<'a> {
+    root: Option<&'a anyhow::Error>,
+    parent: Option<&'a (dyn Error + 'static)>,
+}
+
+#[cfg(feature = "anyhow")]
+impl<'a> Context<'a> {
+    /// Find an `E` which `level` wraps.
+    fn downcast_ref<E>(&self, level: &'a (dyn Error + 'static)) -> Option<&'a E>
+    where
+        E: Error + Send + Sync + 'static,
+    {
+        type Boxed = Box<dyn Error + Send + Sync>;
+
+        let Some(found) = self.find::<E>(level) else {
+            // What `anyhow::Error::from_boxed` was given.
+            return self.find::<Boxed>(level)?.downcast_ref();
+        };
+
+        // This can also be the next level, and not the context of this one.
+        // A context and source of the same type without a size share an address,
+        // and only count as the source.
+        let is_source = level
+            .source()
+            .and_then(|source| source.downcast_ref::<E>())
+            .is_some_and(|source| ptr::eq(source, found));
+
+        (!is_source).then_some(found)
+    }
+
+    /// Find the outermost `T`, if it is stored in `level`.
+    fn find<T>(&self, level: &'a (dyn Error + 'static)) -> Option<&'a T>
+    where
+        T: fmt::Display + fmt::Debug + Send + Sync + 'static,
+    {
+        let found = self.root?.downcast_ref::<T>()?;
+
+        // NB: A level can be stored inside of its parent, next to the context of
+        // that. If the context has no size, then both can have its address.
+        let is_in_parent = self.parent.is_some_and(|parent| contains(parent, found));
+
+        (!is_in_parent && contains(level, found)).then_some(found)
+    }
+}
+
+/// Whether `value` is stored in `error`. The end is included for values without
+/// a size.
+#[cfg(feature = "anyhow")]
+fn contains<T>(error: &(dyn Error + 'static), value: &T) -> bool {
+    let start = ptr::from_ref(error).addr();
+    let end = start.saturating_add(size_of_val(error));
+    (start..=end).contains(&ptr::from_ref(value).addr())
 }
 
 /// An error taken apart by [`Errors::report`].
@@ -395,6 +539,12 @@ fn repeats(message: &str, cause: &str) -> bool {
 pub trait AnyError<M>: sealed::Sealed<M> {
     #[doc(hidden)]
     fn as_error(&self) -> &(dyn Error + 'static);
+
+    #[cfg(feature = "anyhow")]
+    #[doc(hidden)]
+    fn as_anyhow(&self) -> Option<&anyhow::Error> {
+        None
+    }
 }
 
 mod sealed {
@@ -427,14 +577,22 @@ where
     }
 }
 
-impl<E> sealed::Sealed<sealed::Shared> for E where E: Deref<Target = dyn Error + Send + Sync> {}
+impl<E> sealed::Sealed<sealed::Shared> for E where
+    E: Deref<Target = dyn Error + Send + Sync> + 'static
+{
+}
 
 impl<E> AnyError<sealed::Shared> for E
 where
-    E: Deref<Target = dyn Error + Send + Sync>,
+    E: Deref<Target = dyn Error + Send + Sync> + 'static,
 {
     fn as_error(&self) -> &(dyn Error + 'static) {
         &**self
+    }
+
+    #[cfg(feature = "anyhow")]
+    fn as_anyhow(&self) -> Option<&anyhow::Error> {
+        (self as &dyn Any).downcast_ref()
     }
 }
 
@@ -649,5 +807,177 @@ mod tests {
             errors().report(&error).into_outcome(),
             (vec![hint], Outcome::Failed(None))
         );
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "anyhow")]
+mod anyhow_tests {
+    use std::sync::{Arc, Mutex};
+    use std::{fmt, io};
+
+    use anyhow::anyhow;
+
+    use super::*;
+
+    fn io_error() -> io::Error {
+        io::Error::other("not found")
+    }
+
+    /// A type of error which tells its own value, to see what was found where.
+    #[derive(Debug)]
+    struct Found(&'static str);
+
+    impl fmt::Display for Found {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "found {}", self.0)
+        }
+    }
+
+    impl Error for Found {}
+
+    /// Like [`Found`], but without a size.
+    #[derive(Debug)]
+    struct Empty;
+
+    impl fmt::Display for Empty {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("empty")
+        }
+    }
+
+    impl Error for Empty {}
+
+    /// Store `error` next to its context, as opposed to that of an `anyhow::Error`
+    /// which has an allocation of its own.
+    fn over<E, C>(error: E, context: C) -> anyhow::Error
+    where
+        E: Error + Send + Sync + 'static,
+        C: fmt::Display + Send + Sync + 'static,
+    {
+        anyhow::Context::context(Err::<(), _>(error), context).unwrap_err()
+    }
+
+    /// Report `error`, and what the functions were called with along with how
+    /// many causes were known by then.
+    fn calls<M>(error: &impl AnyError<M>) -> Vec<(String, usize)> {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+
+        let push = |calls: &Arc<Mutex<Vec<_>>>| {
+            let calls = calls.clone();
+            move |name: String, report: &Report| {
+                calls.lock().unwrap().push((name, report.causes().len()));
+            }
+        };
+
+        let (found, empty, io) = (push(&calls), push(&calls), push(&calls));
+
+        Errors::new()
+            .on(move |error: &Found, report| found(error.to_string(), report))
+            .on(move |error: &Empty, report| empty(error.to_string(), report))
+            .on(move |error: &io::Error, report| io(error.to_string(), report))
+            .report(error);
+
+        calls.lock().unwrap().clone()
+    }
+
+    #[track_caller]
+    fn check_calls<M>(error: &impl AnyError<M>, expected: &[(&str, usize)]) {
+        let calls = calls(error);
+        let calls = calls.iter().map(|(name, at)| (name.as_str(), *at));
+        assert_eq!(calls.collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn every_level() {
+        check_calls(&anyhow!("a").context(Found("b")), &[("found b", 0)]);
+        check_calls(&anyhow!("a").context(Empty), &[("empty", 0)]);
+
+        let error = anyhow!("a").context("b").context(Found("c")).context("d");
+        check_calls(&error, &[("found c", 1)]);
+
+        let error = anyhow!("a")
+            .context(Found("b"))
+            .context("c")
+            .context(Empty)
+            .context(io_error())
+            .context("d");
+        check_calls(&error, &[("not found", 1), ("empty", 2), ("found b", 4)]);
+
+        // The context and the error are stored next to each other.
+        let error = over(io_error(), Found("a"));
+        check_calls(&error, &[("found a", 0), ("not found", 1)]);
+        let error = over(io_error(), Empty);
+        check_calls(&error, &[("empty", 0), ("not found", 1)]);
+        let error = over(Empty, Found("a"));
+        check_calls(&error, &[("found a", 0), ("empty", 1)]);
+        let error = over(Empty, "a");
+        check_calls(&error.context("b"), &[("empty", 2)]);
+
+        check_calls(&anyhow::Error::from(Empty), &[("empty", 0)]);
+    }
+
+    #[test]
+    fn context_of_the_same_type() {
+        let error = over(Found("a"), Found("b"));
+        check_calls(&error, &[("found b", 0), ("found a", 1)]);
+
+        let error = anyhow::Error::from(Found("a"))
+            .context("b")
+            .context(Found("c"));
+        check_calls(&error, &[("found c", 0), ("found a", 2)]);
+
+        // These have the same address, so they count as one. The second message
+        // repeats the first, so it isn't a cause.
+        check_calls(&over(Empty, Empty), &[("empty", 0)]);
+
+        // `anyhow` only gives access to the outermost one.
+        let error = anyhow!("a").context(Found("b")).context(Found("c"));
+        check_calls(&error, &[("found c", 0)]);
+    }
+
+    #[test]
+    fn from_boxed() {
+        let error = anyhow::Error::from_boxed(Box::new(Found("a")));
+        check_calls(&error, &[("found a", 0)]);
+        check_calls(&error.context("b"), &[("found a", 1)]);
+    }
+
+    #[test]
+    fn below_another_error() {
+        #[derive(Debug)]
+        struct Outer(anyhow::Error);
+
+        impl fmt::Display for Outer {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("outer")
+            }
+        }
+
+        impl Error for Outer {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                Some(self.0.as_ref())
+            }
+        }
+
+        // The context can't be found, but what it was given to can.
+        let error = || Outer(anyhow::Error::from(io_error()).context(Found("a")));
+        check_calls(&error(), &[("not found", 2)]);
+
+        let error = anyhow::Error::from(error()).context(Found("b"));
+        check_calls(&error, &[("found b", 0), ("not found", 3)]);
+    }
+
+    #[test]
+    fn context_picks_the_exit_code() {
+        let errors = Errors::new()
+            .on(|_: &Found, report| report.exit_with(2))
+            .on(|_: &Empty, report| report.exit_with(3));
+
+        let error = anyhow!("a").context(Found("b"));
+        assert_eq!(errors.report(&error).exit_code(), Some(2));
+        // The innermost one decides.
+        let error = anyhow!("a").context(Empty).context(Found("b"));
+        assert_eq!(errors.report(&error).exit_code(), Some(3));
     }
 }

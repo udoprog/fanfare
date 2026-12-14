@@ -26,6 +26,8 @@ jobs:
     - run: cargo test --all-features --doc
     - run: cargo build --lib --no-default-features
     - run: cargo build --lib --all-features
+    - run: cargo build --lib --no-default-features --features anyhow
+    - run: cargo build --lib --no-default-features --features clap
 
   wasm:
     runs-on: ubuntu-latest

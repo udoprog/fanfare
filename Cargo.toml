@@ -26,6 +26,7 @@ todo = "deny"
 unimplemented = "deny"
 
 [dependencies]
+anyhow = { version = "1.0.105", default-features = false, features = ["std"], optional = true }
 because = "0.2.1"
 clap = { version = "4.6.10", default-features = false, features = ["std", "derive"], optional = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
@@ -36,6 +37,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 unicode-width = "0.2.3"
 
 [features]
+anyhow = ["dep:anyhow"]
 clap = ["dep:clap"]
 
 [dev-dependencies]

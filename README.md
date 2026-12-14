@@ -177,6 +177,9 @@ assert_eq!(step.outcome(), Outcome::Skipped("not public"));
 
 ## Features
 
+* `anyhow`: lets [`Errors`] find the context of an [`anyhow::Error`][anyhow].
+  Enable it if you give errors of your own to its `context`, or their hints and
+  exit codes are missed.
 * `clap`: makes [`Flags`] a set of arguments which can be flattened into those of
   an application which uses [clap]. Without it, set the fields yourself.
 
@@ -217,6 +220,7 @@ laid out for people. There is no colour in any of it, unless that was asked for.
 [`testing::record`]: https://docs.rs/fanfare/latest/fanfare/testing/fn.record.html
 [`warning()`]: https://docs.rs/fanfare/latest/fanfare/fn.warning.html
 [`Watch`]: https://docs.rs/fanfare/latest/fanfare/struct.Watch.html
+[anyhow]: https://docs.rs/anyhow/latest/anyhow/struct.Error.html
 [clap]: https://docs.rs/clap
 [examples]: https://github.com/udoprog/fanfare/tree/main/examples
 [manual]: https://udoprog.github.io/fanfare/#/manual/

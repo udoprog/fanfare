@@ -352,19 +352,16 @@ impl<I> Run<I> {
                 task.ok();
                 Outcome::Ok(value)
             }
-            // A terminal interrupts the programs run by a task as well, so this
-            // is most likely why it failed.
-            Err(error) if self.interrupt.is_set() => {
-                drop(task);
-                Outcome::Cancelled(error)
-            }
             Err(error) => {
                 if self.stop_on_failure {
                     self.stop();
                 }
 
-                task.fail_with(&error);
-                Outcome::Failed(error)
+                if task.0.fail_or_cancel(&error, self.interrupt.is_set()) {
+                    Outcome::Cancelled(error)
+                } else {
+                    Outcome::Failed(error)
+                }
             }
         }
     }
@@ -620,9 +617,11 @@ impl Interrupt {
     /// [`App`].
     ///
     /// This is for applications with a scheduler of their own. [`Parallel`] uses
-    /// it by itself. Outside of an [`App`] this is one which nothing else sets.
+    /// it by itself. In a test, [`testing`] has one for what it records. Outside
+    /// of both this is one which nothing else sets.
     ///
     /// [`App`]: crate::App
+    /// [`testing`]: crate::testing#ctrl-c
     ///
     /// # Examples
     ///

@@ -190,6 +190,8 @@ pub(crate) struct Node {
     pub(crate) cancelled_hints: Vec<String>,
     /// Why this task or build is skipped, if it said so while it was running.
     skipped: Option<String>,
+    /// The error it was cancelled with after an interrupt.
+    pub(crate) cancelled_by: Option<Failure>,
     /// Whether a step did something, rather than being skipped or only having
     /// steps which were.
     ran: bool,
@@ -226,6 +228,7 @@ impl Node {
             cancelled_output: Vec::new(),
             cancelled_hints: Vec::new(),
             skipped: None,
+            cancelled_by: None,
             ran: false,
             reasons: Vec::new(),
             failures: Vec::new(),
@@ -326,6 +329,7 @@ impl Node {
             Feedback::Warning(warning) => self.warnings.push(warning),
             Feedback::Hint(hint) => self.hints.push(hint),
             Feedback::Result(result) => self.result = Some(result),
+            Feedback::Interrupted(failure) => self.cancelled_by = Some(failure),
         }
     }
 }
@@ -567,6 +571,13 @@ impl State {
 
     pub(crate) fn node(&self, id: NodeId) -> Option<&Node> {
         self.nodes.iter().find(|n| n.id == id)
+    }
+
+    /// Whether a step of `id` failed with `failure` already, or with what caused
+    /// it.
+    pub(crate) fn is_told(&self, id: NodeId, failure: &Failure) -> bool {
+        self.node(id)
+            .is_some_and(|node| find_told(failure, &node.failures).is_some())
     }
 
     fn group_mut(&mut self, id: GroupId) -> Option<&mut Group> {

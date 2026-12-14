@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use super::state::{Ended, EndedGroup, EndedNode, State};
-use super::{Change, Feedback, GroupId, LogEvent, NodeId};
+use super::{Change, Failure, Feedback, GroupId, LogEvent, NodeId};
 use crate::diagnostic::Diagnostic;
 use crate::output::Printed;
 
@@ -82,6 +82,10 @@ impl Record {
             let next = self.nodes.len();
             self.nodes.entry(id).or_insert(next);
         }
+    }
+
+    pub(crate) fn is_told(&self, node: NodeId, failure: &Failure) -> bool {
+        self.state.is_told(node, failure)
     }
 
     /// What was described, where anything still running at `now` is cancelled.

@@ -344,6 +344,14 @@ impl Report {
         }
     }
 
+    pub(crate) fn failure(&self) -> &Failure {
+        &self.failure
+    }
+
+    pub(crate) fn into_failure(self) -> Failure {
+        self.failure
+    }
+
     /// How a task or step which failed with this ended, and the feedback to send
     /// right before that. There only is some if the failure was already shown,
     /// since the outcome then has no place for hints.

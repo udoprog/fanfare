@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use super::{App, Outside, SizeFn};
-use crate::model::{Change, Feedback, Outcome, Sink};
+use crate::model::{Change, Failure, Feedback, NodeId, Outcome, Sink};
 use crate::output::Printed;
 use crate::parallel::Interrupt;
 use crate::render::{self, Renderer};
@@ -187,6 +187,10 @@ impl Presenter {
 impl State {
     /// The lines for an error outside of any task.
     fn error(&mut self, report: Report) -> Vec<Kept> {
+        if self.renderer.is_cancelled_by(report.failure()) {
+            return Vec::new();
+        }
+
         match report.into_outcome() {
             (_, Outcome::Failed(Some(failure))) => self.renderer.error(&failure),
             (feedback, _) => {
@@ -218,5 +222,9 @@ impl Sink for Presenter {
 
     fn interrupt(&self) -> Option<&Interrupt> {
         Some(&self.interrupt)
+    }
+
+    fn is_told(&self, node: NodeId, failure: &Failure) -> bool {
+        self.lock().renderer.is_told(node, failure)
     }
 }

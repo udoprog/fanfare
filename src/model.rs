@@ -82,6 +82,12 @@ pub(crate) trait Sink: Send + Sync {
     fn interrupt(&self) -> Option<&Interrupt> {
         None
     }
+
+    /// Whether a step of `node` failed with `failure` already, or with what
+    /// caused it.
+    fn is_told(&self, _node: NodeId, _failure: &Failure) -> bool {
+        false
+    }
 }
 
 /// Something which happened.
@@ -185,6 +191,9 @@ pub(crate) enum Feedback {
     /// What came out of it, such as `3 files changed`. Replaces the one before
     /// it.
     Result(String),
+    /// The error it is about to end with, which came after an interrupt. It is
+    /// therefore cancelled, and didn't fail.
+    Interrupted(Failure),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -351,6 +360,12 @@ impl Current {
 
     pub(crate) fn interrupt(&self) -> Option<&Interrupt> {
         self.sink.interrupt()
+    }
+
+    /// Whether a step of the current task or step failed with this already.
+    pub(crate) fn is_told(&self, failure: &Failure) -> bool {
+        self.node
+            .is_some_and(|node| self.sink.is_told(node, failure))
     }
 
     /// Tell something about the current task or step.

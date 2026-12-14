@@ -17,9 +17,10 @@ use crate::report::AnyError;
 /// rather than passing the error on.
 ///
 /// The user ends such a command with Ctrl-C, after which the application calls
-/// [`ok`]. It is cancelled if it is dropped before it was ended with [`ok`],
-/// [`fail_with`] or [`run`]. It is always a task of its own, even if one is
-/// running where it is started.
+/// [`ok`]. It ends just as well with an error which comes after that. It is
+/// cancelled if it is dropped before it was ended with [`ok`], [`fail_with`] or
+/// [`run`]. It is always a task of its own, even if one is running where it is
+/// started.
 ///
 /// # Examples
 ///

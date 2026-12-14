@@ -70,6 +70,11 @@ const PANICKED: u8 = 101;
 /// nothing new, and anything else can ask [`Interrupt::current`]. The second one
 /// ends the program right away.
 ///
+/// Work stops early by returning an error, so a task or step which ends with one
+/// after that is cancelled, and didn't fail. What the error says is only shown
+/// if the application is run with `--verbose`, whatever it is about. One which a
+/// step failed with before is still a failure.
+///
 /// # Logs
 ///
 /// The application is heard from `info` and everything else from `warn`. The

@@ -444,6 +444,104 @@ printed before
     );
 }
 
+/// Two steps which are stopped by an error, as in work which can't be dropped.
+fn stopped() -> Result<(), anyhow::Error> {
+    crate::step("deploy web", || {
+        crate::step("building", || {
+            crate::step("compiling", || {
+                Interrupt::current().set();
+                Err::<(), _>(error("interrupted"))
+            })
+        })
+        .map_err(|e| anyhow::Error::from(e).context("cannot build"))
+    })
+}
+
+#[test]
+fn errors_after_an_interrupt_cancel() {
+    for fake in [Fake::piped(), Fake::terminal().env("NO_COLOR", "1")] {
+        let code = fake.run(app(), |_| stopped().map_err(|e| e.context("Deploying")));
+        assert_eq!(code, ExitCode::from(130));
+        fake.assert_shown("■   0.0s ship deploy web · cancelled in building › compiling\n");
+    }
+
+    let verbose = Flags {
+        verbose: true,
+        ..Flags::default()
+    };
+
+    let fake = Fake::piped();
+    let code = fake.run(app().flags(verbose), |_| stopped());
+    assert_eq!(code, ExitCode::from(130));
+
+    fake.assert_shown(
+        "
+■   0.0s ship deploy web · cancelled in building › compiling
+   cause cannot build
+   cause interrupted
+",
+    );
+
+    // Nothing else says what went wrong here.
+    let fake = Fake::piped();
+
+    let code = fake.run(app(), |presenter| {
+        presenter.interrupt().set();
+        Err::<(), _>(error("no disk"))
+    });
+
+    assert_eq!(code, ExitCode::from(130));
+    fake.assert_shown("✗  error no disk\n");
+}
+
+#[test]
+fn what_failed_before_an_interrupt_stays_failed() {
+    let fake = Fake::piped();
+
+    let code = fake.run(app(), |presenter| {
+        crate::step("deploy web", || {
+            let built = crate::step("building", || Err::<(), _>(error("no disk")));
+            presenter.interrupt().set();
+            built
+        })
+    });
+
+    assert_eq!(code, ExitCode::from(130));
+    fake.assert_shown("✗   0.0s building · no disk\n✗   0.0s ship deploy web · failed\n");
+}
+
+#[test]
+fn a_watch_ends_well_with_an_error_after_an_interrupt() {
+    for is_verbose in [false, true] {
+        let fake = Fake::piped();
+
+        let flags = Flags {
+            verbose: is_verbose,
+            ..Flags::default()
+        };
+
+        let code = fake.run(app().flags(flags), |presenter| {
+            Watch::start("serve").run(|watch| {
+                watch.build("build").run(|| {
+                    presenter.interrupt().set();
+                    Err::<(), _>(error("interrupted"))
+                })
+            })
+        });
+
+        assert_eq!(code, ExitCode::from(130));
+        let cause = if is_verbose {
+            "   cause interrupted\n"
+        } else {
+            ""
+        };
+
+        fake.assert_shown(&format!(
+            "■   0.0s build · cancelled\n{cause}✓   0.0s ship serve · 1 build · 1 cancelled\n"
+        ));
+    }
+}
+
 #[test]
 fn interrupted_once_everything_was_started() {
     let fake = Fake::piped();

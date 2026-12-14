@@ -44,6 +44,11 @@ impl Error {
         )
     }
 
+    /// Whether tasks failed, which none does with an error after an interrupt.
+    pub(crate) fn is_tasks_failed(&self) -> bool {
+        matches!(self.message, Message::TasksFailed { .. })
+    }
+
     pub(crate) fn is_interrupted(&self) -> bool {
         matches!(self.message, Message::Interrupted)
     }

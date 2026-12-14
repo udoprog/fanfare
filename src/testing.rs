@@ -54,6 +54,27 @@
 //! has to outside of tests. What it describes once the recording is over is
 //! ignored.
 //!
+//! # Ctrl-C
+//!
+//! What is recorded stops as it does after Ctrl-C once [`Interrupt::current`] is
+//! set in it:
+//!
+//! ```
+//! use std::io;
+//!
+//! use fanfare::Interrupt;
+//! use fanfare::testing::{self, Outcome};
+//!
+//! let (_, described) = testing::record(|| {
+//!     fanfare::step("uploading", || {
+//!         Interrupt::current().set();
+//!         Err::<(), _>(io::Error::other("interrupted"))
+//!     })
+//! });
+//!
+//! assert_eq!(described.task("uploading").outcome(), Outcome::Cancelled);
+//! ```
+//!
 //! # Log events
 //!
 //! Events from `tracing` are recorded at every level, for as long as no other
@@ -109,8 +130,11 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::log::LogLayer;
 use crate::model::record::{self, Record};
 use crate::model::state::Kind;
-use crate::model::{self, Change, Current, Failure, Feedback, Level, LogEvent, Progress, Sink};
+use crate::model::{
+    self, Change, Current, Failure, Feedback, Level, LogEvent, NodeId, Progress, Sink,
+};
 use crate::output::{Cell, Diff, List, Printed, Table};
+use crate::parallel::Interrupt;
 use crate::report::Errors;
 
 /// Run `f`, and return what it does along with what it described.
@@ -272,6 +296,7 @@ impl Recorder {
         Recording {
             record: Mutex::new(Some(Record::default())),
             errors: self.errors,
+            interrupt: Interrupt::new(),
         }
     }
 }
@@ -301,6 +326,7 @@ struct Recording {
     /// `None` once it is over.
     record: Mutex<Option<Record>>,
     errors: Option<Errors>,
+    interrupt: Interrupt,
 }
 
 impl Recording {
@@ -322,6 +348,15 @@ impl Sink for Recording {
 
     fn errors(&self) -> Option<&Errors> {
         self.errors.as_ref()
+    }
+
+    fn interrupt(&self) -> Option<&Interrupt> {
+        Some(&self.interrupt)
+    }
+
+    fn is_told(&self, node: NodeId, failure: &Failure) -> bool {
+        let record = self.record.lock().unwrap_or_else(PoisonError::into_inner);
+        record.as_ref().is_some_and(|r| r.is_told(node, failure))
     }
 }
 
@@ -870,6 +905,7 @@ impl fmt::Display for Described {
                 Feedback::Warning(warning) => DescribedWarning::new(warning).write(f, "  ")?,
                 Feedback::Hint(hint) => entry(f, "  ", "hint", hint)?,
                 Feedback::Result(result) => entry(f, "  ", "result", result)?,
+                Feedback::Interrupted(..) => {}
             }
         }
 
@@ -3072,5 +3108,62 @@ group building (of 1)
         assert_eq!(inner.tasks().len(), 1);
         assert_eq!(outer.tasks().len(), 1);
         assert_eq!(outer.task("outside").outcome(), Outcome::Skipped("b"));
+    }
+
+    #[test]
+    fn errors_after_an_interrupt_cancel() {
+        use crate::{Group, Interrupt, Parallel, Step, step};
+
+        let error = || io::Error::other("interrupted");
+
+        let (stopped, described) = record(|| {
+            let all = Step::start("all");
+            let failed = Parallel::new("check").run([("api", ())], |()| Err::<(), _>(error()));
+            let group = Group::start("deploy", 3);
+            let [run, with, by_hand] = ["run", "with", "by hand"].map(|name| group.task(name));
+
+            let stopped = Parallel::new("stop").run([("web", ())], |()| {
+                Interrupt::current().set();
+                step("uploading", || Err::<(), _>(error()))
+            });
+
+            _ = run.run(|| Err::<(), _>(error()));
+            with.fail_with(&error());
+            by_hand.fail();
+            // The tasks failed before.
+            all.fail_with(&failed.into_result().unwrap_err());
+            stopped.into_iter().next()
+        });
+
+        assert!(matches!(stopped, Some(crate::Outcome::Cancelled(..))));
+        let step = described.task("web").step("uploading");
+        assert_eq!(step.outcome(), Outcome::Cancelled);
+
+        for (name, outcome) in [
+            ("api", Outcome::Failed),
+            ("web", Outcome::Cancelled),
+            ("run", Outcome::Cancelled),
+            ("with", Outcome::Cancelled),
+            ("by hand", Outcome::Failed),
+            ("all", Outcome::Failed),
+        ] {
+            assert_eq!(described.task(name).outcome(), outcome, "{name}");
+        }
+    }
+
+    #[test]
+    fn parallel_tells_what_failed_before_an_interrupt() {
+        let (outcome, described) = record(|| {
+            let outcomes = crate::Parallel::new("deploy").run([("api", ())], |()| {
+                let built = crate::step("building", || Err::<(), _>(io::Error::other("no disk")));
+                crate::Interrupt::current().set();
+                built
+            });
+
+            outcomes.into_iter().next()
+        });
+
+        assert!(matches!(outcome, Some(crate::Outcome::Failed(..))));
+        assert_eq!(described.task("api").outcome(), Outcome::Failed);
     }
 }

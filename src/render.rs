@@ -94,6 +94,8 @@ pub(crate) struct Renderer {
     reminders: BTreeMap<NodeId, Duration>,
     /// What tasks failed with.
     failures: Vec<Failure>,
+    /// The errors which tasks and builds ended with after an interrupt.
+    cancelled_by: Vec<Failure>,
     /// The last line of a group which went well, until it is known that no
     /// result follows it.
     last: Option<Line>,
@@ -174,6 +176,7 @@ impl Renderer {
             streams: BTreeMap::new(),
             reminders: BTreeMap::new(),
             failures: Vec::new(),
+            cancelled_by: Vec::new(),
             last: None,
             printed: false,
             started: 0,
@@ -354,6 +357,17 @@ impl Renderer {
     /// once what is running noticed.
     pub(crate) fn stop(&mut self) {
         self.stopping = true;
+    }
+
+    /// Whether a step of `node` failed with `failure` already, or with what
+    /// caused it.
+    pub(crate) fn is_told(&self, node: NodeId, failure: &Failure) -> bool {
+        self.state.is_told(node, failure)
+    }
+
+    /// Whether a task was cancelled by `failure`, or by what caused it.
+    pub(crate) fn is_cancelled_by(&self, failure: &Failure) -> bool {
+        find_told(failure, &self.cancelled_by).is_some()
     }
 
     /// End everything which is still running, and tell how much was found outside
@@ -777,7 +791,18 @@ impl Renderer {
             out.push(Kept::Output(line));
         }
 
-        if node.parent.is_some() {
+        let is_step = matches!(node.kind, Kind::Ordinary) && node.parent.is_some();
+
+        if let Some(failure) = node.cancelled_by.clone().filter(|_| !is_step) {
+            // A build of it was cancelled by the same.
+            if node.watch().is_some() && self.is_cancelled_by(&failure) {
+                ended.node.cancelled_by = None;
+            }
+
+            self.cancelled_by.push(failure);
+        }
+
+        if ended.node.parent.is_some() {
             self.step_ended(&ended, out);
             return;
         }
@@ -787,7 +812,7 @@ impl Renderer {
             self.failures.push(failed.clone());
 
             let info = self.groups.entry(ended.group.id).or_default();
-            info.failed.push((node.task.clone(), failed.clone()));
+            info.failed.push((ended.node.task.clone(), failed.clone()));
         }
 
         if is_single(&ended.group) {
@@ -1055,7 +1080,14 @@ impl Renderer {
         if let Some(failed) = &ended.failed
             && failed.new > failed.failure.causes.len()
         {
-            cause_lines(&failed.failure, name, out);
+            let causes = failed.failure.causes.iter().map(String::as_str);
+            cause_lines(causes, name, out);
+        }
+
+        if let Some(failure) = &ended.node.cancelled_by
+            && self.options.verbosity >= Verbosity::Verbose
+        {
+            cause_lines(messages(failure), name, out);
         }
 
         if ended.failed.is_some() || self.options.verbosity >= Verbosity::Verbose {
@@ -1130,7 +1162,8 @@ impl Renderer {
             Feedback::Output(..)
             | Feedback::Activity(..)
             | Feedback::Progress(..)
-            | Feedback::Result(..) => {}
+            | Feedback::Result(..)
+            | Feedback::Interrupted(..) => {}
         }
     }
 
@@ -1477,12 +1510,16 @@ fn error_lines(failure: &Failure, out: &mut Vec<Kept>) {
     let mut line = columns(FAILED, ERROR_WORD, None);
     line.push(Role::Error, &failure.message);
     out.push(line.into());
-    cause_lines(failure, None, out);
+    cause_lines(failure.causes.iter().map(String::as_str), None, out);
     out.extend(failure.hints.iter().map(|h| hint_line(h).into()));
 }
 
-fn cause_lines(failure: &Failure, task: Option<(&str, usize)>, out: &mut Vec<Kept>) {
-    for cause in &failure.causes {
+fn cause_lines<'a>(
+    causes: impl Iterator<Item = &'a str>,
+    task: Option<(&str, usize)>,
+    out: &mut Vec<Kept>,
+) {
+    for cause in causes {
         let mut line = columns(NOTHING, (Role::Dim, "cause"), task);
         line.push(Role::Plain, cause);
         out.push(line.into());

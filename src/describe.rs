@@ -2,6 +2,7 @@
 
 use std::fmt::{self, Write};
 use std::future;
+use std::iter;
 use std::mem;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
@@ -9,21 +10,25 @@ use std::time::Duration;
 
 use tracing_core::dispatcher::{self, DefaultGuard, Dispatch};
 
+use crate::error::Error;
 use crate::log::scoped_dispatch;
 use crate::model::{
     self, Change, Current, Entered, Feedback, GroupId, NodeId, Outcome, Progress, Unit,
 };
+use crate::parallel::Interrupt;
 use crate::report::{AnyError, Errors};
 
 /// Run a step of what is currently going on.
 ///
 /// Returns what `body` does. The step fails if that is an error, and is
-/// cancelled if `body` panics. Steps which are run by `body` are a part of this
-/// one.
+/// cancelled if `body` panics or if the error comes [after Ctrl-C]. Steps which
+/// are run by `body` are a part of this one.
 ///
 /// Name it by what it does, such as `fetching` or `cargo build`. Outside of a
 /// task the step is a task of its own, so a small application needs nothing
 /// else.
+///
+/// [after Ctrl-C]: crate::App#ctrl-c
 ///
 /// # Examples
 ///
@@ -616,7 +621,7 @@ impl fmt::Debug for Group {
 /// [`run`]: Task::run
 /// [`scope`]: Task::scope
 #[must_use = "the task is cancelled if this is dropped"]
-pub struct Task(Node);
+pub struct Task(pub(crate) Node);
 
 /// A step which is started and ended by hand.
 ///
@@ -949,6 +954,9 @@ macro_rules! handle {
             /// End this, which failed for a reason the user was already told,
             /// such as by the output of a program.
             ///
+            /// It failed even if this is called after Ctrl-C. Drop it instead if
+            /// it was cancelled.
+            ///
             /// # Examples
             ///
             /// ```
@@ -962,7 +970,8 @@ macro_rules! handle {
                 self.0.end(Outcome::Failed(None));
             }
 
-            /// End this, which failed because of `error`.
+            /// End this, which failed because of `error`, or was cancelled if this
+            /// is called [after Ctrl-C](crate::App#ctrl-c).
             ///
             /// # Examples
             ///
@@ -1089,14 +1098,36 @@ impl Node {
     }
 
     pub(crate) fn fail_with<M>(self, error: &impl AnyError<M>) {
+        self.fail_or_cancel(error, false);
+    }
+
+    /// End this because of `error`, which most likely came from an interrupt if
+    /// there was one. A terminal interrupts the programs which are run as well,
+    /// and other work can only stop early by returning an error.
+    ///
+    /// Returns whether this was cancelled, and didn't fail.
+    pub(crate) fn fail_or_cancel<M>(
+        self,
+        error: &impl AnyError<M>,
+        mut is_interrupted: bool,
+    ) -> bool {
         let Some(current) = &self.current else {
-            return;
+            return is_interrupted;
         };
+
+        is_interrupted |= current.interrupt().is_some_and(Interrupt::is_set);
 
         let report = match current.errors() {
             Some(errors) => errors.report(error),
             None => Errors::new().report(error),
         };
+
+        // NB: What failed before the interrupt can still be on its way out.
+        if is_interrupted && !has_failed_tasks(error) && !current.is_told(report.failure()) {
+            current.feedback(Feedback::Interrupted(report.into_failure()));
+            self.end(Outcome::Cancelled);
+            return true;
+        }
 
         let (feedback, outcome) = report.into_outcome();
 
@@ -1105,6 +1136,7 @@ impl Node {
         }
 
         self.end(outcome);
+        false
     }
 
     fn finish(&mut self, outcome: Outcome) {
@@ -1190,6 +1222,12 @@ impl<F> Drop for Follow<'_, F> {
         let _entered = self.surroundings.enter();
         self.future.set(None);
     }
+}
+
+fn has_failed_tasks<M>(error: &impl AnyError<M>) -> bool {
+    iter::successors(Some(error.as_error()), |error| error.source())
+        .filter_map(|error| error.downcast_ref::<Error>())
+        .any(Error::is_tasks_failed)
 }
 
 fn tell(feedback: impl FnOnce() -> Feedback) {

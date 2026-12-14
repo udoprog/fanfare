@@ -24,7 +24,7 @@ use std::io::Write;
 use std::iter;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::{ExitCode, Termination};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures_util::FutureExt;
@@ -34,6 +34,7 @@ use crate::describe::inherit_async;
 use crate::error::Error;
 use crate::log::Filter;
 use crate::model::{Current, Entered, Level};
+use crate::prompt::Keyboard;
 use crate::report::{AnyError, Errors, Report};
 use crate::settings::{Accent, Flags, Settings, Terminals, Verbosity};
 use crate::terminal::Size;
@@ -74,6 +75,8 @@ const PANICKED: u8 = 101;
 /// after that is cancelled, and didn't fail. What the error says is only shown
 /// if the application is run with `--verbose`, whatever it is about. One which a
 /// step failed with before is still a failure.
+///
+/// A [question](crate::Confirm) ends with an error at the first one.
 ///
 /// # Logs
 ///
@@ -303,6 +306,8 @@ struct Outside {
     stdout_size: Box<SizeFn>,
     stderr: Box<dyn Write + Send>,
     stdout: Box<dyn Write + Send>,
+    /// What the user answers with, or `None` if nobody can be asked.
+    keyboard: Option<Box<dyn Keyboard>>,
 }
 
 type EnvFn = dyn Fn(&str) -> Option<OsString>;
@@ -427,6 +432,18 @@ impl Run {
 
         (report, code)
     }
+}
+
+/// What asks the user something where there is no run.
+pub(crate) fn alone() -> Current {
+    static ALONE: LazyLock<Arc<Presenter>> = LazyLock::new(|| {
+        let (app, outside) = (App::new(""), native::outside());
+        let (env, terminals) = (&outside.env, outside.terminals);
+        let settings = Settings::new(&app.name, app.accent, &app.flags, env, terminals);
+        Arc::new(Presenter::new(app, &settings, outside))
+    });
+
+    Current::new(ALONE.clone(), None)
 }
 
 impl Drop for Run {

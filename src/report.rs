@@ -194,6 +194,12 @@ impl Errors {
         while let Some(level) = next {
             report.push(&text(level.error));
 
+            let own = level.error.downcast_ref::<crate::error::Error>();
+
+            if let Some(hint) = own.and_then(|error| error.hint()) {
+                report.hint(hint);
+            }
+
             for f in &self.functions {
                 f(&level, &mut report);
             }

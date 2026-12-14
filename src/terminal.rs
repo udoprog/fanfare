@@ -31,7 +31,7 @@ use std::thread::{self, ThreadId};
 use std::time::Duration;
 
 use because::Context;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::error::{Error, Message};
 use crate::line::Line;
@@ -116,8 +116,8 @@ struct State {
     live: Vec<Line>,
     /// How many have the terminal for themselves.
     suspended: usize,
-    /// Whether the cursor was left at the end of a question.
-    asking: bool,
+    /// The question the cursor was left at the end of.
+    question: Option<Line>,
     finished: bool,
     /// When [`Terminal::start_draw`] last said so.
     last_draw: Option<Duration>,
@@ -132,9 +132,19 @@ enum Item {
     Break,
 }
 
-struct Aside {
-    line: Line,
-    end: &'static str,
+enum Aside {
+    Line(Line),
+    /// Leaves the cursor after the line, for an answer.
+    Question(Line),
+    /// Ends the line of a question which nothing more is known about, such as
+    /// what was typed so far. It can't be taken back after this.
+    Break,
+    /// Ends the line of a question whose answer was not shown.
+    End,
+    /// Erases the lines before it, with an answer this wide which was ended.
+    TakeBack {
+        answer: usize,
+    },
 }
 
 /// What is written in one go.
@@ -142,6 +152,7 @@ struct Work {
     items: Vec<Item>,
     asides: Vec<Aside>,
     live: Vec<Line>,
+    is_held: bool,
 }
 
 impl State {
@@ -161,6 +172,7 @@ impl State {
                 items: Vec::new(),
                 asides,
                 live: Vec::new(),
+                is_held: true,
             });
         }
 
@@ -168,6 +180,7 @@ impl State {
             items: mem::take(&mut self.items),
             asides,
             live: self.live.clone(),
+            is_held: false,
         })
     }
 }
@@ -193,6 +206,7 @@ impl Terminal {
                 stdout_accent: options.stdout_accent,
                 drawn: Vec::new(),
                 columns: 0,
+                asides: Vec::new(),
             }),
         }
     }
@@ -312,6 +326,28 @@ impl Terminal {
         Suspended { terminal: self }
     }
 
+    /// Leave the terminal to `f`, which writes whole lines to it by other means.
+    ///
+    /// If something is being asked, the question is written again after them.
+    pub(crate) fn interject<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _suspended = self.suspend();
+
+        self.change(|state| {
+            if state.question.is_some() {
+                state.asides.push(Aside::Break);
+            }
+        });
+
+        let value = f();
+
+        self.change(|state| {
+            let question = state.question.clone();
+            state.asides.extend(question.map(Aside::Question));
+        });
+
+        value
+    }
+
     /// Remove what is drawn and write what was held back, even if the terminal is
     /// still suspended. Nothing is drawn after this, while lines and results are
     /// still written.
@@ -323,7 +359,7 @@ impl Terminal {
             state.finished = true;
             state.live.clear();
 
-            if mem::take(&mut state.asking) {
+            if state.question.take().is_some() {
                 state.items.insert(0, Item::Break);
             }
         });
@@ -408,23 +444,58 @@ pub(crate) struct Suspended<'a> {
     terminal: &'a Terminal,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing asks the user yet"))]
 impl Suspended<'_> {
+    /// Whether lines can be taken back.
+    pub(crate) fn is_live(&self) -> bool {
+        self.terminal.live
+    }
+
     /// Write a line to stderr right away.
     pub(crate) fn line(&self, line: Line) {
-        self.write(line, "\n");
+        self.terminal
+            .change(|state| state.asides.push(Aside::Line(line)));
     }
 
     /// Write a line to stderr right away, leaving the cursor after it for an
     /// answer.
     pub(crate) fn ask(&self, line: Line) {
-        self.write(line, " ");
+        self.terminal.change(|state| {
+            state.question = Some(line.clone());
+            state.asides.push(Aside::Question(line));
+        });
     }
 
-    fn write(&self, line: Line, end: &'static str) {
+    /// Go on after a question was answered, where `answer` is what was typed if
+    /// that was shown.
+    ///
+    /// While live, all that was written since the terminal was suspended is
+    /// replaced by `line`. Otherwise it stays as it is.
+    pub(crate) fn answered(&self, answer: Option<&str>, line: Option<Line>) {
         self.terminal.change(|state| {
-            state.asking = end != "\n";
-            state.asides.push(Aside { line, end });
+            // NB: It is gone if the run ended in the meantime, and so is its line.
+            if state.question.take().is_none() {
+                return;
+            }
+
+            if answer.is_none() {
+                state.asides.push(Aside::End);
+            }
+
+            if self.is_live() {
+                let answer = answer.map_or(0, typed_width);
+                state.asides.push(Aside::TakeBack { answer });
+                state.asides.extend(line.map(Aside::Line));
+            }
+        });
+    }
+
+    /// Go on after a question which was not answered. It stays, with whatever was
+    /// typed.
+    pub(crate) fn give_up(&self) {
+        self.terminal.change(|state| {
+            if state.question.take().is_some() {
+                state.asides.push(Aside::Break);
+            }
         });
     }
 }
@@ -433,9 +504,27 @@ impl Drop for Suspended<'_> {
     fn drop(&mut self) {
         self.terminal.change(|state| {
             state.suspended = state.suspended.saturating_sub(1);
-            state.asking = false;
+
+            // NB: It is only left if whoever asked panicked.
+            if state.suspended == 0 && state.question.take().is_some() {
+                state.asides.push(Aside::Break);
+            }
         });
     }
+}
+
+/// How wide a terminal shows what is typed, where control characters are shown as
+/// the likes of `^X`.
+fn typed_width(text: &str) -> usize {
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                2
+            } else {
+                c.width().unwrap_or(0)
+            }
+        })
+        .sum()
 }
 
 /// What has been written.
@@ -449,6 +538,9 @@ struct Screen {
     drawn: Vec<Drawn>,
     /// How many columns there were when they were drawn.
     columns: u16,
+    /// How wide the lines are which were written since the terminal was
+    /// suspended, and which can be taken back.
+    asides: Vec<usize>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -492,8 +584,11 @@ impl Screen {
         }
 
         for aside in work.asides {
-            buf.push_str(&aside.line.render(self.stderr_accent));
-            buf.push_str(aside.end);
+            self.write_aside(aside, size, &mut buf);
+        }
+
+        if !work.is_held {
+            self.asides.clear();
         }
 
         for line in live.into_iter().skip(same) {
@@ -505,6 +600,34 @@ impl Screen {
         self.columns = size.columns;
         self.write_stderr(&buf);
         result
+    }
+
+    fn write_aside(&mut self, aside: Aside, size: Size, buf: &mut String) {
+        match aside {
+            Aside::Line(line) => {
+                self.asides.push(line.render(None).width());
+                buf.push_str(&line.render(self.stderr_accent));
+                buf.push('\n');
+            }
+            Aside::Question(line) => {
+                self.asides
+                    .push(line.render(None).width().saturating_add(1));
+                buf.push_str(&line.render(self.stderr_accent));
+                buf.push(' ');
+            }
+            Aside::Break => {
+                self.asides.clear();
+                buf.push('\n');
+            }
+            Aside::End => buf.push('\n'),
+            Aside::TakeBack { answer } => {
+                if let Some(question) = self.asides.last_mut() {
+                    *question = question.saturating_add(answer);
+                }
+
+                erase_rows(mem::take(&mut self.asides).into_iter(), size, buf);
+            }
+        }
     }
 
     fn render_live(&self, lines: Vec<Line>, size: Size) -> Vec<Drawn> {
@@ -528,20 +651,9 @@ impl Screen {
 
     /// Erase what is drawn but for the first `keep` lines.
     fn erase(&mut self, keep: usize, size: Size, buf: &mut String) {
-        // NB: Terminals wrap what they show anew when they become narrower, so
-        // that a line takes up several rows.
-        let rows = self
-            .drawn
-            .iter()
-            .skip(keep)
-            .map(|line| line.width.div_ceil(usize::from(size.columns).max(1)).max(1))
-            .sum::<usize>();
-
+        let widths = self.drawn.iter().skip(keep).map(|line| line.width);
+        erase_rows(widths, size, buf);
         self.drawn.truncate(keep);
-
-        if rows > 0 {
-            _ = write!(buf, "\x1b[{rows}A\r\x1b[J");
-        }
     }
 
     fn write_stderr(&mut self, text: &str) {
@@ -580,6 +692,20 @@ impl Screen {
                 }
             }
         }
+    }
+}
+
+/// Erase the lines right above the cursor, which are this wide.
+fn erase_rows(widths: impl Iterator<Item = usize>, size: Size, buf: &mut String) {
+    // NB: Terminals wrap what they show anew when they become narrower, so that a
+    // line takes up several rows.
+    let columns = usize::from(size.columns).max(1);
+    let rows = widths
+        .map(|width| width.div_ceil(columns).max(1))
+        .sum::<usize>();
+
+    if rows > 0 {
+        _ = write!(buf, "\x1b[{rows}A\r\x1b[J");
     }
 }
 
@@ -696,8 +822,6 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicU16, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, OnceLock, Weak};
-
-    use unicode_width::UnicodeWidthChar;
 
     use super::*;
     use crate::line::Role;
@@ -1039,20 +1163,72 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn whoever_suspends_can_ask() {
+    fn a_question_is_replaced_by_its_answer() {
+        for (options, shown, expected) in [
+            (LIVE, Some("y"), "kept\nGo on? yes\na\n"),
+            (LIVE, None, "kept\nGo on? yes\na\n"),
+            (PLAIN, Some("y"), "kept\nOthers go on.\nGo on? y\n"),
+            (PLAIN, None, "kept\nOthers go on.\nGo on? \n"),
+        ] {
+            let (terminal, buf) = terminal(options, 20, 10);
+            terminal.update([line("kept")], Some(lines(["a"])));
+
+            {
+                let suspended = terminal.suspend();
+                suspended.line(line("Others go on."));
+                suspended.ask(line("Go on?"));
+                assert_eq!(buf.shown(20), "kept\nOthers go on.\nGo on? ");
+
+                // What is typed is echoed by the terminal.
+                if let Some(shown) = shown {
+                    let echoed = format!("{shown}\n");
+                    buf.clone().write_all(echoed.as_bytes()).unwrap();
+                }
+
+                suspended.answered(shown, Some(line("Go on? yes")));
+            }
+
+            assert_eq!(buf.shown(20), expected);
+        }
+    }
+
+    #[test]
+    fn a_question_which_wraps_is_taken_back() {
+        let columns = Arc::new(AtomicU16::new(40));
+        let buf = Buf::default();
+
+        let size = {
+            let columns = columns.clone();
+
+            move || {
+                let columns = columns.load(Ordering::Relaxed);
+                Some(Size { columns, rows: 10 })
+            }
+        };
+
+        let terminal = Terminal::new(LIVE, size, buf.clone(), buf.clone());
+        let suspended = terminal.suspend();
+        suspended.ask(line("Which one?"));
+        assert_eq!(buf.take(), "Which one? ");
+
+        // The terminal wraps it anew, into 11 + 10 columns.
+        columns.store(7, Ordering::Relaxed);
+        suspended.answered(Some("0123456789"), None);
+        assert_eq!(buf.take(), "\x1b[3A\r\x1b[J");
+    }
+
+    #[test]
+    fn a_question_which_was_not_answered_stays() {
         let (terminal, buf) = terminal(LIVE, 20, 10);
         terminal.draw(lines(["a"]));
+        let suspended = terminal.suspend();
 
-        {
-            let suspended = terminal.suspend();
-            suspended.line(line("This is final."));
-            suspended.ask(line("Go on?"));
-            assert_eq!(buf.shown(20), "This is final.\nGo on? ");
-            // What is typed is echoed by the terminal.
-            buf.clone().write_all(b"y\n").unwrap();
-        }
-
-        assert_eq!(buf.shown(20), "This is final.\nGo on? y\na\n");
+        suspended.ask(line("Go on?"));
+        suspended.give_up();
+        suspended.ask(line("Go on?"));
+        // Whoever asked panicked.
+        drop(suspended);
+        assert_eq!(buf.shown(20), "Go on? \nGo on? \na\n");
     }
 
     #[test]

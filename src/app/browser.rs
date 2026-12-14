@@ -25,6 +25,7 @@ pub(super) fn outside() -> Outside {
         stdout_size: Box::new(|| None),
         stderr: Box::new(io::stderr()),
         stdout: Box::new(io::stdout()),
+        keyboard: None,
     }
 }
 

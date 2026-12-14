@@ -6,9 +6,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use super::{App, Outside, SizeFn};
+use crate::error::Error;
 use crate::model::{Change, Failure, Feedback, NodeId, Outcome, Sink};
 use crate::output::Printed;
 use crate::parallel::Interrupt;
+use crate::prompt::{Asking, Desk, Stage};
 use crate::render::{self, Renderer};
 use crate::report::{Errors, Report};
 use crate::settings::Settings;
@@ -21,6 +23,7 @@ const DEFAULT_COLUMNS: usize = 80;
 // while writing. Those can log, which ends up here again on the same thread.
 pub(super) struct Presenter {
     terminal: Terminal,
+    desk: Desk,
     clock: Box<dyn Fn() -> Duration + Send + Sync>,
     /// `None` if stdout is not a terminal.
     stdout_size: Option<Box<SizeFn>>,
@@ -54,6 +57,7 @@ impl Presenter {
 
         Self {
             terminal: Terminal::new(options, outside.stderr_size, outside.stderr, outside.stdout),
+            desk: Desk::new(outside.keyboard),
             clock: outside.clock,
             stdout_size: outside.terminals.stdout.then_some(outside.stdout_size),
             is_live: settings.live,
@@ -85,10 +89,9 @@ impl Presenter {
         self.change(|state, now| state.renderer.remind(now));
     }
 
-    /// Leave the terminal to `f`, which writes to it by other means.
+    /// Leave the terminal to `f`, which writes whole lines to it by other means.
     pub(super) fn aside<T>(&self, f: impl FnOnce() -> T) -> T {
-        let _suspended = self.terminal.suspend();
-        f()
+        self.terminal.interject(f)
     }
 
     /// End the run, with the error it ended with. Nothing which is described
@@ -96,6 +99,8 @@ impl Presenter {
     ///
     /// Returns `false` if results could not be written, which the user is told.
     pub(super) fn finish(&self, report: Option<Report>) -> bool {
+        // NB: This comes first, since writing can take forever.
+        self.desk.restore();
         let now = (self.clock)();
 
         let columns = self.stdout_size.as_ref().map(|size| {
@@ -226,5 +231,21 @@ impl Sink for Presenter {
 
     fn is_told(&self, node: NodeId, failure: &Failure) -> bool {
         self.lock().renderer.is_told(node, failure)
+    }
+
+    fn ask(&self, asking: &Asking<'_>) -> Result<String, Error> {
+        let is_over = || self.interrupt.is_set() || (asking.is_dropped)() || self.lock().finished;
+
+        self.desk.ask(&self.terminal, asking, &is_over, &|| {
+            self.lock().renderer.question(asking.node)
+        })
+    }
+
+    fn waits_for_answers(&self) -> bool {
+        self.desk.has_terminal()
+    }
+
+    fn stage(&self) -> Option<Stage<'_>> {
+        Some(self.desk.stage(&self.terminal))
     }
 }

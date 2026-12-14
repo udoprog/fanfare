@@ -29,6 +29,7 @@ unimplemented = "deny"
 anyhow = { version = "1.0.105", default-features = false, features = ["std"], optional = true }
 because = "0.2.1"
 clap = { version = "4.6.10", default-features = false, features = ["std", "derive"], optional = true }
+futures-channel = { version = "0.3.34", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 similar = { version = "3.3.0", default-features = false }
 tracing-core = "0.1.37"
@@ -50,6 +51,12 @@ tracing = "0.1.44"
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 ctrlc = "3.5.4"
 terminal_size = "0.4.4"
+
+[target."cfg(unix)".dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "event", "process", "termios"] }
+
+[target."cfg(windows)".dependencies]
+winapi-util = "0.1.11"
 
 [[example]]
 name = "check"

@@ -61,6 +61,7 @@ const SKIPPED: Styled<'_> = (Role::Skipped, "○");
 const CANCELLED: Styled<'_> = (Role::Cancelled, "■");
 const WARNING: Styled<'_> = (Role::Warning, "!");
 const UP: Styled<'_> = (Role::Active, "●");
+const QUESTION: Styled<'_> = (Role::Active, "?");
 
 const ERROR_WORD: Styled<'_> = (Role::Error, "error");
 const WARNING_WORD: Styled<'_> = (Role::Warning, "warn");
@@ -472,6 +473,19 @@ impl Renderer {
         }
 
         out
+    }
+
+    /// The start of the line of a question, and how many other tasks go on while
+    /// it is asked.
+    pub(crate) fn question(&self, node: Option<NodeId>) -> (Line, usize) {
+        let node = node.and_then(|id| self.state.node(id));
+        let mut line = question_columns(node.and_then(|n| self.task_column(n)));
+        line.append(self.nested_path(node));
+
+        let nodes = self.state.groups().flat_map(|g| self.state.nodes(g.id));
+        let tasks = nodes.filter(|n| n.parent.is_none());
+        let others = tasks.filter(|t| node.is_none_or(|n| n.task_id != t.id));
+        (line, others.count())
     }
 
     /// What can be done about an error which was shown already, other than what
@@ -1476,6 +1490,25 @@ pub(crate) fn columns(symbol: Styled<'_>, word: Styled<'_>, task: Option<(&str, 
     line
 }
 
+pub(crate) fn question_columns(task: Option<(&str, usize)>) -> Line {
+    columns(QUESTION, (Role::Dim, "ask"), task)
+}
+
+/// Says that other tasks go on while a question is asked.
+pub(crate) fn meanwhile_line(tasks: usize) -> Line {
+    let (plural, go) = if tasks == 1 {
+        ("", "goes")
+    } else {
+        ("s", "go")
+    };
+    let mut line = columns(NOTHING, NO_TIME, None);
+    line.push(
+        Role::Dim,
+        format!("{tasks} task{plural} {go} on in the meantime"),
+    );
+    line
+}
+
 /// What can be done about the line above.
 pub(crate) fn hint_line(hint: &str) -> Line {
     let mut line = Line::default();
@@ -1720,7 +1753,7 @@ fn details(ended: &EndedNode, found: &Found) -> Line {
     line
 }
 
-fn separate(line: &mut Line) {
+pub(crate) fn separate(line: &mut Line) {
     line.push(Role::Dim, " · ");
 }
 

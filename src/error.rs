@@ -52,6 +52,14 @@ impl Error {
     pub(crate) fn is_interrupted(&self) -> bool {
         matches!(self.message, Message::Interrupted)
     }
+
+    /// What the user can do about it, other than what its causes say.
+    pub(crate) fn hint(&self) -> Option<&str> {
+        match &self.message {
+            Message::Question { instead, .. } => Some(instead),
+            _ => None,
+        }
+    }
 }
 
 #[derive(because::Message)]
@@ -69,10 +77,20 @@ pub(crate) enum Message {
     TasksFailed { tasks: String },
     #[message("Interrupted")]
     Interrupted,
+    #[message("cannot ask without a terminal")]
+    NoTerminal,
+    #[message("there was no answer")]
+    NoAnswer,
+    #[message("cannot read the answer")]
+    ReadingAnswer,
+    /// The cause of those above. It has what to do instead of answering.
+    #[message("{question}")]
+    Question { question: String, instead: String },
 }
 
 #[derive(Debug, because::Source)]
 enum Source {
+    Error(Error),
     SetSubscriber(SetGlobalDefaultError),
     SetLogger(SetLoggerError),
     Io(io::Error),

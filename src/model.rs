@@ -29,8 +29,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::diagnostic::Diagnostic;
+use crate::error::Error;
 use crate::output::Printed;
 use crate::parallel::Interrupt;
+use crate::prompt::{Asking, Question, Stage};
 use crate::report::Errors;
 
 /// Identifies a group. No two in a process are the same.
@@ -87,6 +89,21 @@ pub(crate) trait Sink: Send + Sync {
     /// caused it.
     fn is_told(&self, _node: NodeId, _failure: &Failure) -> bool {
         false
+    }
+
+    /// Ask the user something and block until there is an answer.
+    fn ask(&self, asking: &Asking<'_>) -> Result<String, Error> {
+        Err(asking.question.without_terminal())
+    }
+
+    /// Whether [`Sink::ask`] can take a while.
+    fn waits_for_answers(&self) -> bool {
+        false
+    }
+
+    /// What leaves the terminal to a program, if there is something to pause.
+    fn stage(&self) -> Option<Stage<'_>> {
+        None
     }
 }
 
@@ -293,11 +310,18 @@ static DEFAULT: OnceLock<Arc<dyn Sink>> = OnceLock::new();
 pub(crate) struct Current {
     sink: Arc<dyn Sink>,
     node: Option<NodeId>,
+    /// Whether the terminal was left to this already, so that there is no need to
+    /// wait for a turn.
+    has_terminal: bool,
 }
 
 impl Current {
     pub(crate) fn new(sink: Arc<dyn Sink>, node: Option<NodeId>) -> Self {
-        Self { sink, node }
+        Self {
+            sink,
+            node,
+            has_terminal: false,
+        }
     }
 
     /// What was last entered on this thread and not left, or else the default
@@ -342,7 +366,18 @@ impl Current {
 
     /// The same sink, with another task or step.
     pub(crate) fn with_node(&self, node: NodeId) -> Self {
-        Self::new(self.sink.clone(), Some(node))
+        Self {
+            node: Some(node),
+            ..self.clone()
+        }
+    }
+
+    /// The same, where the terminal was left to what runs in it.
+    pub(crate) fn with_terminal(&self) -> Self {
+        Self {
+            has_terminal: true,
+            ..self.clone()
+        }
     }
 
     pub(crate) fn node(&self) -> Option<NodeId> {
@@ -366,6 +401,29 @@ impl Current {
     pub(crate) fn is_told(&self, failure: &Failure) -> bool {
         self.node
             .is_some_and(|node| self.sink.is_told(node, failure))
+    }
+
+    /// Ask the user something. It is given up on once `is_dropped`.
+    pub(crate) fn ask(
+        &self,
+        question: &Question,
+        is_dropped: &dyn Fn() -> bool,
+    ) -> Result<String, Error> {
+        self.sink.ask(&Asking {
+            question,
+            node: self.node,
+            has_terminal: self.has_terminal,
+            is_dropped,
+        })
+    }
+
+    pub(crate) fn waits_for_answers(&self) -> bool {
+        self.sink.waits_for_answers()
+    }
+
+    /// `None` as well if the terminal was left to this already.
+    pub(crate) fn stage(&self) -> Option<Stage<'_>> {
+        self.sink.stage().filter(|_| !self.has_terminal)
     }
 
     /// Tell something about the current task or step.

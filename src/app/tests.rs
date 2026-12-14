@@ -1,5 +1,6 @@
 #![allow(clippy::arithmetic_side_effects)]
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::future;
 use std::io;
@@ -13,7 +14,10 @@ use tracing::{debug, info, warn};
 
 use super::*;
 use crate::terminal::tests::Buf;
-use crate::{Diagnostic, Group, Interrupt, List, Parallel, Report, Table, Watch};
+use crate::{
+    Confirm, Diagnostic, Group, Input, Interrupt, List, Parallel, Report, Secret, Table, Watch,
+    prompt,
+};
 
 const COLUMNS: u16 = 60;
 
@@ -26,6 +30,91 @@ struct Fake {
     /// Has what goes to stdout as well if it is a terminal.
     stderr: Buf,
     stdout: Buf,
+    /// Whoever answers, if there is anybody.
+    user: Option<Arc<User>>,
+}
+
+/// Types what they are told to, while looking at the screen.
+#[derive(Default)]
+struct User {
+    acts: Mutex<VecDeque<Act>>,
+    /// What was shown each time they were asked something.
+    seen: Mutex<Vec<String>>,
+    screen: Buf,
+    restored: AtomicU64,
+}
+
+enum Act {
+    Type(&'static str),
+    /// Something which happens while the question is there.
+    Meanwhile(Box<dyn FnOnce() + Send>),
+    /// Do nothing until the question goes away.
+    Wait,
+    /// Stop the program for a while.
+    Stop,
+    End,
+}
+
+impl User {
+    fn act(&self, acts: impl IntoIterator<Item = Act>) {
+        self.acts.lock().unwrap().extend(acts);
+    }
+
+    fn meanwhile(&self, f: impl FnOnce() + Send + 'static) {
+        self.act([Act::Meanwhile(Box::new(f))]);
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn look(&self) {
+        let shown = self.screen.shown(usize::from(COLUMNS));
+        self.seen.lock().unwrap().push(shown);
+    }
+}
+
+struct Typed(Arc<User>);
+
+impl Keyboard for Typed {
+    fn read_line(&self, is_secret: bool, is_over: &dyn Fn() -> bool) -> io::Result<prompt::Typed> {
+        let Self(user) = self;
+        user.look();
+
+        loop {
+            let act = user.acts.lock().unwrap().pop_front();
+
+            return Ok(match act.expect("nothing more to do") {
+                Act::Type(line) => {
+                    if !is_secret {
+                        let line = format!("{line}\n");
+                        io::Write::write_all(&mut user.screen.clone(), line.as_bytes())?;
+                    }
+
+                    prompt::Typed::Line(line.to_owned())
+                }
+                Act::Meanwhile(f) => {
+                    f();
+                    continue;
+                }
+                Act::Wait => {
+                    while !is_over() {
+                        thread::yield_now();
+                    }
+
+                    prompt::Typed::Over
+                }
+                Act::Stop => prompt::Typed::Again,
+                Act::End => prompt::Typed::End,
+            });
+        }
+    }
+
+    fn hold(&self) {}
+
+    fn restore(&self) {
+        self.0.restored.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl Fake {
@@ -42,6 +131,19 @@ impl Fake {
             stdout: buf,
             ..Self::default()
         }
+    }
+
+    /// A terminal without colours, with somebody in front of it.
+    fn attended() -> (Self, Arc<User>) {
+        let mut fake = Self::terminal().env("NO_COLOR", "1");
+
+        let user = Arc::new(User {
+            screen: fake.stderr.clone(),
+            ..User::default()
+        });
+
+        fake.user = Some(user.clone());
+        (fake, user)
     }
 
     fn env(mut self, name: &'static str, value: &'static str) -> Self {
@@ -73,6 +175,7 @@ impl Fake {
             stdout_size: Box::new(size),
             stderr: Box::new(self.stderr.clone()),
             stdout: Box::new(self.stdout.clone()),
+            keyboard: (self.user.clone()).map(|user| Box::new(Typed(user)) as Box<dyn Keyboard>),
         }
     }
 
@@ -652,6 +755,352 @@ printed before
     assert!(poll(future.as_mut()).is_pending());
     assert_eq!(poll(future), Poll::Ready(ExitCode::from(101)));
     fake.assert_shown(expected);
+}
+
+const IMAGES: &str = "delete 14 images older than 90 days?";
+
+fn delete_images() -> Result<bool, Error> {
+    crate::step("removing old images", || {
+        Confirm::new(IMAGES, "pass `--yes` to agree to it").ask()
+    })
+}
+
+#[test]
+fn asking_while_tasks_run() {
+    let (fake, user) = Fake::attended();
+
+    let code = fake.run(app(), |presenter| {
+        let group = Group::start("deploy", 5);
+        group.task("status").ok();
+        let api = group.task("api");
+        let web = group.task("web");
+        fake.pass(1000);
+        presenter.tick();
+
+        user.meanwhile(move || {
+            api.warning("answered slowly");
+            api.ok();
+        });
+
+        user.act([Act::Type("y")]);
+        let answer = web.scope(delete_images)?;
+        assert!(answer);
+        web.ok();
+        Ok::<_, Error>(())
+    });
+
+    assert_eq!(code, ExitCode::SUCCESS);
+
+    assert_text(
+        &user.seen()[0],
+        "
+✓   0.0s status deploy 1/5
+         1 task goes on in the meantime
+?    ask web    delete 14 images older than 90 days? [y/N] ",
+    );
+
+    fake.assert_shown(
+        "
+✓   0.0s status deploy 1/5
+?    ask web    delete 14 images older than 90 days? · yes
+!   warn api    answered slowly
+✓   1.0s api    deploy 2/5
+✓   1.0s web    deploy 3/5
+✓   1.0s ship deploy · 3 ok · 2 not started
+",
+    );
+}
+
+#[test]
+fn asking_in_a_nested_task() {
+    let (fake, user) = Fake::attended();
+    user.act([Act::Type("y")]);
+
+    let code = fake.run(app(), |_| {
+        crate::step("building", || {
+            Parallel::new("images")
+                .at_once(1)
+                .run([("api", false), ("web", true)], |asks| {
+                    if asks {
+                        delete_images()?;
+                    }
+
+                    Ok::<_, Error>(())
+                })
+                .into_result()
+                .map(drop)
+        })
+    });
+
+    assert_eq!(code, ExitCode::SUCCESS);
+
+    fake.assert_shown(
+        "
+?    ask web: delete 14 images older than 90 days? · yes
+✓   0.0s ship building · 2 ok
+",
+    );
+}
+
+#[test]
+fn asking_for_something_typed() {
+    let body = |user: &User| {
+        user.act([
+            Act::Type("1.8.3 "),
+            Act::Type(""),
+            Act::Type("perhaps"),
+            Act::Type("n"),
+            Act::Type("hunter2"),
+        ]);
+
+        let version = Input::new("which version?", "pass `--version`");
+        assert_eq!(version.clone().ask()?, "1.8.3");
+        assert_eq!(version.default("2.0.0").ask()?, "2.0.0");
+        assert!(!Confirm::new("sure?", "pass `--yes`").ask()?);
+        let secret = Secret::new("password for registry.example.com?", "set `PASSWORD`");
+        assert_eq!(secret.ask()?, "hunter2");
+        Ok::<_, Error>(())
+    };
+
+    let (fake, user) = Fake::attended();
+    assert_eq!(fake.run(app(), |_| body(&user)), ExitCode::SUCCESS);
+    assert!(!fake.stderr.text().contains("hunter2"));
+
+    fake.assert_shown(
+        "
+?    ask which version? · 1.8.3
+?    ask which version? · 2.0.0
+?    ask sure? · no
+?    ask password for registry.example.com? · given
+",
+    );
+
+    // Nothing is taken back in plain output.
+    let (fake, user) = Fake::attended();
+    let fake = fake.env("SHIP_PLAIN", "1");
+    assert_eq!(fake.run(app(), |_| body(&user)), ExitCode::SUCCESS);
+    assert!(!fake.stderr.text().contains('\x1b'));
+
+    fake.assert_shown(
+        "
+?    ask which version? 1.8.3 
+?    ask which version? [2.0.0] 
+?    ask sure? [y/N] perhaps
+?    ask sure? [y/N] n
+?    ask password for registry.example.com? 
+",
+    );
+}
+
+#[test]
+fn a_long_answer_is_taken_back() {
+    let (fake, user) = Fake::attended();
+    let name = "a-name-which-is-a-lot-longer-than-what-is-left-of-the-line-it-is-on";
+
+    _ = fake.run(app(), |_| {
+        crate::warning("stays");
+        user.act([Act::Type(name)]);
+        Input::new("what is it called?", "pass `--name`").ask()?;
+        Ok::<_, Error>(())
+    });
+
+    let shown = fake.stderr.shown(usize::from(COLUMNS)).replace('\n', "");
+    assert_eq!(
+        shown,
+        format!("!   warn stays?    ask what is it called? · {name}")
+    );
+}
+
+#[test]
+fn asking_without_a_terminal() {
+    let fake = Fake::piped();
+
+    let code = fake.run(app(), |_| {
+        Parallel::new("deploy")
+            .run([("web", ())], |()| delete_images())
+            .into_result()
+            .map(drop)
+    });
+
+    assert_eq!(code, ExitCode::FAILURE);
+
+    let shown = fake.stderr.text();
+    assert_text(
+        &shown,
+        "
+✗   0.0s removing old images · cannot ask without a terminal
+   cause delete 14 images older than 90 days?
+Hint: pass `--yes` to agree to it
+✗   0.0s ship deploy web · failed
+",
+    );
+}
+
+#[test]
+fn interrupting_a_question() {
+    let (fake, user) = Fake::attended();
+
+    let code = fake.run(app(), |presenter| {
+        let interrupt = presenter.interrupt().clone();
+        user.meanwhile(move || interrupt.set());
+        user.act([Act::Wait]);
+        let error = delete_images().unwrap_err();
+
+        // Nothing more is asked.
+        assert!(delete_images().is_err());
+        assert_eq!(user.seen().len(), 1);
+        Err::<(), _>(error)
+    });
+
+    assert_eq!(code, ExitCode::from(130));
+    assert!(user.restored.load(Ordering::Relaxed) > 0);
+
+    fake.assert_shown(
+        "
+?    ask delete 14 images older than 90 days? [y/N] 
+■   0.0s ship removing old images · cancelled
+■   0.0s ship removing old images · cancelled
+",
+    );
+}
+
+#[test]
+fn nothing_more_to_read() {
+    let (fake, user) = Fake::attended();
+    user.act([Act::End]);
+    let code = fake.run(app(), |_| delete_images().map(drop));
+    assert_eq!(code, ExitCode::FAILURE);
+
+    fake.assert_shown(
+        "
+?    ask delete 14 images older than 90 days? [y/N] 
+✗   0.0s ship removing old images · there was no answer
+   cause delete 14 images older than 90 days?
+Hint: pass `--yes` to agree to it
+",
+    );
+}
+
+#[test]
+fn a_question_is_asked_again_after_what_gets_in_its_way() {
+    let (fake, user) = Fake::attended();
+
+    _ = fake.run(app(), |presenter| {
+        // Such as a panic of another task.
+        thread::scope(|scope| {
+            let (asked, is_asked) = std::sync::mpsc::channel();
+            let (go_on, may_go_on) = std::sync::mpsc::channel();
+
+            user.meanwhile(move || {
+                asked.send(()).unwrap();
+                may_go_on.recv().unwrap();
+            });
+
+            user.act([Act::Stop, Act::Type("y")]);
+            let screen = user.screen.clone();
+
+            scope.spawn(move || {
+                is_asked.recv().unwrap();
+                let mut stderr = screen;
+                presenter.aside(|| io::Write::write_all(&mut stderr, b"panicked: boom\n").unwrap());
+                go_on.send(()).unwrap();
+            });
+
+            Confirm::new("sure?", "pass `--yes`").ask()
+        })?;
+
+        Ok::<_, Error>(())
+    });
+
+    fake.assert_shown(
+        "
+?    ask sure? [y/N] 
+panicked: boom
+?    ask sure? [y/N] 
+?    ask sure? · yes
+",
+    );
+}
+
+#[test]
+fn a_program_has_the_terminal() {
+    let (fake, user) = Fake::attended();
+
+    _ = fake.run(app(), |presenter| {
+        crate::step("editing", || {
+            presenter.tick();
+
+            crate::interactive(|| {
+                let mut stderr = fake.stderr.clone();
+                io::Write::write_all(&mut stderr, b"an editor\n")?;
+                crate::warning("held back");
+                // It is not its own turn which this would wait for.
+                user.act([Act::Type("y")]);
+                Confirm::new("save?", "pass `--save`").ask().unwrap();
+                io::Result::Ok(())
+            })?;
+
+            assert!(user.restored.load(Ordering::Relaxed) > 0);
+            crate::result("saved");
+            ok()
+        })
+    });
+
+    fake.assert_shown(
+        "
+an editor
+?    ask save? · yes
+!   warn held back
+✓   0.0s ship editing · saved
+",
+    );
+}
+
+#[test]
+fn asking_in_a_future() {
+    let (fake, user) = Fake::attended();
+    let (run, _) = Run::new(app(), fake.outside());
+    let (asked, is_asked) = std::sync::mpsc::channel();
+
+    let body = {
+        let user = user.clone();
+
+        async move {
+            for act in [Act::Wait, Act::Type("y")] {
+                let is_answered = matches!(act, Act::Type(..));
+                let asked = asked.clone();
+                user.meanwhile(move || asked.send(()).unwrap());
+                user.act([act]);
+
+                let mut question = Box::pin(Confirm::new("sure?", "pass `--yes`").ask_async());
+
+                if is_answered {
+                    assert!(question.await?);
+                } else {
+                    // Others go on, and it is taken back once nobody waits for it.
+                    assert!(poll(question.as_mut()).is_pending());
+                    pause().await;
+                }
+            }
+
+            Ok::<_, Error>(())
+        }
+    };
+
+    let mut future = pin!(run.run_async(body));
+    assert!(poll(future.as_mut()).is_pending());
+    is_asked.recv().unwrap();
+
+    let code = loop {
+        if let Poll::Ready(code) = poll(future.as_mut()) {
+            break code;
+        }
+
+        thread::yield_now();
+    };
+
+    assert_eq!(code, ExitCode::SUCCESS);
+    fake.assert_shown("?    ask sure? [y/N] \n?    ask sure? · yes\n");
 }
 
 fn poll<F>(future: std::pin::Pin<&mut F>) -> Poll<F::Output>

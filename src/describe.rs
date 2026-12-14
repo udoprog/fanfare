@@ -1,5 +1,6 @@
 //! What applications call to say what they are doing.
 
+use std::error;
 use std::fmt::{self, Write};
 use std::future;
 use std::iter;
@@ -1115,7 +1116,8 @@ impl Node {
             return is_interrupted;
         };
 
-        is_interrupted |= current.interrupt().is_some_and(Interrupt::is_set);
+        is_interrupted |=
+            current.interrupt().is_some_and(Interrupt::is_set) || was_interrupted(error.as_error());
 
         let report = match current.errors() {
             Some(errors) => errors.report(error),
@@ -1254,6 +1256,13 @@ fn bytes(done: u64, total: Option<u64>) -> Feedback {
 
 fn count(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
+}
+
+/// Whether something ended with this error because it was told to stop.
+fn was_interrupted(error: &(dyn error::Error + 'static)) -> bool {
+    iter::successors(Some(error), |error| error.source())
+        .filter_map(|error| error.downcast_ref::<Error>())
+        .any(Error::is_interrupted)
 }
 
 /// Unlike `to_string` and `format!`, this doesn't panic if `value` fails to be

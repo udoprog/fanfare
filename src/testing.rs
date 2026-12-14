@@ -47,6 +47,12 @@
 //! assert_eq!(step.warnings(), ["no license file"]);
 //! ```
 //!
+//! # Questions
+//!
+//! Nobody is there to answer a question, so it fails as it does without a
+//! terminal. [`Recorder::answer`] answers it instead. What was asked is in
+//! [`Described::questions`], and a program run through [`interactive`] is run.
+//!
 //! # Threads
 //!
 //! Tests which run at the same time don't see each other. A thread started by
@@ -112,13 +118,14 @@
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! [`interactive`]: crate::interactive()
 //! [`inherit`]: crate::inherit
 //! [`inherit_async`]: crate::inherit_async
 
 use std::collections::HashMap;
 use std::fmt::{self, Write};
 use std::mem;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tracing_core::dispatcher::{self, Dispatch};
@@ -127,6 +134,7 @@ use tracing_subscriber::registry::Registry;
 
 use crate::describe::{inherit_async, text};
 use crate::diagnostic::{Diagnostic, Severity};
+use crate::error::Error;
 use crate::log::LogLayer;
 use crate::model::record::{self, Record};
 use crate::model::state::Kind;
@@ -135,6 +143,7 @@ use crate::model::{
 };
 use crate::output::{Cell, Diff, List, Printed, Table};
 use crate::parallel::Interrupt;
+use crate::prompt::Asking;
 use crate::report::Errors;
 
 /// Run `f`, and return what it does along with what it described.
@@ -184,10 +193,10 @@ where
     Recorder::new().record_async(future).await
 }
 
-/// Records what is described, for an application which knows something about its
-/// errors.
+/// Records what is described, for an application which asks the user something or
+/// knows something about its errors.
 ///
-/// Without that, [`record`] and [`record_async`] are all that is needed.
+/// Without either, [`record`] and [`record_async`] are all that is needed.
 ///
 /// # Examples
 ///
@@ -208,6 +217,7 @@ where
 #[derive(Default)]
 pub struct Recorder {
     errors: Option<Errors>,
+    answers: Vec<(String, String)>,
 }
 
 impl Recorder {
@@ -239,6 +249,38 @@ impl Recorder {
     /// ```
     pub fn errors(mut self, errors: Errors) -> Self {
         self.errors = Some(errors);
+        self
+    }
+
+    /// Answer `question` by typing `answer`, where an empty one is Enter alone.
+    ///
+    /// This answers it once. If it is asked more often, or again since the answer
+    /// made no sense, the answers are used in the order they were added. Once
+    /// there is none left it fails as it does without a terminal.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::Recorder;
+    /// use fanfare::{Confirm, Error};
+    ///
+    /// fn delete() -> Result<bool, Error> {
+    ///     fanfare::step("deleting", || {
+    ///         Confirm::new("delete 14 images?", "pass `--yes` to agree to it").ask()
+    ///     })
+    /// }
+    ///
+    /// let recorder = Recorder::new().answer("delete 14 images?", "yes");
+    /// let (deleted, _) = recorder.record(delete);
+    /// assert!(deleted?);
+    ///
+    /// let (deleted, described) = Recorder::new().record(delete);
+    /// assert!(deleted.is_err());
+    /// assert_eq!(described.task("deleting").hints(), ["pass `--yes` to agree to it"]);
+    /// # Ok::<_, Error>(())
+    /// ```
+    pub fn answer(mut self, question: impl fmt::Display, answer: impl fmt::Display) -> Self {
+        self.answers.push((text(question), text(answer)));
         self
     }
 
@@ -297,6 +339,8 @@ impl Recorder {
             record: Mutex::new(Some(Record::default())),
             errors: self.errors,
             interrupt: Interrupt::new(),
+            answers: Mutex::new(self.answers),
+            questions: Mutex::default(),
         }
     }
 }
@@ -327,18 +371,30 @@ struct Recording {
     record: Mutex<Option<Record>>,
     errors: Option<Errors>,
     interrupt: Interrupt,
+    /// What is typed for each question, in order.
+    answers: Mutex<Vec<(String, String)>>,
+    /// What was asked, and the task or step which did.
+    questions: Mutex<Vec<(Option<NodeId>, String)>>,
 }
 
 impl Recording {
     fn finish(&self) -> Described {
-        let record = mem::take(&mut *self.record.lock().unwrap_or_else(PoisonError::into_inner));
-        Described::new(record.unwrap_or_default().finish(Duration::ZERO))
+        let record = mem::take(&mut *lock(&self.record));
+        let questions = mem::take(&mut *lock(&self.questions));
+        Described::new(record.unwrap_or_default().finish(Duration::ZERO), questions)
+    }
+
+    /// The next thing which is typed for a question.
+    fn type_answer(&self, question: &str) -> Option<String> {
+        let mut answers = lock(&self.answers);
+        let index = answers.iter().position(|(q, _)| q == question)?;
+        Some(answers.remove(index).1)
     }
 }
 
 impl Sink for Recording {
     fn send(&self, change: Change) {
-        let mut record = self.record.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut record = lock(&self.record);
 
         if let Some(record) = &mut *record {
             // How long things take is not recorded, so no time ever passes.
@@ -358,6 +414,23 @@ impl Sink for Recording {
         let record = self.record.lock().unwrap_or_else(PoisonError::into_inner);
         record.as_ref().is_some_and(|r| r.is_told(node, failure))
     }
+
+    fn ask(&self, asking: &Asking<'_>) -> Result<String, Error> {
+        let question = asking.question;
+        lock(&self.questions).push((asking.node, question.text().to_owned()));
+
+        while let Some(typed) = self.type_answer(question.text()) {
+            if let Some(answer) = question.accept(&typed) {
+                return Ok(answer);
+            }
+        }
+
+        Err(question.without_terminal())
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Everything which was described while something was recorded.
@@ -388,6 +461,7 @@ pub struct Described {
     outside: Vec<Feedback>,
     logs: Vec<LogData>,
     diagnostics: Vec<DiagnosticData>,
+    questions: Vec<QuestionData>,
     printed: Vec<Printed>,
 }
 
@@ -441,13 +515,19 @@ struct LogData {
 }
 
 #[derive(Clone, PartialEq)]
+struct QuestionData {
+    node: Option<usize>,
+    question: String,
+}
+
+#[derive(Clone, PartialEq)]
 struct DiagnosticData {
     node: Option<usize>,
     diagnostic: Diagnostic,
 }
 
 impl Described {
-    fn new(described: record::Described) -> Self {
+    fn new(described: record::Described, questions: Vec<(Option<NodeId>, String)>) -> Self {
         let groups = described.groups.iter().zip(0..);
         let groups: HashMap<_, usize> = groups.map(|(g, n)| (g.group.id, n)).collect();
 
@@ -509,6 +589,13 @@ impl Described {
                 .map(|(node, diagnostic)| DiagnosticData {
                     node: node.and_then(|id| nodes.get(&id).copied()),
                     diagnostic,
+                })
+                .collect(),
+            questions: questions
+                .into_iter()
+                .map(|(node, question)| QuestionData {
+                    node: node.and_then(|id| nodes.get(&id).copied()),
+                    question,
                 })
                 .collect(),
             printed: described
@@ -703,6 +790,26 @@ impl Described {
         self.diagnostics_where(|_| true)
     }
 
+    /// Every question the user was asked, no matter where, in order.
+    ///
+    /// One which was asked again since the answer made no sense is only there
+    /// once. Answers are not recorded, since they can be secret.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Confirm, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     Confirm::new("delete 14 images?", "pass `--yes` to agree to it").ask()
+    /// });
+    ///
+    /// assert_eq!(described.questions(), ["delete 14 images?"]);
+    /// ```
+    pub fn questions(&self) -> Vec<&str> {
+        self.questions_where(|_| true)
+    }
+
     /// The lists, tables and diffs which were printed, no matter where, in order.
     ///
     /// A diff of a file which didn't change is not one of them, since nothing is
@@ -848,6 +955,11 @@ impl Described {
         logs.map(|log| DescribedLog { event: &log.event }).collect()
     }
 
+    fn questions_where(&self, f: impl Fn(Option<usize>) -> bool) -> Vec<&str> {
+        let questions = self.questions.iter().filter(|data| f(data.node));
+        questions.map(|data| data.question.as_str()).collect()
+    }
+
     fn diagnostics_where(&self, f: impl Fn(Option<usize>) -> bool) -> Vec<DescribedDiagnostic<'_>> {
         let found = self.diagnostics.iter().filter(|data| f(data.node));
 
@@ -879,7 +991,12 @@ impl fmt::Display for Described {
 
         let diagnostics = self.diagnostics_where(|node| node.is_none());
 
-        let has_outside = !self.outside.is_empty() || !logs.is_empty() || !diagnostics.is_empty();
+        let questions = self.questions_where(|node| node.is_none());
+
+        let has_outside = !self.outside.is_empty()
+            || !logs.is_empty()
+            || !diagnostics.is_empty()
+            || !questions.is_empty();
 
         if self.groups.is_empty() && !has_outside && self.printed.is_empty() {
             return f.write_str("nothing\n");
@@ -907,6 +1024,10 @@ impl fmt::Display for Described {
                 Feedback::Result(result) => entry(f, "  ", "result", result)?,
                 Feedback::Interrupted(..) => {}
             }
+        }
+
+        for question in questions {
+            entry(f, "  ", "question", question)?;
         }
 
         for diagnostic in diagnostics {
@@ -1286,6 +1407,29 @@ impl<'a> DescribedNode<'a> {
         self.all.diagnostics_where(|node| node == index)
     }
 
+    /// What the user was asked in it, in order. See [`Described::questions`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Input;
+    /// use fanfare::testing::Recorder;
+    ///
+    /// let recorder = Recorder::new().answer("which version?", "1.8.3");
+    ///
+    /// let (_, described) = recorder.record(|| {
+    ///     fanfare::step("releasing", || {
+    ///         Input::new("which version?", "pass `--version`").ask()
+    ///     })
+    /// });
+    ///
+    /// assert_eq!(described.task("releasing").questions(), ["which version?"]);
+    /// ```
+    pub fn questions(&self) -> Vec<&'a str> {
+        let index = Some(self.index);
+        self.all.questions_where(|node| node == index)
+    }
+
     /// What it was on the last time it was said.
     ///
     /// # Examples
@@ -1636,6 +1780,10 @@ impl<'a> DescribedNode<'a> {
 
         for hint in self.hints() {
             entry(f, indent, "hint", hint)?;
+        }
+
+        for question in self.questions() {
+            entry(f, indent, "question", question)?;
         }
 
         for diagnostic in self.diagnostics() {

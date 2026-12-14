@@ -15,6 +15,7 @@ use super::{INTERRUPTED, Outside};
 use crate::log::{self, Filter};
 use crate::model::{Current, Feedback, Warning};
 use crate::parallel::on_ctrl_c;
+use crate::prompt;
 use crate::settings::Terminals;
 use crate::terminal::Size;
 
@@ -40,6 +41,7 @@ pub(super) fn outside() -> Outside {
         stdout_size: Box::new(|| terminal_size_of(io::stdout()).map(to_size)),
         stderr: Box::new(io::stderr()),
         stdout: Box::new(io::stdout()),
+        keyboard: prompt::keyboard(),
     }
 }
 

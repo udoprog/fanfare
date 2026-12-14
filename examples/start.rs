@@ -6,33 +6,33 @@ use std::io;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use fanfare::{App, Interrupt};
+use fanfare::{App, Scope};
 
 const LAYERS: usize = 5;
 
 fn main() -> ExitCode {
     let app = App::builder("ship").start();
-    app.run(|_| fanfare::step("deploy web", deploy))
+    app.run(|scope| scope.step("deploy web").run(deploy))
 }
 
-fn deploy() -> io::Result<()> {
-    fanfare::step("uploading", upload)?;
-    fanfare::skip("migrating", "no database");
-    fanfare::result("https://web.example.com");
+fn deploy(scope: &Scope) -> io::Result<()> {
+    scope.step("uploading").run(upload)?;
+    scope.step("migrating").skip("no database");
+    scope.result("https://web.example.com");
     Ok(())
 }
 
-fn upload() -> io::Result<()> {
+fn upload(scope: &Scope) -> io::Result<()> {
     for layer in 0..LAYERS {
-        fanfare::progress(layer, LAYERS);
-        work();
+        scope.progress(layer, LAYERS);
+        work(scope);
     }
 
-    fanfare::result(format_args!("{LAYERS} layers"));
+    scope.result(format_args!("{LAYERS} layers"));
     Ok(())
 }
 
 /// Stands in for the actual work.
-fn work() {
-    Interrupt::current().wait_timeout(Duration::from_millis(300));
+fn work(scope: &Scope) {
+    scope.interrupt().wait_timeout(Duration::from_millis(300));
 }

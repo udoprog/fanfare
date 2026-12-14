@@ -7,9 +7,9 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::bail;
 use clap::Parser;
-use fanfare::{App, AppBuilder, Flags, Interrupt, Parallel};
+use fanfare::{App, AppBuilder, Flags, Scope};
 use tokio::time::sleep;
 
 /// Download the images of every service.
@@ -41,19 +41,20 @@ async fn main() -> ExitCode {
 }
 
 pub async fn run(app: AppBuilder, args: Args) -> ExitCode {
-    app.flags(args.flags).start().run_async(|_| pull()).await
+    app.flags(args.flags).start().run_async(pull).await
 }
 
-async fn pull() -> Result<(), fanfare::Error> {
+async fn pull(scope: Scope) -> Result<(), fanfare::Error> {
     let images = IMAGES.map(|image| (image.name, image));
 
-    Parallel::new("pull")
+    scope
+        .parallel("pull")
         .at_once(4)
-        .run_async(images, async |_, image| {
-            let interrupt = Interrupt::current();
+        .run_async(images, async |scope, image| {
+            let interrupt = scope.interrupt();
 
             tokio::select! {
-                result = download(image) => result,
+                () = download(scope, image) => Ok(()),
                 () = interrupt.wait_async() => bail!("interrupted"),
             }
         })
@@ -63,32 +64,28 @@ async fn pull() -> Result<(), fanfare::Error> {
     Ok(())
 }
 
-async fn download(image: Image) -> Result<()> {
-    fanfare::step_async("resolving", async {
-        fanfare::activity("registry.example.com");
-        wait(300).await;
-        anyhow::Ok(())
-    })
-    .await?;
+/// Nothing here fails, so the steps are ended by hand. If this is interrupted
+/// the one which runs is dropped, and so cancelled.
+async fn download(scope: Scope, image: Image) {
+    let resolving = scope.step("resolving");
+    resolving.activity("registry.example.com");
+    wait(300).await;
+    resolving.ok();
 
-    fanfare::step_async("downloading", async {
-        for done in (0..image.size).step_by(image.chunk) {
-            fanfare::progress_bytes(done, image.size);
-            wait(25).await;
-        }
+    let downloading = scope.step("downloading");
 
-        anyhow::Ok(())
-    })
-    .await?;
+    for done in (0..image.size).step_by(image.chunk) {
+        downloading.progress_bytes(done, image.size);
+        wait(25).await;
+    }
 
-    fanfare::step_async("unpacking", async {
-        wait(700).await;
-        anyhow::Ok(())
-    })
-    .await?;
+    downloading.ok();
 
-    fanfare::result("6 layers");
-    Ok(())
+    let unpacking = scope.step("unpacking");
+    wait(700).await;
+    unpacking.ok();
+
+    scope.result("6 layers");
 }
 
 /// Stands in for the actual work.

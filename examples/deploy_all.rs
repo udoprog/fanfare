@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use because::Context;
 use clap::Parser;
-use fanfare::{App, AppBuilder, Errors, Flags, Interrupt, Parallel};
+use fanfare::{App, AppBuilder, Errors, Flags, Scope};
 
 /// Deploy every service.
 #[derive(Parser)]
@@ -90,36 +90,40 @@ pub fn run(app: AppBuilder, args: Args) -> ExitCode {
         }
     });
 
-    app.flags(args.flags).errors(errors).start().run(|_| {
-        Parallel::new("deploy")
+    app.flags(args.flags).errors(errors).start().run(|scope| {
+        scope
+            .parallel("deploy")
             .at_once(args.at_once)
-            .run(SERVICES.map(|s| (s.name, s)), |_, service| deploy(service))
+            .run(SERVICES.map(|s| (s.name, s)), deploy)
             .into_result()
             .map(drop)
     })
 }
 
-fn deploy(service: Service) -> Result<(), Error> {
+fn deploy(scope: &Scope, service: Service) -> Result<(), Error> {
     if service.state == State::Frozen {
-        fanfare::skip_task("frozen until 2027-01-04");
+        scope.skip_task("frozen until 2027-01-04");
         return Ok(());
     }
 
-    fanfare::step("building", || build(&service))?;
-    fanfare::step("uploading", upload)?;
-    fanfare::step("switching traffic", || work(500))?;
-    fanfare::result(format_args!("revision {}", service.revision));
+    scope.step("building").run(|scope| build(scope, &service))?;
+    scope.step("uploading").run(upload)?;
+
+    let switching = scope.step("switching traffic");
+    switching.run(|scope| work(scope, 500))?;
+
+    scope.result(format_args!("revision {}", service.revision));
     Ok(())
 }
 
-fn build(service: &Service) -> Result<(), Error> {
+fn build(scope: &Scope, service: &Service) -> Result<(), Error> {
     for n in 0..service.crates {
-        fanfare::progress(n, service.crates);
-        work(60)?;
+        scope.progress(n, service.crates);
+        work(scope, 60)?;
     }
 
     if service.state == State::Broken {
-        fanfare::output(COMPILER);
+        scope.output(COMPILER);
         return Err(Error::from(Message::Exited { code: 101 })).context(Message::Compiling {
             name: service.name.to_owned(),
         });
@@ -128,18 +132,20 @@ fn build(service: &Service) -> Result<(), Error> {
     Ok(())
 }
 
-fn upload() -> Result<(), Error> {
+fn upload(scope: &Scope) -> Result<(), Error> {
     for done in (0..24_000_000).step_by(600_000) {
-        fanfare::progress_bytes(done, 24_000_000);
-        work(25)?;
+        scope.progress_bytes(done, 24_000_000);
+        work(scope, 25)?;
     }
 
     Ok(())
 }
 
 /// Stands in for the actual work, which ends early after Ctrl-C.
-fn work(millis: u64) -> Result<(), Error> {
-    if Interrupt::current().wait_timeout(Duration::from_millis(millis)) {
+fn work(scope: &Scope, millis: u64) -> Result<(), Error> {
+    let interrupt = scope.interrupt();
+
+    if interrupt.wait_timeout(Duration::from_millis(millis)) {
         return Err(Error::from(Message::Interrupted));
     }
 

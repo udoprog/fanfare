@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use fanfare::{App, AppBuilder, Flags, Interrupt, Watch};
+use fanfare::{App, AppBuilder, Flags, Scope, Watch};
 
 /// Serve a site of documentation, and build it again when it changes.
 #[derive(Parser)]
@@ -39,48 +39,48 @@ fn main() -> ExitCode {
 pub fn run(app: AppBuilder, args: Args) -> ExitCode {
     app.flags(args.flags)
         .start()
-        .run(|_| Watch::start("serve").run(|watch| serve(watch, args.port)))
+        .run(|scope| scope.watch("serve").run(|watch| serve(watch, args.port)))
 }
 
 fn serve(watch: &Watch, port: u16) -> Result<()> {
-    watch.build("build").run(|_| build(48, "plain"))?;
+    let first = watch.build("build");
+    first.run(|scope| build(scope, 48, "plain"))?;
     watch.serving(format_args!("http://127.0.0.1:{port}"));
 
     for (millis, path, pages, theme) in CHANGES {
-        if !wait(millis) {
+        if !wait(watch, millis) {
             break;
         }
 
         // The build says why it failed, and there is another one to come.
         _ = watch
             .rebuild("build", format_args!("{path} changed"))
-            .run(|_| build(pages, theme));
+            .run(|scope| build(scope, pages, theme));
     }
 
-    wait(2000);
+    wait(watch, 2000);
     Ok(())
 }
 
-fn build(pages: usize, theme: &str) -> Result<()> {
-    fanfare::step("reading", || {
-        wait(200);
-        anyhow::Ok(())
-    })?;
+fn build(scope: &Scope, pages: usize, theme: &str) -> Result<()> {
+    let reading = scope.step("reading");
+    wait(&reading, 200);
+    reading.ok();
 
-    fanfare::step("rendering", || {
+    scope.step("rendering").run(|scope| {
         for n in 0..pages {
-            fanfare::progress(n, pages);
-            wait(25);
+            scope.progress(n, pages);
+            wait(scope, 25);
 
             if n == 12 {
-                find_theme(theme).context("cannot render `docs/tasks.md`")?;
+                find_theme(scope, theme).context("cannot render `docs/tasks.md`")?;
             }
         }
 
         anyhow::Ok(())
     })?;
 
-    fanfare::result(format_args!(
+    scope.result(format_args!(
         "{pages} {}",
         if pages == 1 { "page" } else { "pages" }
     ));
@@ -88,9 +88,9 @@ fn build(pages: usize, theme: &str) -> Result<()> {
     Ok(())
 }
 
-fn find_theme(name: &str) -> Result<()> {
+fn find_theme(scope: &Scope, name: &str) -> Result<()> {
     if name != "plain" {
-        fanfare::hint("run `quill themes` to list them");
+        scope.hint("run `quill themes` to list them");
         bail!("there is no theme named `{name}`");
     }
 
@@ -98,6 +98,7 @@ fn find_theme(name: &str) -> Result<()> {
 }
 
 /// Wait for a change, or for work to be done. Returns `false` after Ctrl-C.
-fn wait(millis: u64) -> bool {
-    !Interrupt::current().wait_timeout(Duration::from_millis(millis))
+fn wait(scope: &Scope, millis: u64) -> bool {
+    let interrupt = scope.interrupt();
+    !interrupt.wait_timeout(Duration::from_millis(millis))
 }

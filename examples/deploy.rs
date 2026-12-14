@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use fanfare::{App, AppBuilder, Flags, Interrupt, Scope, host};
+use fanfare::{App, AppBuilder, Flags, Scope, host};
 
 /// Deploy a service.
 #[derive(Parser)]
@@ -49,43 +49,36 @@ pub fn run(app: AppBuilder, args: Args) -> ExitCode {
 }
 
 fn deploy(scope: &Scope) -> Result<()> {
-    fanfare::step("reading manifests", || {
-        work(400)?;
-        fanfare::result("3 changed");
+    scope.step("reading manifests").run(|scope| {
+        work(scope, 400)?;
+        scope.result("3 changed");
         anyhow::Ok(())
     })?;
 
-    fanfare::step("building", build)?;
+    scope.step("building").run(build)?;
     scope.step("uploading").run(upload)?;
-    fanfare::skip("migrating", "the schema is up to date");
+    scope.step("migrating").skip("the schema is up to date");
+    scope.step("switching traffic").run(switch_traffic)?;
 
-    fanfare::step("switching traffic", || {
-        fanfare::activity("waiting for 2 of 3 replicas");
-        work(1200)?;
-        fanfare::warning("one replica was slow to start").hint("run `ship logs web` to see why");
-        fanfare::result("revision 42");
-        anyhow::Ok(())
-    })?;
-
-    fanfare::result("https://web.example.com");
+    scope.result("https://web.example.com");
     Ok(())
 }
 
-fn build() -> Result<()> {
-    fanfare::step("compiling", || {
+fn build(scope: &Scope) -> Result<()> {
+    scope.step("compiling").run(|scope| {
         for (n, name) in CRATES.iter().enumerate() {
-            fanfare::progress(n, CRATES.len());
-            fanfare::activity(name);
-            work(350)?;
+            scope.progress(n, CRATES.len());
+            scope.activity(name);
+            work(scope, 350)?;
         }
 
-        fanfare::result(format_args!("{} crates", CRATES.len()));
+        scope.result(format_args!("{} crates", CRATES.len()));
         anyhow::Ok(())
     })?;
 
-    fanfare::step("packing", || {
-        work(600)?;
-        fanfare::result(fanfare::bytes(IMAGE_SIZE));
+    scope.step("packing").run(|scope| {
+        work(scope, 600)?;
+        scope.result(fanfare::bytes(IMAGE_SIZE));
         Ok(())
     })
 }
@@ -93,11 +86,11 @@ fn build() -> Result<()> {
 /// Both are uploaded at once, so one of them goes on a thread of its own.
 fn upload(scope: &Scope) -> Result<()> {
     thread::scope(|threads| {
-        let assets = || scope.step("assets").run(|_| upload_assets());
+        let assets = || scope.step("assets").run(upload_assets);
 
         // `host::thread` is only there for recording this, and not needed otherwise.
         let assets = threads.spawn(host::thread(scope, assets));
-        let image = scope.step("image").run(|_| upload_image());
+        let image = scope.step("image").run(upload_image);
 
         match assets.join() {
             Ok(assets) => assets.and(image),
@@ -106,30 +99,44 @@ fn upload(scope: &Scope) -> Result<()> {
     })
 }
 
-fn upload_assets() -> Result<()> {
+fn upload_assets(scope: &Scope) -> Result<()> {
     for (n, name) in ASSETS.iter().enumerate() {
-        fanfare::progress(n, ASSETS.len());
-        fanfare::activity(name);
-        work(300)?;
+        scope.progress(n, ASSETS.len());
+        scope.activity(name);
+        work(scope, 300)?;
     }
 
-    fanfare::result(format_args!("{} files", ASSETS.len()));
+    scope.result(format_args!("{} files", ASSETS.len()));
     Ok(())
 }
 
-fn upload_image() -> Result<()> {
+fn upload_image(scope: &Scope) -> Result<()> {
     for done in (0..IMAGE_SIZE).step_by(800_000) {
-        fanfare::progress_bytes(done, IMAGE_SIZE);
-        work(40)?;
+        scope.progress_bytes(done, IMAGE_SIZE);
+        work(scope, 40)?;
     }
 
-    fanfare::result(fanfare::bytes(IMAGE_SIZE));
+    scope.result(fanfare::bytes(IMAGE_SIZE));
+    Ok(())
+}
+
+fn switch_traffic(scope: &Scope) -> Result<()> {
+    scope.activity("waiting for 2 of 3 replicas");
+    work(scope, 1200)?;
+
+    scope
+        .warning("one replica was slow to start")
+        .hint("run `ship logs web` to see why");
+
+    scope.result("revision 42");
     Ok(())
 }
 
 /// Stands in for the actual work, which ends early after Ctrl-C.
-fn work(millis: u64) -> Result<()> {
-    if Interrupt::current().wait_timeout(Duration::from_millis(millis)) {
+fn work(scope: &Scope, millis: u64) -> Result<()> {
+    let interrupt = scope.interrupt();
+
+    if interrupt.wait_timeout(Duration::from_millis(millis)) {
         bail!("interrupted");
     }
 

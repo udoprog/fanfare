@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use fanfare::{App, AppBuilder, Diagnostic, Flags, Interrupt, Severity};
+use fanfare::{App, AppBuilder, Diagnostic, Flags, Scope, Severity};
 
 /// Check the manifest of every service.
 #[derive(Parser)]
@@ -46,22 +46,24 @@ fn main() -> ExitCode {
 }
 
 pub fn run(app: AppBuilder, args: Args) -> ExitCode {
-    app.flags(args.flags)
-        .start()
-        .run(|_| fanfare::step("check", || check_all(args.strict)))
+    app.flags(args.flags).start().run(|scope| {
+        scope
+            .step("check")
+            .run(|scope| check_all(scope, args.strict))
+    })
 }
 
-fn check_all(strict: bool) -> io::Result<ExitCode> {
+fn check_all(scope: &Scope, strict: bool) -> io::Result<ExitCode> {
     let mut code = ExitCode::SUCCESS;
 
     for (n, (path, manifest)) in MANIFESTS.iter().enumerate() {
-        fanfare::progress(n, MANIFESTS.len());
-        fanfare::activity(path);
-        wait(1300);
+        scope.progress(n, MANIFESTS.len());
+        scope.activity(path);
+        wait(scope, 1300);
 
         for (number, line) in (1..).zip(manifest.lines()) {
             if let Some(diagnostic) = check(line, strict) {
-                diagnostic.file(path).line(number).column(1).emit();
+                scope.emit(diagnostic.file(path).line(number).column(1));
                 code = ExitCode::FAILURE;
             }
         }
@@ -99,6 +101,7 @@ fn check(line: &str, strict: bool) -> Option<Diagnostic> {
 }
 
 /// Stands in for the actual work.
-fn wait(millis: u64) {
-    Interrupt::current().wait_timeout(Duration::from_millis(millis));
+fn wait(scope: &Scope, millis: u64) {
+    let interrupt = scope.interrupt();
+    interrupt.wait_timeout(Duration::from_millis(millis));
 }

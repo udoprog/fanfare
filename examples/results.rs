@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use fanfare::{App, AppBuilder, Cell, Diff, Flags, Interrupt, List, Table};
+use fanfare::{App, AppBuilder, Cell, Diff, Flags, List, Scope, Table};
 
 /// Look at what is deployed.
 #[derive(Parser)]
@@ -57,36 +57,41 @@ fn main() -> ExitCode {
 }
 
 pub fn run(app: AppBuilder, args: Args) -> ExitCode {
-    app.flags(args.flags).start().run(|_| show(args.command))
+    app.flags(args.flags)
+        .start()
+        .run(|scope| show(scope, args.command))
 }
 
-fn show(command: Command) -> io::Result<()> {
-    fanfare::step("asking the cluster", ask)?;
+fn show(scope: &Scope, command: Command) -> io::Result<()> {
+    ask(scope);
 
     match command {
-        Command::List => list(),
-        Command::Table => table(),
-        Command::Diff => diff(),
+        Command::List => list(scope),
+        Command::Table => table(scope),
+        Command::Diff => diff(scope),
     }
 
     Ok(())
 }
 
-fn ask() -> io::Result<()> {
+fn ask(scope: &Scope) {
+    let step = scope.step("asking the cluster");
+
     for (n, (name, ..)) in SERVICES.iter().enumerate() {
-        fanfare::progress(n, SERVICES.len());
-        fanfare::activity(name);
-        wait(1000);
+        step.progress(n, SERVICES.len());
+        step.activity(name);
+        wait(&step, 1000);
     }
 
-    Ok(())
+    step.ok();
 }
 
-fn list() {
-    List::new(SERVICES.map(|(name, ..)| format!("services/{name}.toml"))).print();
+fn list(scope: &Scope) {
+    let manifests = SERVICES.map(|(name, ..)| format!("services/{name}.toml"));
+    scope.print(List::new(manifests));
 }
 
-fn table() {
+fn table(scope: &Scope) {
     let mut table = Table::new()
         .column("service")
         .number("revision")
@@ -104,16 +109,17 @@ fn table() {
         ]);
     }
 
-    table.print();
+    scope.print(table);
 }
 
-fn diff() {
+fn diff(scope: &Scope) {
     let new = WEB.replace("replicas = 2", "replicas = 3");
-    Diff::changed("services/web.toml", WEB, new).print();
-    Diff::created("services/cache.toml", CACHE).print();
+    scope.print(Diff::changed("services/web.toml", WEB, new));
+    scope.print(Diff::created("services/cache.toml", CACHE));
 }
 
 /// Stands in for the actual work.
-fn wait(millis: u64) {
-    Interrupt::current().wait_timeout(Duration::from_millis(millis));
+fn wait(scope: &Scope, millis: u64) {
+    let interrupt = scope.interrupt();
+    interrupt.wait_timeout(Duration::from_millis(millis));
 }

@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use fanfare::{App, AppBuilder, Confirm, Flags, Input, Interrupt, Parallel, Secret};
+use fanfare::{App, AppBuilder, Flags, Scope};
 use tokio::time::sleep;
 
 /// Publish the image of every service.
@@ -67,15 +67,16 @@ async fn main() -> ExitCode {
 pub async fn run(app: AppBuilder, args: Args) -> ExitCode {
     app.flags(args.flags)
         .start()
-        .run_async(|_| publish_all(args.yes, args.token.as_deref()))
+        .run_async(|scope| publish_all(scope, args.yes, args.token.as_deref()))
         .await
 }
 
-async fn publish_all(yes: bool, token: Option<&str>) -> Result<(), fanfare::Error> {
-    Parallel::new("publish")
+async fn publish_all(scope: Scope, yes: bool, token: Option<&str>) -> Result<(), fanfare::Error> {
+    scope
+        .parallel("publish")
         .at_once(SERVICES.len())
-        .run_async(SERVICES.map(|s| (s.name, s)), async |_, service| {
-            publish(service, yes, token).await
+        .run_async(SERVICES.map(|s| (s.name, s)), |scope, service| {
+            publish(scope, service, yes, token)
         })
         .await
         .into_result()?;
@@ -83,21 +84,22 @@ async fn publish_all(yes: bool, token: Option<&str>) -> Result<(), fanfare::Erro
     Ok(())
 }
 
-async fn publish(service: Service, yes: bool, token: Option<&str>) -> Result<()> {
+async fn publish(scope: Scope, service: Service, yes: bool, token: Option<&str>) -> Result<()> {
     let mut version = service.version.to_owned();
 
     if service.is_public {
         // All tasks share a thread, so `ask` would keep the others from going on.
         if !yes {
             let question = format!("publish {} for everyone to see?", service.name);
-            let confirm = Confirm::new(question, "pass `--yes` to publish it without asking");
+            let confirm = scope.confirm(question, "pass `--yes` to publish it without asking");
 
             if !confirm.ask_async().await? {
-                fanfare::skip_task("not to be published");
+                scope.skip_task("not to be published");
                 return Ok(());
             }
 
-            version = Input::new("which version?", "pass `--yes` for the next one")
+            version = scope
+                .input("which version?", "pass `--yes` for the next one")
                 .default(version)
                 .ask_async()
                 .await?;
@@ -107,31 +109,40 @@ async fn publish(service: Service, yes: bool, token: Option<&str>) -> Result<()>
         let _token = match token {
             Some(token) => token.to_owned(),
             None => {
-                Secret::new(format!("token for {REGISTRY}?"), "set `SHIP_TOKEN`")
+                scope
+                    .secret(format!("token for {REGISTRY}?"), "set `SHIP_TOKEN`")
                     .ask_async()
                     .await?
             }
         };
     }
 
-    fanfare::step_async("building", async {
-        for n in 0..service.layers {
-            fanfare::progress(n, service.layers);
-            work(100).await?;
-        }
+    let building = scope.step("building");
+    building
+        .run_async(|scope| build(scope, service.layers))
+        .await?;
 
-        anyhow::Ok(())
-    })
-    .await?;
+    let uploading = scope.step("uploading");
+    uploading
+        .run_async(async |scope| work(&scope, 800).await)
+        .await?;
 
-    fanfare::step_async("uploading", work(800)).await?;
-    fanfare::result(format_args!("{REGISTRY}/{}:{version}", service.name));
+    scope.result(format_args!("{REGISTRY}/{}:{version}", service.name));
+    Ok(())
+}
+
+async fn build(scope: Scope, layers: usize) -> Result<()> {
+    for n in 0..layers {
+        scope.progress(n, layers);
+        work(&scope, 100).await?;
+    }
+
     Ok(())
 }
 
 /// Stands in for the actual work, which ends early after Ctrl-C.
-async fn work(millis: u64) -> Result<()> {
-    let interrupt = Interrupt::current();
+async fn work(scope: &Scope, millis: u64) -> Result<()> {
+    let interrupt = scope.interrupt();
 
     tokio::select! {
         () = sleep(Duration::from_millis(millis)) => Ok(()),

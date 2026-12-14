@@ -40,7 +40,8 @@ mod start {
 
     /// What `main` does, which the manual shows and so makes the app by itself.
     pub fn run(app: AppBuilder) -> ExitCode {
-        app.start().run(|_| fanfare::step("deploy web", deploy))
+        app.start()
+            .run(|scope| scope.step("deploy web").run(deploy))
     }
 }
 

@@ -420,7 +420,7 @@ impl Sink for Recording {
         lock(&self.questions).push((asking.node, question.text().to_owned()));
 
         while let Some(typed) = self.type_answer(question.text()) {
-            if let Some(answer) = question.accept(&typed) {
+            if let Ok(answer) = question.accept(&typed) {
                 return Ok(answer);
             }
         }

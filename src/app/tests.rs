@@ -910,10 +910,94 @@ fn asking_for_something_typed() {
 ?    ask which version? 1.8.3 
 ?    ask which version? [2.0.0] 
 ?    ask sure? [y/N] perhaps
+         answer `y` or `n`
 ?    ask sure? [y/N] n
 ?    ask password for registry.example.com? 
 ",
     );
+}
+
+#[test]
+fn a_refused_answer_says_what_is_wanted() {
+    let body = |user: &User| {
+        let group = Group::start("deploy", 2);
+        let api = group.task("api");
+        let web = group.task("web");
+
+        web.scope(|| {
+            user.act(["maybe", "perhaps", "y"].map(Act::Type));
+            assert!(Confirm::new("sure?", "pass `--yes`").ask()?);
+            user.act(["  ", "1.8.3"].map(Act::Type));
+            Input::new("which version?", "pass `--version`").ask()?;
+            user.act(["", "hunter2"].map(Act::Type));
+            Secret::new("password?", "set `PASSWORD`").ask()
+        })?;
+
+        api.ok();
+        web.ok();
+        Ok::<_, Error>(())
+    };
+
+    let (fake, user) = Fake::attended();
+    assert_eq!(fake.run(app(), |_| body(&user)), ExitCode::SUCCESS);
+    let seen = user.seen();
+
+    assert_text(
+        &seen[0],
+        "
+         1 task goes on in the meantime
+?    ask web sure? [y/N] ",
+    );
+
+    // The reason is there once, however often an answer is refused.
+    for seen in &seen[1..3] {
+        assert_text(
+            seen,
+            "
+         1 task goes on in the meantime
+         answer `y` or `n`
+?    ask web sure? [y/N] ",
+        );
+    }
+
+    assert_text(
+        &seen[4],
+        "
+?    ask web sure? · yes
+         1 task goes on in the meantime
+         this needs an answer
+?    ask web which version? ",
+    );
+
+    assert_text(
+        &seen[6],
+        "
+?    ask web sure? · yes
+?    ask web which version? · 1.8.3
+         1 task goes on in the meantime
+         this needs an answer
+?    ask web password? ",
+    );
+
+    fake.assert_shown(
+        "
+?    ask web sure? · yes
+?    ask web which version? · 1.8.3
+?    ask web password? · given
+✓   0.0s api deploy 1/2
+✓   0.0s web deploy 2/2
+✓   0.0s ship deploy · 2 ok
+",
+    );
+
+    // It is written each time in plain output, and stays.
+    let (fake, user) = Fake::attended();
+    let fake = fake.env("SHIP_PLAIN", "1");
+    assert_eq!(fake.run(app(), |_| body(&user)), ExitCode::SUCCESS);
+    assert!(!fake.stderr.text().contains("hunter2"));
+    let shown = fake.stderr.text();
+    assert_eq!(shown.matches("answer `y` or `n`\n").count(), 2);
+    assert_eq!(shown.matches("this needs an answer\n").count(), 2);
 }
 
 #[test]

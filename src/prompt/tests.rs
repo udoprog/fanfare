@@ -22,25 +22,26 @@ fn answers() {
     let secret = Secret::new("password?", INSTEAD).0;
 
     for (question, typed, expected) in [
-        (&confirm(), "", Some("no")),
-        (&confirm(), " Y ", Some("yes")),
-        (&confirm(), "YES", Some("yes")),
-        (&confirm(), "n", Some("no")),
-        (&confirm(), "maybe", None),
-        (&yes, "", Some("yes")),
-        (&yes, "no", Some("no")),
-        (&input(), "", None),
-        (&input(), "  ", None),
-        (&input(), " 2.0.0\t", Some("2.0.0")),
-        (&default, "", Some("1.8.3")),
-        (&default, "2.0.0", Some("2.0.0")),
-        (&optional, "", Some("")),
-        (&secret, "", None),
+        (&confirm(), "", Ok("no")),
+        (&confirm(), " Y ", Ok("yes")),
+        (&confirm(), "YES", Ok("yes")),
+        (&confirm(), "n", Ok("no")),
+        (&confirm(), "maybe", Err("answer `y` or `n`")),
+        (&yes, "", Ok("yes")),
+        (&yes, "no", Ok("no")),
+        (&input(), "", Err("this needs an answer")),
+        (&input(), "  ", Err("this needs an answer")),
+        (&input(), " 2.0.0\t", Ok("2.0.0")),
+        (&default, "", Ok("1.8.3")),
+        (&default, "2.0.0", Ok("2.0.0")),
+        (&optional, "", Ok("")),
+        (&secret, "", Err("this needs an answer")),
         // It can have anything in it, so nothing is taken away.
-        (&secret, " a b ", Some(" a b ")),
+        (&secret, " a b ", Ok(" a b ")),
     ] {
         let answer = question.accept(typed);
-        assert_eq!(answer.as_deref(), expected, "{question:?}: {typed:?}");
+        let answer = answer.as_deref().map_err(|wanted| *wanted);
+        assert_eq!(answer, expected, "{question:?}: {typed:?}");
     }
 }
 

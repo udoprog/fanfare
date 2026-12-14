@@ -1501,11 +1501,17 @@ pub(crate) fn meanwhile_line(tasks: usize) -> Line {
     } else {
         ("s", "go")
     };
+    above_question(format!("{tasks} task{plural} {go} on in the meantime"))
+}
+
+/// Says what is wanted once an answer was refused.
+pub(crate) fn refused_line(wanted: &str) -> Line {
+    above_question(wanted)
+}
+
+fn above_question(text: impl AsRef<str>) -> Line {
     let mut line = columns(NOTHING, NO_TIME, None);
-    line.push(
-        Role::Dim,
-        format!("{tasks} task{plural} {go} on in the meantime"),
-    );
+    line.push(Role::Dim, text);
     line
 }
 

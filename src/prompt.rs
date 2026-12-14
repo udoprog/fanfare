@@ -29,7 +29,7 @@ use crate::describe::{inherit_async, text};
 use crate::error::{Error, Message};
 use crate::line::{Line, Role};
 use crate::model::{Current, NodeId};
-use crate::render::{meanwhile_line, separate};
+use crate::render::{meanwhile_line, refused_line, separate};
 use crate::terminal::{Suspended, Terminal};
 
 /// How often whoever waits for the user looks whether that is still needed.
@@ -39,7 +39,8 @@ const INTERVAL: Duration = Duration::from_millis(50);
 ///
 /// While it is asked, what is running makes way for it and goes on behind it. One
 /// question is asked at a time, and others wait for their turn. An answer which
-/// is neither yes nor no is asked for again.
+/// is neither yes nor no is refused, and the question is asked again with what is
+/// wanted.
 ///
 /// # Without a terminal
 ///
@@ -472,6 +473,9 @@ where
 const YES: &str = "yes";
 const NO: &str = "no";
 
+const YES_OR_NO: &str = "answer `y` or `n`";
+const NOTHING_TYPED: &str = "this needs an answer";
+
 #[derive(Clone, Debug)]
 pub(crate) struct Question {
     text: String,
@@ -500,8 +504,9 @@ impl Question {
         &self.text
     }
 
-    /// The answer which was given by typing this, or `None` if it isn't one.
-    pub(crate) fn accept(&self, typed: &str) -> Option<String> {
+    /// The answer which was given by typing this, or what is wanted if it isn't
+    /// one.
+    pub(crate) fn accept(&self, typed: &str) -> Result<String, &'static str> {
         let trimmed = typed.trim();
 
         match &self.kind {
@@ -515,14 +520,15 @@ impl Question {
                 } else if is(&["n", NO]) {
                     false
                 } else {
-                    return None;
+                    return Err(YES_OR_NO);
                 };
 
-                Some(String::from(if yes { YES } else { NO }))
+                Ok(String::from(if yes { YES } else { NO }))
             }
-            Kind::Input { default } if trimmed.is_empty() => default.clone(),
-            Kind::Input { .. } => Some(trimmed.to_owned()),
-            Kind::Secret => (!typed.is_empty()).then(|| typed.to_owned()),
+            Kind::Input { default } if trimmed.is_empty() => default.clone().ok_or(NOTHING_TYPED),
+            Kind::Input { .. } => Ok(trimmed.to_owned()),
+            Kind::Secret if typed.is_empty() => Err(NOTHING_TYPED),
+            Kind::Secret => Ok(typed.to_owned()),
         }
     }
 
@@ -712,6 +718,7 @@ impl Desk {
 
         // NB: This is dropped before the turn is over.
         let suspended = terminal.suspend();
+        let mut refused = None;
 
         loop {
             let (start, others) = start();
@@ -719,6 +726,10 @@ impl Desk {
             // It could not be taken back otherwise.
             if suspended.is_live() && others > 0 {
                 suspended.line(meanwhile_line(others));
+            }
+
+            if let Some(wanted) = refused {
+                suspended.line(refused_line(wanted));
             }
 
             suspended.ask(question.line(start.clone()));
@@ -745,11 +756,13 @@ impl Desk {
 
             let shown = (!question.is_secret()).then_some(typed.as_str());
             let answer = question.accept(&typed);
-            let line = answer.as_deref().map(|a| question.answered_line(start, a));
+            let line = answer.as_deref().ok();
+            let line = line.map(|a| question.answered_line(start, a));
             suspended.answered(shown, line);
 
-            if let Some(answer) = answer {
-                return Ok(answer);
+            match answer {
+                Ok(answer) => return Ok(answer),
+                Err(wanted) => refused = Some(wanted),
             }
         }
     }

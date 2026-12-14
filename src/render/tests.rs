@@ -71,13 +71,24 @@ impl Run {
     fn group(&mut self, name: &str, total: impl Into<Option<u64>>) -> GroupId {
         let id = GroupId::next();
 
+        self.start_group(id, None, name, total.into());
+        id
+    }
+
+    /// Start a group in a task or step.
+    fn group_in(&mut self, parent: NodeId, name: &str, total: impl Into<Option<u64>>) -> GroupId {
+        let id = GroupId::next();
+        self.start_group(id, Some(parent), name, total.into());
+        id
+    }
+
+    fn start_group(&mut self, id: GroupId, parent: Option<NodeId>, name: &str, total: Option<u64>) {
         self.apply(Change::GroupStarted {
             id,
+            parent,
             name: name.to_owned(),
-            total: total.into(),
+            total,
         });
-
-        id
     }
 
     fn task(&mut self, group: GroupId, name: &str) -> NodeId {
@@ -1990,4 +2001,256 @@ fn a_repeated_warning_is_told_now_and_then() {
 !   warn timed out  host=db · 100 times
 ",
     );
+}
+
+/// Two steps, where the second one has a group of three tasks.
+fn build_images(run: &mut Run, task: NodeId) -> (NodeId, GroupId, [NodeId; 3]) {
+    let reading = run.step(task, "reading");
+    run.ok(reading, "3 files");
+    let building = run.step(task, "building");
+    let images = run.group_in(building, "images", 3);
+    let [api, web, docs] = ["api", "web", "docs"].map(|name| run.task(images, name));
+    let pulling = run.step(api, "pulling");
+    run.at(400);
+    run.ok(pulling, "");
+    run.ok(api, "1 layer");
+    let pulling = run.step(web, "pulling");
+    run.items(pulling, 1, 3);
+    (building, images, [api, web, docs])
+}
+
+#[test]
+fn a_group_in_a_step_live() {
+    let mut run = Run::live();
+    let group = run.group("deploy", 1);
+    let task = run.task(group, "eu");
+    let (building, images, [_, web, docs]) = build_images(&mut run, task);
+
+    run.assert_drawn(
+        ROOM,
+        "
+▸   0.4s building · images 1/3
+▸   0.0s building › web › pulling 1/3
+▸   0.4s building › docs
+⠼   0.4s ship deploy eu
+",
+    );
+
+    run.fail(web, &failure(&["no such image"], &[]));
+    run.ok(docs, "");
+    run.activity(building, "linking");
+
+    run.assert_drawn(
+        ROOM,
+        "
+▸   0.4s building · images 3/3 · 1 failed · linking
+⠼   0.4s ship deploy eu
+",
+    );
+
+    run.end_group(images);
+    run.ok(building, "9.1 MB");
+    run.ok(task, "");
+    run.end_group(group);
+
+    run.assert_kept(
+        "
+✓   0.0s reading · 3 files
+✓   0.4s building › api · 1 layer
+✗   0.4s building › web · no such image
+✓   0.4s building › docs
+✓   0.4s building · 9.1 MB · 2 ok · 1 failed
+✓   0.4s ship deploy eu
+",
+    );
+}
+
+#[test]
+fn a_group_in_one_of_many_tasks() {
+    let told = |live, verbosity| {
+        let mut run = Run::new(live, verbosity);
+        let group = run.group("deploy", 2);
+        let eu = run.task(group, "eu");
+        let (building, images, [_, web, docs]) = build_images(&mut run, eu);
+        run.output(docs, "printed\n");
+        run.fail(web, &failure(&["no such image"], &[]));
+        run.ok(docs, "");
+        run.end_group(images);
+        run.ok(building, "");
+        run.ok(eu, "");
+        run.kept.join("\n")
+    };
+
+    assert_lines(
+        &[told(true, Verbosity::Normal)],
+        "
+✗   0.4s eu building › web · no such image
+✓   0.4s eu deploy 1/2
+",
+    );
+
+    assert_lines(
+        &[told(false, Verbosity::Normal)],
+        "
+✓   0.0s eu reading · 3 files
+✓   0.4s eu building › api › pulling
+✓   0.4s eu building › api · 1 layer
+✗   0.4s eu building › web · no such image
+✓   0.4s eu building › docs
+✓   0.4s eu building · 2 ok · 1 failed
+✓   0.4s eu deploy 1/2
+",
+    );
+
+    // What several programs print is in one piece for each.
+    assert_lines(
+        &[told(true, Verbosity::Verbose)],
+        "
+✓   0.0s eu reading · 3 files
+✓   0.4s eu building › api › pulling
+✓   0.4s eu building › api · 1 layer
+✗   0.4s eu building › web · no such image
+✓   0.4s eu building › docs
+printed
+✓   0.4s eu building · 2 ok · 1 failed
+✓   0.4s eu deploy 1/2
+",
+    );
+}
+
+#[test]
+fn a_group_right_in_the_only_task() {
+    let mut run = Run::new(true, Verbosity::Verbose);
+    let group = run.group("build", 1);
+    let task = run.task(group, "build");
+    let build = run.group_in(task, "build", 2);
+    let api = run.task(build, "api");
+    run.output(api, "printed\n");
+    run.assert_kept("");
+
+    run.assert_drawn(
+        ROOM,
+        "
+▸   0.0s api
+⠋   0.0s ship build 0/2
+",
+    );
+
+    run.ok(api, "");
+    run.end_group(build);
+    // This is as good as a step.
+    let one = run.group_in(task, "one", 1);
+    let only = run.task(one, "only");
+    run.assert_drawn(ROOM, "▸   0.0s only\n⠋   0.0s ship build\n");
+    run.output(only, "as it arrives\n");
+    run.assert_kept("✓   0.0s api\nprinted\nas it arrives\n");
+    run.ok(only, "");
+    run.end_group(one);
+    run.ok(task, "");
+    run.end_group(group);
+    run.assert_kept("✓   0.0s only\n✓   0.0s ship build · 2 ok · 1 not started\n");
+}
+
+#[test]
+fn groups_in_groups() {
+    let mut run = Run::live();
+    let group = run.group("deploy", 1);
+    let task = run.task(group, "eu");
+    let (_, _, [_, web, _]) = build_images(&mut run, task);
+    let layers = run.group_in(web, "layers", None);
+    let base = run.task(layers, "base");
+    run.task(layers, "app");
+    run.kept.clear();
+
+    run.assert_drawn(
+        ROOM,
+        "
+▸   0.4s building · images 1/3
+▸   0.4s building › web · layers 0
+▸   0.0s building › web › pulling 1/3
+▸   0.0s building › web › base
+▸   0.0s building › web › app
+▸   0.4s building › docs
+⠼   0.4s ship deploy eu
+",
+    );
+
+    // It is a part of one of many tasks, and only those leave a line.
+    run.ok(base, "");
+    run.assert_kept("");
+    run.end(task, Outcome::Cancelled);
+    run.end_group(group);
+    run.assert_kept("■   0.4s ship deploy eu · cancelled in building › docs\n");
+}
+
+#[test]
+fn what_is_told_in_a_group_in_a_step() {
+    let mut run = Run::plain();
+    let group = run.group("deploy", 1);
+    let task = run.task(group, "eu");
+    let (building, _, [_, web, _]) = build_images(&mut run, task);
+    run.kept.clear();
+    let pushing = run.step(web, "pushing");
+
+    run.apply(Change::Log {
+        node: Some(pushing),
+        event: event(Level::Info, "ship", "cached", &[]),
+    });
+
+    run.warn(web, "answered slowly");
+    run.warn(building, "low on space");
+    run.found(web, unknown_key());
+
+    run.assert_kept(
+        "
+    info building › web: cached
+!   warn building › web: answered slowly
+!   warn low on space
+✗  error building › web: unknown key `tiemout` (unknown-key)
+      at services/web.toml:14:1
+Hint: did you mean `timeout`?
+",
+    );
+
+    run.at(30_400);
+    let lines = run.renderer.remind(run.now);
+    run.keep(lines);
+
+    run.assert_kept(
+        "
+▸  30.4s building · images 1/3
+▸  30.0s building › web › pulling 1/3
+▸  30.0s building › web › pushing
+▸  30.4s building › docs
+",
+    );
+}
+
+#[test]
+fn a_group_in_a_build() {
+    let (mut run, _, serve) = serve(false);
+    run.kept.clear();
+    let build = run.build(serve, Some("a.md changed"));
+    let pages = run.group_in(build, "pages", 2);
+    let a = run.task(pages, "a.md");
+    let b = run.task(pages, "b.md");
+    run.wait(200);
+    run.ok(a, "");
+    run.ok(b, "");
+    run.end_group(pages);
+    run.ok(build, "");
+    run.assert_kept("✓   0.2s build · 2 ok · a.md changed\n");
+
+    let build = run.build(serve, Some("b.md changed"));
+    let pages = run.group_in(build, "pages", 2);
+    let a = run.task(pages, "a.md");
+    let b = run.task(pages, "b.md");
+    run.ok(a, "");
+    run.fail(b, &no_theme());
+    run.end_group(pages);
+    run.fail(build, &failure(&["`b.md` failed"], &[]));
+    let kept = std::mem::take(&mut run.kept);
+    let failed = kept.iter().filter(|line| line.starts_with('✗'));
+    assert_eq!(failed.count(), 2, "{kept:?}");
+    assert!(!kept.iter().any(|line| line.contains("a.md")), "{kept:?}");
 }

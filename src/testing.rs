@@ -361,14 +361,17 @@ pub struct Described {
 
 #[derive(Clone, PartialEq)]
 struct GroupData {
+    /// The task or step it was started in.
+    parent: Option<usize>,
     name: String,
     total: Option<u64>,
 }
 
 #[derive(Clone, PartialEq)]
 struct NodeData {
+    /// `None` for a step.
     group: Option<usize>,
-    /// `None` for a task.
+    /// What it is a step of, or `None` for a task.
     parent: Option<usize>,
     name: String,
     kind: Kind,
@@ -421,6 +424,7 @@ impl Described {
                 .groups
                 .into_iter()
                 .map(|g| GroupData {
+                    parent: g.group.parent.and_then(|id| nodes.get(&id).copied()),
                     name: g.group.name,
                     total: g.group.total,
                 })
@@ -431,9 +435,17 @@ impl Described {
                 .map(|ended| {
                     let node = ended.node;
 
+                    let (group, parent) = match (node.nested_in, node.parent) {
+                        (None, Some(parent)) => (None, nodes.get(&parent).copied()),
+                        (nested_in, _) => {
+                            let group = nested_in.unwrap_or(node.group);
+                            (groups.get(&group).copied(), None)
+                        }
+                    };
+
                     NodeData {
-                        group: groups.get(&node.group).copied(),
-                        parent: node.parent.and_then(|id| nodes.get(&id).copied()),
+                        group,
+                        parent,
                         name: node.name().to_owned(),
                         outcome: ended.outcome,
                         only_skipped: node.only_skipped(),
@@ -473,7 +485,8 @@ impl Described {
         }
     }
 
-    /// Every group, in the order they were started.
+    /// Every group, in the order they were started. That includes those which were
+    /// started in a task or step, see [`DescribedNode::groups`].
     ///
     /// # Examples
     ///
@@ -484,7 +497,11 @@ impl Described {
     /// assert_eq!(described.groups()[0].name(), "upgrade");
     /// ```
     pub fn groups(&self) -> Vec<DescribedGroup<'_>> {
-        let groups = self.groups.iter().zip(0..);
+        self.groups_where(|_| true)
+    }
+
+    fn groups_where(&self, f: impl Fn(&GroupData) -> bool) -> Vec<DescribedGroup<'_>> {
+        let groups = self.groups.iter().zip(0..).filter(|(data, _)| f(data));
 
         groups
             .map(|(data, index)| DescribedGroup {
@@ -833,7 +850,7 @@ impl fmt::Display for Described {
             return f.write_str("nothing\n");
         }
 
-        for group in self.groups() {
+        for group in self.groups_where(|data| data.parent.is_none()) {
             write!(f, "{group}")?;
         }
 
@@ -943,8 +960,7 @@ impl<'a> DescribedGroup<'a> {
     pub fn tasks(&self) -> Vec<DescribedNode<'a>> {
         let index = Some(self.index);
 
-        self.all
-            .nodes_where(|data| data.parent.is_none() && data.group == index)
+        self.all.nodes_where(|data| data.group == index)
     }
 
     /// Its task called `name`.
@@ -982,9 +998,9 @@ impl<'a> DescribedGroup<'a> {
     }
 }
 
-impl fmt::Display for DescribedGroup<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("group ")?;
+impl DescribedGroup<'_> {
+    fn write(&self, f: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {
+        write!(f, "{indent}group ")?;
         line(f, self.name())?;
 
         if let Some(total) = self.total() {
@@ -992,12 +1008,19 @@ impl fmt::Display for DescribedGroup<'_> {
         }
 
         f.write_char('\n')?;
+        let indent = &format!("{indent}  ");
 
         for task in self.tasks() {
-            task.write(f, "  ")?;
+            task.write(f, indent)?;
         }
 
         Ok(())
+    }
+}
+
+impl fmt::Display for DescribedGroup<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(f, "")
     }
 }
 
@@ -1311,7 +1334,8 @@ impl<'a> DescribedNode<'a> {
         self.all.logs_where(|node| node == index)
     }
 
-    /// The steps right below it, in the order they were started.
+    /// The steps right below it, in the order they were started. The tasks of a
+    /// group which was started in it are in [`DescribedNode::groups`].
     ///
     /// # Examples
     ///
@@ -1359,6 +1383,63 @@ impl<'a> DescribedNode<'a> {
         self.all.only(
             steps,
             format_args!("step `{name}` of {} `{}`", self.kind(), self.name()),
+        )
+    }
+
+    /// The groups which were started right in it, in order, such as by a
+    /// [`Parallel`](crate::Parallel).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use fanfare::{Parallel, testing};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     fanfare::step("building", || {
+    ///         let images = Parallel::new("images");
+    ///         images.run([("api", 1), ("web", 2)], |_| io::Result::Ok(())).into_result()
+    ///     })
+    /// });
+    ///
+    /// assert_eq!(described.task("building").groups().len(), 1);
+    /// ```
+    pub fn groups(&self) -> Vec<DescribedGroup<'a>> {
+        let index = Some(self.index);
+        self.all.groups_where(|data| data.parent == index)
+    }
+
+    /// The group called `name` which was started right in it.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless there is exactly one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::{self, Outcome};
+    /// use fanfare::{Group, Step};
+    ///
+    /// let (_, described) = testing::record(|| {
+    ///     let step = Step::start("building");
+    ///     step.scope(|| Group::start("images", 2).task("api").ok());
+    ///     step.ok();
+    /// });
+    ///
+    /// let images = described.task("building").group("images");
+    /// assert_eq!(images.task("api").outcome(), Outcome::Ok);
+    /// ```
+    #[track_caller]
+    pub fn group(&self, name: impl fmt::Display) -> DescribedGroup<'a> {
+        let name = text(name);
+        let mut groups = self.groups();
+        groups.retain(|g| g.name() == name);
+
+        self.all.only(
+            groups,
+            format_args!("group `{name}` of {} `{}`", self.kind(), self.name()),
         )
     }
 
@@ -1541,6 +1622,10 @@ impl<'a> DescribedNode<'a> {
 
         for step in self.steps() {
             step.write(f, indent)?;
+        }
+
+        for group in self.groups() {
+            group.write(f, indent)?;
         }
 
         Ok(())
@@ -2821,6 +2906,70 @@ results
         assert_eq!(outer.causes(), ["gone"]);
         assert_eq!(outer.hints(), ["look"]);
         assert_eq!(outer.step("inner").error(), Some("gone"));
+    }
+
+    #[test]
+    fn groups_in_steps() {
+        let (_, described) = record(|| {
+            let deploy = Parallel::new("deploy").at_once(1);
+
+            let deployed = deploy.run([("eu", 1), ("us", 2)], |n| {
+                crate::step("building", || {
+                    // Each item is run by a thread of its own.
+                    Parallel::new("images")
+                        .at_once(2)
+                        .run([("api", 1), ("web", 2)], |image| {
+                            crate::step("pulling", || {
+                                tracing::info!("pulled");
+                                crate::result(format_args!("{n}/{image}"));
+                                io::Result::Ok(())
+                            })
+                        })
+                        .into_result()
+                })
+            });
+
+            deployed.into_result()
+        });
+
+        let deploy = described.group("deploy");
+        assert_eq!(deploy.tasks().len(), 2);
+
+        let building = deploy.task("us").step("building");
+        assert!(building.steps().is_empty());
+        assert_eq!(building.groups().len(), 1);
+        assert!(deploy.task("us").groups().is_empty());
+
+        let images = building.group("images");
+        assert_eq!(images.total(), Some(2));
+        let pulling = images.task("web").step("pulling");
+        assert_eq!(pulling.result(), Some("2/2"));
+        assert_eq!(pulling.logs().len(), 1);
+
+        assert_eq!(described.groups().len(), 3);
+        assert_eq!(described.tasks().len(), 6);
+
+        let (_, described) = record(|| {
+            crate::step("building", || {
+                Group::start("images", 1).task("api").ok();
+                io::Result::Ok(())
+            })
+        });
+
+        let message = panic_of(|| {
+            _ = described.task("building").group("fonts");
+        });
+
+        assert_eq!(
+            message,
+            "there is no group `fonts` of task `building` in what was described:
+
+group building (of 1)
+  task building: ok
+    group images (of 1)
+      task api: ok
+"
+        );
     }
 
     #[test]

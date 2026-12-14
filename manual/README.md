@@ -58,7 +58,7 @@ There is no async runtime in fanfare. One can be started in the body, and
 
 | Concept | What it is | Example |
 |---|---|---|
-| **Group** | A command, and the tasks it is made of. | `upgrade` over 12 repositories |
+| **Group** | A command, and the tasks it is made of. One which is started in a task or step is a part of that. | `upgrade` over 12 repositories |
 | **Task** | A unit which succeeds or fails by itself. | one of the repositories |
 | **Step** | A part of a task. Steps can have steps of their own. | `fetching`, `cargo build` |
 | **Watch** | A command which keeps running, and its builds. Each has a reason to start, other than the first. | `serve`, which builds a site again when a file changes |

@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::describe::{Group, Node, Step, text};
-use crate::model::{Change, Outcome};
+use crate::model::{Change, Current, Outcome};
 use crate::report::AnyError;
 
 /// A command which keeps running until it is told to stop, such as a server
@@ -71,7 +71,7 @@ impl Watch {
     /// ```
     pub fn start(name: impl fmt::Display) -> Self {
         let name = text(name);
-        let group = Group::start(&name, 1);
+        let group = Group::start_in(Current::get(), None, &name, Some(1));
         let mut node = group.start_node(|id, group| Change::WatchStarted { id, group, name });
         node.group = Some(group);
         Self(node)

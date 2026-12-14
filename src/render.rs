@@ -12,11 +12,15 @@
 //!
 //! A command which keeps running is such a task, and its builds are steps of it.
 //! What is inside of a build is only told if it fails.
+//!
+//! The tasks of a group which was started in a task or step are told as steps of
+//! that, and its line has the counts of the group.
 
 #[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;
+use std::iter;
 use std::time::Duration;
 
 use unicode_width::UnicodeWidthStr;
@@ -267,8 +271,9 @@ impl Renderer {
                 return out;
             }
             Change::Diagnostic { node, diagnostic } => {
-                let name = node.and_then(|id| self.task_column(self.state.node(id)?));
-                diagnostic_lines(&diagnostic, name, &mut out);
+                let inside = node.and_then(|id| self.state.node(id));
+                let name = inside.and_then(|node| self.task_column(node));
+                diagnostic_lines(&diagnostic, name, self.nested_path(inside), &mut out);
                 self.state
                     .apply(Change::Diagnostic { node, diagnostic }, now);
                 return out;
@@ -294,7 +299,8 @@ impl Renderer {
             } => {
                 if let Some(node) = self.state.node(id) {
                     let name = self.task_column(node);
-                    out.push(warning_line(name, &warning).into());
+                    let path = self.nested_path(Some(node));
+                    out.push(warning_line(name, path, &warning).into());
                 }
 
                 return out;
@@ -309,7 +315,7 @@ impl Renderer {
                 return out;
             }
             change => {
-                if let Change::GroupStarted { .. } = &change {
+                if let Change::GroupStarted { parent: None, .. } = &change {
                     self.started = self.started.saturating_add(1);
 
                     // A watch stays while other groups come and go.
@@ -321,7 +327,7 @@ impl Renderer {
 
                 if let Change::TaskStarted { name, group, .. }
                 | Change::WatchStarted { name, group, .. } = &change
-                    && self.state.group(*group).is_some()
+                    && self.state.group(*group).is_some_and(|g| g.parent.is_none())
                 {
                     self.names = self.names.max(name.width());
                 }
@@ -498,10 +504,10 @@ impl Renderer {
                 let line = if node.path.is_empty() && is_single(group) {
                     let mut line = columns(RUNNING, (Role::Dim, &format_duration(elapsed)), None);
                     line.append(self.title(group, Some(&node.task)));
-                    line.append(doing(node, false));
+                    line.append(self.doing(node, false));
                     line
                 } else {
-                    running_line(node, group, self.task_column(node), now, None)
+                    self.running_line(node, group, self.task_column(node), now, None)
                 };
 
                 out.push(line.into());
@@ -574,7 +580,7 @@ impl Renderer {
         for (group, node) in running.into_iter().take(shown) {
             let name = shorten_start(&node.task, names);
             let name = self.is_named(group).then_some((name.as_str(), names));
-            out.push(running_line(node, group, name, now, Some(columns)));
+            out.push(self.running_line(node, group, name, now, Some(columns)));
         }
 
         if more > 0 && room > 0 {
@@ -591,13 +597,51 @@ impl Renderer {
 
     /// What is going on in a group, in the order its tasks were started. A line
     /// then keeps its place until its task is over.
-    fn running<'a>(&'a self, group: &Group) -> impl Iterator<Item = &'a Node> + use<'a> {
-        let id = group.id;
+    ///
+    /// A step with many tasks in it is there as well, for their counts.
+    fn running(&self, group: &Group) -> Vec<&Node> {
+        let nodes = self.state.nodes(group.id).collect::<Vec<_>>();
+        let inside = |parent| nodes.iter().rev().filter(move |n| n.parent == parent);
+        let mut next = inside(None).copied().collect::<Vec<_>>();
+        let mut running = Vec::new();
 
-        self.state
-            .nodes(id)
-            .filter(|node| node.parent.is_none())
-            .flat_map(move |task| self.state.active(id).filter(|n| n.task_id == task.id))
+        while let Some(node) = next.pop() {
+            if node.steps.running() == 0 || self.counted(node).next().is_some() {
+                running.push(node);
+            }
+
+            next.extend(inside(Some(node.id)));
+        }
+
+        running
+    }
+
+    /// The groups in a task or step whose tasks are counted.
+    fn counted(&self, node: &Node) -> impl Iterator<Item = &Group> {
+        self.state.groups_in(node.id).filter(|g| !is_single(g))
+    }
+
+    /// The innermost task which `node` is or is a part of, if that is one of many
+    /// in a task or step.
+    fn nested_task<'a>(&'a self, node: &'a Node) -> Option<&'a Node> {
+        let parent = |node: &&Node| self.state.node(node.parent?);
+
+        iter::successors(Some(node), parent).find(|node| {
+            let group = node.nested_in.and_then(|id| self.state.group(id));
+            group.is_some_and(|group| !is_single(group))
+        })
+    }
+
+    /// What was told in a task which is a part of another one, and not just in
+    /// that.
+    fn nested_path(&self, node: Option<&Node>) -> Line {
+        let mut line = Line::default();
+
+        if let Some(task) = node.and_then(|node| self.nested_task(node)) {
+            line.push(Role::Dim, format!("{}: ", task.path.join(" › ")));
+        }
+
+        line
     }
 
     fn last_line(&self, group: &Group, width: usize, now: Duration) -> Line {
@@ -642,9 +686,9 @@ impl Renderer {
                 }
             } else if single {
                 if let Some(task) = task
-                    && task.steps.running() == 0
+                    && (task.steps.running() == 0 || self.counted(task).next().is_some())
                 {
-                    line.append(doing(task, true));
+                    line.append(self.doing(task, true));
                 }
             } else {
                 if bar {
@@ -681,6 +725,8 @@ impl Renderer {
         for ended in ended {
             match ended {
                 Ended::Node(ended) => self.node_ended(ended, out),
+                // What it is a part of has its counts.
+                Ended::Group(ended) if ended.group.parent.is_some() => {}
                 Ended::Group(ended) => {
                     let info = self.groups.remove(&ended.group.id).unwrap_or_default();
                     self.group_ended(&ended.group, ended.took, info, out);
@@ -778,7 +824,7 @@ impl Renderer {
             }
             _ if verbosity == Verbosity::Quiet => false,
             _ if verbosity >= Verbosity::Verbose => true,
-            _ if self.options.live && !is_single(&ended.group) => false,
+            _ if self.options.live && self.is_in_one_of_many(ended) => false,
             _ if ended.node.build_id.is_some() => false,
             Outcome::Skipped { .. } => true,
             Outcome::Ok => result || ended.took >= WORTH_A_LINE,
@@ -893,6 +939,7 @@ impl Renderer {
         }
 
         let tasks = &group.tasks;
+        let waiting = group.waiting().unwrap_or_default();
 
         // NB: If everything was started by then it went as it would have anyway.
         let is_stopped = self.stopping && group.waiting() != Some(0);
@@ -910,27 +957,7 @@ impl Renderer {
         let mut line = columns(symbol, (Role::Dim, &time), None);
         line.append(self.title(group, None));
 
-        // NB: A task which found something went well, but saying so next to how
-        // much was found would be confusing.
-        let ok = if found.is_empty() { tasks.ok } else { 0 };
-
-        for (count, role, what) in [
-            (ok, Role::Plain, "ok"),
-            (tasks.skipped, Role::Skipped, "skipped"),
-            (tasks.failed, Role::Failure, "failed"),
-            (tasks.cancelled, Role::Cancelled, "cancelled"),
-            (
-                group.waiting().unwrap_or_default(),
-                Role::Plain,
-                "not started",
-            ),
-        ] {
-            if count > 0 {
-                separate(&mut line);
-                line.push(role, format!("{count} {what}"));
-            }
-        }
-
+        line.append(task_counts(tasks, waiting, found));
         line.append(counts(found));
 
         if symbol == OK {
@@ -1055,6 +1082,12 @@ impl Renderer {
         new
     }
 
+    /// Whether something was a step of one of many tasks.
+    fn is_in_one_of_many(&self, ended: &EndedNode) -> bool {
+        let parent = ended.node.parent.and_then(|id| self.state.node(id));
+        !is_single(&ended.group) || parent.is_some_and(|n| self.nested_task(n).is_some())
+    }
+
     fn is_left_out(&self, outcome: &Outcome) -> bool {
         self.options.verbosity == Verbosity::Quiet
             && matches!(outcome, Outcome::Ok | Outcome::Skipped { .. })
@@ -1070,14 +1103,18 @@ impl Renderer {
         self.options.verbosity >= Verbosity::Verbose
             && self.state.groups().count() == 1
             && self.state.node(id).is_some_and(|node| {
-                node.output.is_empty() && self.state.group(node.group).is_some_and(is_single)
+                node.output.is_empty()
+                    && self.state.group(node.group).is_some_and(is_single)
+                    && self.nested_task(node).is_none()
             })
     }
 
     /// What is told outside of any task.
     fn outside(&mut self, feedback: Feedback, out: &mut Vec<Kept>) {
         match feedback {
-            Feedback::Warning(warning) => out.push(warning_line(None, &warning).into()),
+            Feedback::Warning(warning) => {
+                out.push(warning_line(None, Line::default(), &warning).into())
+            }
             Feedback::Hint(hint) => out.push(hint_line(&hint).into()),
             // NB: It is not known whether what printed this fails.
             Feedback::Output(output) if self.options.verbosity >= Verbosity::Verbose => {
@@ -1101,6 +1138,7 @@ impl Renderer {
 
         let node = node.and_then(|id| self.state.node(id));
         let mut line = columns(symbol, word, node.and_then(|n| self.task_column(n)));
+        line.append(self.nested_path(node));
         let in_full = self.options.verbosity >= Verbosity::Debug;
 
         if !event.target.is_empty() && (in_full || !self.is_own(&event.target)) {
@@ -1139,6 +1177,85 @@ impl Renderer {
         // The name of a package can have dashes, while targets are paths.
         let mut crates = self.options.crates.iter();
         crates.any(|c| c.replace('-', "_") == name)
+    }
+
+    /// The line of something which is running. With a `width`, the outer steps are
+    /// left out if it is too long, and then what doesn't fit is cut off.
+    fn running_line(
+        &self,
+        node: &Node,
+        group: &Group,
+        task: Option<(&str, usize)>,
+        now: Duration,
+        width: Option<usize>,
+    ) -> Line {
+        let time = format_duration(now.saturating_sub(node.started));
+        let mut steps = node.path.as_slice();
+
+        loop {
+            let mut line = columns(RUNNING, (Role::Dim, &time), task);
+
+            if steps.is_empty() {
+                line.push(Role::Strong, &group.name);
+            } else {
+                line.push(Role::Plain, steps.join(" › "));
+            }
+
+            line.append(self.doing(node, width.is_some()));
+
+            let Some(width) = width else {
+                return line;
+            };
+
+            match steps.split_first() {
+                Some((_, rest)) if line.width() > width && !rest.is_empty() => steps = rest,
+                _ => {
+                    line.truncate(width);
+                    return line;
+                }
+            }
+        }
+    }
+
+    /// How far something has come, and what it is on if that is wanted or all there
+    /// is.
+    fn doing(&self, node: &Node, activity: bool) -> Line {
+        let mut line = Line::default();
+
+        if let Some(progress) = &node.progress {
+            line.push(Role::Plain, " ")
+                .push(Role::Dim, format_progress(progress));
+        }
+
+        let mut is_counted = false;
+
+        for group in self.counted(node) {
+            is_counted = true;
+
+            // It says nothing new then, as with a progress.
+            if group.name == node.name() {
+                line.push(Role::Plain, " ");
+            } else {
+                separate(&mut line);
+                line.push(Role::Plain, &group.name).push(Role::Plain, " ");
+            }
+
+            line.push(Role::Dim, count(group));
+
+            if group.tasks.failed > 0 {
+                separate(&mut line);
+                line.push(Role::Failure, format!("{} failed", group.tasks.failed));
+            }
+        }
+
+        if let Some(text) = &node.activity
+            && (activity || (node.progress.is_none() && !is_counted))
+        {
+            separate(&mut line);
+            line.push(Role::Dim, text);
+        }
+
+        line
     }
 
     /// The name of the application, of a group, and of its only task.
@@ -1265,18 +1382,25 @@ pub(crate) fn hint_line(hint: &str) -> Line {
     line
 }
 
-fn warning_line(task: Option<(&str, usize)>, warning: &str) -> Line {
+fn warning_line(task: Option<(&str, usize)>, path: Line, warning: &str) -> Line {
     let mut line = columns(WARNING, WARNING_WORD, task);
+    line.append(path);
     line.push(Role::Plain, warning);
     line
 }
 
-fn diagnostic_lines(diagnostic: &Diagnostic, task: Option<(&str, usize)>, out: &mut Vec<Kept>) {
+fn diagnostic_lines(
+    diagnostic: &Diagnostic,
+    task: Option<(&str, usize)>,
+    path: Line,
+    out: &mut Vec<Kept>,
+) {
     let mut line = match diagnostic.severity {
         Severity::Error => columns(FAILED, ERROR_WORD, task),
         Severity::Warning => columns(WARNING, WARNING_WORD, task),
     };
 
+    line.append(path);
     line.push(Role::Plain, &diagnostic.message);
 
     if let Some(rule) = &diagnostic.rule {
@@ -1297,6 +1421,30 @@ fn diagnostic_lines(diagnostic: &Diagnostic, task: Option<(&str, usize)>, out: &
     }
 
     out.extend(diagnostic.hints.iter().map(|h| hint_line(h).into()));
+}
+
+/// How the tasks of a group ended.
+fn task_counts(tasks: &Tally, not_started: u64, found: &Found) -> Line {
+    let mut line = Line::default();
+
+    // NB: A task which found something went well, but saying so next to how much
+    // was found would be confusing.
+    let ok = if found.is_empty() { tasks.ok } else { 0 };
+
+    for (count, role, what) in [
+        (ok, Role::Plain, "ok"),
+        (tasks.skipped, Role::Skipped, "skipped"),
+        (tasks.failed, Role::Failure, "failed"),
+        (tasks.cancelled, Role::Cancelled, "cancelled"),
+        (not_started, Role::Plain, "not started"),
+    ] {
+        if count > 0 {
+            separate(&mut line);
+            line.push(role, format!("{count} {what}"));
+        }
+    }
+
+    line
 }
 
 /// How much was found, by severity.
@@ -1337,63 +1485,6 @@ fn output_lines(output: &[u8], out: &mut Vec<Kept>) {
     let mut lines = OutputLines::default();
     out.extend(lines.push(output).into_iter().map(Kept::Output));
     out.extend(lines.finish().map(Kept::Output));
-}
-
-/// The line of something which is running. With a `width`, the outer steps are
-/// left out if it is too long, and then what doesn't fit is cut off.
-fn running_line(
-    node: &Node,
-    group: &Group,
-    task: Option<(&str, usize)>,
-    now: Duration,
-    width: Option<usize>,
-) -> Line {
-    let time = format_duration(now.saturating_sub(node.started));
-    let mut steps = node.path.as_slice();
-
-    loop {
-        let mut line = columns(RUNNING, (Role::Dim, &time), task);
-
-        if steps.is_empty() {
-            line.push(Role::Strong, &group.name);
-        } else {
-            line.push(Role::Plain, steps.join(" › "));
-        }
-
-        line.append(doing(node, width.is_some()));
-
-        let Some(width) = width else {
-            return line;
-        };
-
-        match steps.split_first() {
-            Some((_, rest)) if line.width() > width && !rest.is_empty() => steps = rest,
-            _ => {
-                line.truncate(width);
-                return line;
-            }
-        }
-    }
-}
-
-/// How far something has come, and what it is on if that is wanted or all there
-/// is.
-fn doing(node: &Node, activity: bool) -> Line {
-    let mut line = Line::default();
-
-    if let Some(progress) = &node.progress {
-        line.push(Role::Plain, " ")
-            .push(Role::Dim, format_progress(progress));
-    }
-
-    if let Some(text) = &node.activity
-        && (activity || node.progress.is_none())
-    {
-        separate(&mut line);
-        line.push(Role::Dim, text);
-    }
-
-    line
 }
 
 fn format_progress(progress: &Progress) -> String {
@@ -1506,6 +1597,15 @@ fn details(ended: &EndedNode, found: &Found) -> Line {
                 line.push(Role::Failure, part);
             }
         }
+    }
+
+    let node = &ended.node;
+
+    // One task is as good as a step, and those are not counted either.
+    if matches!(ended.outcome, Outcome::Ok | Outcome::Failed(..))
+        && node.tasks.started.saturating_add(node.not_started) > 1
+    {
+        line.append(task_counts(&node.tasks, node.not_started, found));
     }
 
     line.append(counts(found));

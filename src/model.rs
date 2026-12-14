@@ -89,6 +89,9 @@ pub(crate) trait Sink: Send + Sync {
 pub(crate) enum Change {
     GroupStarted {
         id: GroupId,
+        /// The task or step it was started in, which it is a part of, or `None`
+        /// outside of one.
+        parent: Option<NodeId>,
         name: String,
         /// How many tasks there will be, if that is known.
         total: Option<u64>,
@@ -130,7 +133,8 @@ pub(crate) enum Change {
         /// Where it can be reached, which is added to what was told before.
         address: Option<String>,
     },
-    /// A task or step is over. Steps still running in it are cancelled.
+    /// A task or step is over. Steps still running in it are cancelled, and groups
+    /// are over as well.
     ///
     /// One which is skipped is started and then ended right away.
     Ended {

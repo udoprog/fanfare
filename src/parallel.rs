@@ -26,6 +26,9 @@ use crate::report::AnyError;
 /// Once the user presses Ctrl-C nothing new is started, and what runs is left to
 /// end. See [`Group`] to start and end tasks by hand instead.
 ///
+/// In a task or step, the tasks are a part of that. It can be one of those run by
+/// another of these.
+///
 /// # Examples
 ///
 /// ```

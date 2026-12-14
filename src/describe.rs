@@ -287,6 +287,9 @@ where
 /// group is over once this is dropped, which cancels the tasks still running in
 /// it.
 ///
+/// A group which is started in a task or step is a part of that, and is over
+/// once that ends.
+///
 /// # Examples
 ///
 /// ```
@@ -360,15 +363,24 @@ impl Group {
     /// let group = Group::start("watch", None);
     /// ```
     pub fn start(name: impl fmt::Display, total: impl Into<Option<usize>>) -> Self {
-        Self::start_in(Current::get(), name, total.into())
+        let current = Current::get();
+        let parent = current.as_ref().and_then(Current::node);
+        Self::start_in(current, parent, name, total.into())
     }
 
-    fn start_in(current: Option<Current>, name: impl fmt::Display, total: Option<usize>) -> Self {
+    /// Start a group which is a part of `parent`, if there is one.
+    pub(crate) fn start_in(
+        current: Option<Current>,
+        parent: Option<NodeId>,
+        name: impl fmt::Display,
+        total: Option<usize>,
+    ) -> Self {
         let id = GroupId::next();
 
         if let Some(current) = &current {
             current.send(Change::GroupStarted {
                 id,
+                parent,
                 name: text(name),
                 total: total.map(count),
             });
@@ -567,7 +579,7 @@ impl Step {
         }
 
         let name = text(name);
-        let group = Group::start_in(current, &name, Some(1));
+        let group = Group::start_in(current, None, &name, Some(1));
         let mut node = group.start_task(&name);
         node.group = Some(group);
         Self(node)

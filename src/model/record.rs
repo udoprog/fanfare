@@ -143,6 +143,7 @@ mod tests {
         for change in [
             Change::GroupStarted {
                 id: group,
+                parent: None,
                 name: String::from("group"),
                 total: Some(2),
             },

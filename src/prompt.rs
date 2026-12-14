@@ -9,13 +9,13 @@ mod keyboard;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fmt;
 use std::future;
 use std::io;
+use std::mem;
 use std::pin::pin;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
 use std::thread;
 use std::time::Duration;
@@ -27,12 +27,11 @@ use futures_util::future::{Either, select};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use self::keyboard::keyboard;
 use crate::app;
-use crate::describe::{inherit_async, text};
+use crate::describe::{Scope, inherit_async, text};
 use crate::error::{Error, Message};
 use crate::host::Host;
 use crate::line::{Line, Role};
 use crate::model::{Current, NodeId};
-use crate::parallel::Interrupt;
 use crate::render::{meanwhile_line, refused_line, separate};
 use crate::terminal::{Suspended, Terminal};
 
@@ -430,14 +429,7 @@ impl Secret {
 /// }
 /// ```
 pub fn interactive<T>(f: impl FnOnce() -> T) -> T {
-    let current = Current::get();
-
-    let Some((current, stage)) = current.as_ref().and_then(|c| Some((c, c.stage()?))) else {
-        return f();
-    };
-
-    let _held = stage.hold();
-    let _entered = current.with_terminal().enter();
+    let _held = Scope::current().interactive();
     f()
 }
 
@@ -458,20 +450,204 @@ pub async fn interactive_async<F>(future: F) -> F::Output
 where
     F: Future,
 {
-    let current = Current::get();
+    let _held = Scope::current().interactive_async().await;
+    inherit_async(future).await
+}
 
-    let Some((current, stage)) = current.as_ref().and_then(|c| Some((c, c.stage()?))) else {
-        return future.await;
-    };
+/// Questions, and programs which need the terminal.
+impl Scope {
+    /// Make a question which is answered with yes or no, where `instead` says what
+    /// to do where nobody can answer.
+    ///
+    /// It is asked with [`Confirm::ask`] or [`Confirm::ask_async`], and fails once
+    /// the task or step this belongs to is over.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Error, Scope};
+    ///
+    /// fn clean(scope: &Scope, yes: bool) -> Result<(), Error> {
+    ///     let question = "delete 14 images older than 90 days?";
+    ///
+    ///     if !yes && !scope.confirm(question, "pass `--yes` to agree to it").ask()? {
+    ///         scope.step("deleting images").skip("not agreed to");
+    ///         return Ok(());
+    ///     }
+    ///
+    ///     scope.step("deleting images").run(|_| Ok(()))
+    /// }
+    /// ```
+    pub fn confirm(&self, question: impl fmt::Display, instead: impl fmt::Display) -> Confirm {
+        let Confirm(question) = Confirm::new(question, instead);
+        Confirm(question.within(self))
+    }
 
-    let _held = stage.hold_async().await;
+    /// Make a question which is answered by typing something, where `instead` says
+    /// what to do where nobody can answer.
+    ///
+    /// It is asked with [`Input::ask`] or [`Input::ask_async`], and fails once the
+    /// task or step this belongs to is over.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Error, Scope};
+    ///
+    /// fn version(scope: &Scope, next: &str) -> Result<String, Error> {
+    ///     let question = scope.input("which version?", "pass `--version`");
+    ///     question.default(next).ask()
+    /// }
+    /// ```
+    pub fn input(&self, question: impl fmt::Display, instead: impl fmt::Display) -> Input {
+        let Input(question) = Input::new(question, instead);
+        Input(question.within(self))
+    }
 
-    let future = {
-        let _entered = current.with_terminal().enter();
-        inherit_async(future)
-    };
+    /// Make a question which is answered with something nobody should see, where
+    /// `instead` says what to do where nobody can answer.
+    ///
+    /// It is asked with [`Secret::ask`] or [`Secret::ask_async`], and fails once
+    /// the task or step this belongs to is over.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Error, Scope};
+    ///
+    /// fn password(scope: &Scope, registry: &str) -> Result<String, Error> {
+    ///     let question = format!("password for {registry}?");
+    ///     scope.secret(question, "set `REGISTRY_PASSWORD`").ask()
+    /// }
+    /// ```
+    pub fn secret(&self, question: impl fmt::Display, instead: impl fmt::Display) -> Secret {
+        let Secret(question) = Secret::new(question, instead);
+        Secret(question.within(self))
+    }
 
-    future.await
+    /// Leave the terminal to a program which needs it for itself, such as an
+    /// editor, `ssh` or `sudo`, until what this returns is dropped.
+    ///
+    /// What is running makes way and goes on behind it, as with a
+    /// [question](Confirm). This blocks until it is its turn, as a question does.
+    /// In a future use [`Scope::interactive_async`].
+    ///
+    /// Until it is dropped, only this and what is started in it can ask questions
+    /// or call this again, and doesn't wait for its turn to do so. Anything else
+    /// waits, so don't wait for that in the meantime.
+    ///
+    /// This doesn't fail without a terminal, since most programs can do without.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    /// use std::path::Path;
+    /// use std::process::Command;
+    ///
+    /// use fanfare::Scope;
+    ///
+    /// fn edit(scope: &Scope, path: &Path) -> io::Result<()> {
+    ///     let terminal = scope.interactive();
+    ///     let status = Command::new("vi").arg(path).status()?;
+    ///     drop(terminal);
+    ///
+    ///     if !status.success() {
+    ///         return Err(io::Error::other(format!("`vi` ended with {status}")));
+    ///     }
+    ///
+    ///     scope.result("saved");
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn interactive(&self) -> Interactive {
+        Interactive(self.staged().map(|(current, stage)| {
+            let id = stage.hold(current.path());
+            (current.clone(), id)
+        }))
+    }
+
+    /// Leave the terminal to a program, and let others go on until it is its turn.
+    ///
+    /// This is [`Scope::interactive`] for a future. Any async runtime will do.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use fanfare::Scope;
+    ///
+    /// async fn edit(
+    ///     scope: Scope,
+    ///     editor: impl Future<Output = io::Result<()>>,
+    /// ) -> io::Result<()> {
+    ///     let _terminal = scope.interactive_async().await;
+    ///     editor.await
+    /// }
+    /// ```
+    pub async fn interactive_async(&self) -> Interactive {
+        let Some((current, stage)) = self.staged() else {
+            return Interactive(None);
+        };
+
+        let id = stage.hold_async(current.path()).await;
+        Interactive(Some((current.clone(), id)))
+    }
+
+    fn staged(&self) -> Option<(&Current, Stage<'_>)> {
+        let current = self.0.as_ref()?;
+        Some((current, current.stage()?))
+    }
+}
+
+/// The terminal, which is left to a program until this is dropped.
+///
+/// See [`Scope::interactive`], which this is returned by.
+///
+/// # Examples
+///
+/// ```
+/// use std::io;
+/// use std::process::{Command, ExitStatus};
+///
+/// use fanfare::{Interactive, Scope};
+///
+/// fn login(host: &str, _terminal: &Interactive) -> io::Result<ExitStatus> {
+///     Command::new("ssh").arg(host).status()
+/// }
+///
+/// fn login_to_all(scope: &Scope, hosts: &[&str]) -> io::Result<()> {
+///     let terminal = scope.interactive();
+///
+///     for host in hosts {
+///         login(host, &terminal)?;
+///     }
+///
+///     Ok(())
+/// }
+/// ```
+#[must_use = "the terminal is taken back once this is dropped"]
+pub struct Interactive(
+    /// Who has the terminal and which turn that is, or `None` if there is nothing
+    /// to make way.
+    Option<(Current, u64)>,
+);
+
+impl Drop for Interactive {
+    fn drop(&mut self) {
+        if let Some((current, id)) = &self.0
+            && let Some(stage) = current.stage()
+        {
+            stage.end(*id);
+        }
+    }
+}
+
+impl fmt::Debug for Interactive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Interactive").finish_non_exhaustive()
+    }
 }
 
 const YES: &str = "yes";
@@ -486,6 +662,8 @@ pub(crate) struct Question {
     /// What to do where nobody can answer.
     instead: String,
     kind: Kind,
+    /// Where it is asked, or `None` for wherever that turns out to be.
+    scope: Option<Scope>,
 }
 
 #[derive(Clone, Debug)]
@@ -501,6 +679,14 @@ impl Question {
             text: text(question),
             instead: text(instead),
             kind,
+            scope: None,
+        }
+    }
+
+    fn within(self, scope: &Scope) -> Self {
+        Self {
+            scope: Some(scope.clone()),
+            ..self
         }
     }
 
@@ -592,33 +778,50 @@ impl Question {
         line
     }
 
+    fn current(&self) -> Current {
+        let scope = self.scope.clone().unwrap_or_else(Scope::current);
+        scope.0.unwrap_or_else(app::alone)
+    }
+
     fn ask(&self) -> Result<String, Error> {
-        Current::get()
-            .unwrap_or_else(app::alone)
-            .ask(self, &|| false)
+        self.ask_in(&self.current(), &|| false)
+    }
+
+    /// Ask in `current`, and give up on it once `is_dropped`.
+    fn ask_in(&self, current: &Current, is_dropped: &dyn Fn() -> bool) -> Result<String, Error> {
+        if current.is_over() {
+            return Err(self.given_up(current));
+        }
+
+        let answer = current.ask(self, is_dropped);
+        self.answered_in(current, answer)
     }
 
     async fn ask_async(self) -> Result<String, Error> {
-        let current = Current::get().unwrap_or_else(app::alone);
+        let current = self.current();
+
+        if current.is_over() {
+            return Err(self.given_up(&current));
+        }
 
         if let Some(answer) = current.ask_async(&self) {
-            let interrupt = Interrupt::current();
+            let interrupt = current.interrupt().cloned().unwrap_or_default();
 
             return match select(pin!(interrupt.wait_async()), answer).await {
                 Either::Left(_) => Err(Error::from(Message::Interrupted)),
-                Either::Right((answer, _)) => answer,
+                Either::Right((answer, _)) => self.answered_in(&current, answer),
             };
         }
 
         if !current.waits_for_answers() {
-            return current.ask(&self, &|| false);
+            return self.ask_in(&current, &|| false);
         }
 
         let (sender, answer) = oneshot::channel();
 
         // NB: No runtime is known which could wait for what is typed in a terminal.
         let asking = move || {
-            let answer = current.ask(&self, &|| sender.is_canceled());
+            let answer = self.ask_in(&current, &|| sender.is_canceled());
             _ = sender.send(answer);
         };
 
@@ -631,6 +834,30 @@ impl Question {
             .await
             .unwrap_or_else(|_| Err(Error::from(Message::NoAnswer)))
     }
+
+    /// Tell a question which was given up on since `current` is over apart from
+    /// one which was interrupted. Only the latter ends the run as Ctrl-C does.
+    fn answered_in(
+        &self,
+        current: &Current,
+        answer: Result<String, Error>,
+    ) -> Result<String, Error> {
+        match answer {
+            Err(error) if error.is_interrupted() && current.is_over() => {
+                Err(self.given_up(current))
+            }
+            answer => answer,
+        }
+    }
+
+    /// The error for a question in something which is over.
+    fn given_up(&self, current: &Current) -> Error {
+        if current.is_stopped() {
+            return Error::from(Message::Interrupted);
+        }
+
+        self.error(Message::AskedTooLate)
+    }
 }
 
 /// A question which is asked from somewhere.
@@ -638,8 +865,8 @@ pub(crate) struct Asking<'a> {
     pub(crate) question: &'a Question,
     /// The task or step it is asked in, or `None` outside of one.
     pub(crate) node: Option<NodeId>,
-    /// Whether the terminal was left to whoever asks already.
-    pub(crate) has_terminal: bool,
+    /// That task or step, after those it was started in.
+    pub(crate) path: &'a Arc<[NodeId]>,
 }
 
 /// Where what is typed comes from, which is a terminal.
@@ -724,9 +951,9 @@ impl Desk {
             return Err(question.without_terminal());
         };
 
-        let turn = (!asking.has_terminal).then(|| self.turns.queue());
+        let turn = self.turns.queue(asking.path, Use::Question);
 
-        if turn.as_ref().is_some_and(|turn| !turn.wait(is_over)) || is_over() {
+        if !turn.wait(is_over) || is_over() {
             return Err(Error::from(Message::Interrupted));
         }
 
@@ -755,11 +982,8 @@ impl Desk {
         start: impl Fn() -> (Line, usize),
     ) -> Result<String, Error> {
         let question = asking.question;
-        let turn = (!asking.has_terminal).then(|| self.turns.queue());
-
-        if let Some(turn) = &turn {
-            future::poll_fn(|cx| turn.poll(cx.waker())).await;
-        }
+        let turn = self.turns.queue(asking.path, Use::Question);
+        turn.wait_async().await;
 
         if is_over() {
             return Err(Error::from(Message::Interrupted));
@@ -855,77 +1079,170 @@ pub(crate) struct Stage<'a> {
     terminal: &'a Terminal,
 }
 
-impl<'a> Stage<'a> {
-    /// Wait for a turn.
-    fn hold(self) -> Held<'a> {
-        let turn = self.desk.turns.queue();
+impl Stage<'_> {
+    /// Wait for a turn of who is at `path`, and give its id. It is over once that
+    /// is given to [`Stage::end`].
+    fn hold(&self, path: &Arc<[NodeId]>) -> u64 {
+        let turn = self.desk.turns.queue(path, Use::Program);
         turn.wait(&|| false);
-        self.held(turn)
+        self.start(turn)
     }
 
-    async fn hold_async(self) -> Held<'a> {
-        let turn = self.desk.turns.queue();
-        future::poll_fn(|cx| turn.poll(cx.waker())).await;
-        self.held(turn)
+    async fn hold_async(&self, path: &Arc<[NodeId]>) -> u64 {
+        let turn = self.desk.turns.queue(path, Use::Program);
+        turn.wait_async().await;
+        self.start(turn)
     }
 
-    fn held(self, turn: Turn<'a>) -> Held<'a> {
-        let suspended = self.terminal.suspend();
+    fn start(&self, turn: Turn<'_>) -> u64 {
+        self.terminal.pause();
 
         if let Some(keyboard) = &self.desk.keyboard {
             keyboard.hold();
         }
 
-        Held {
-            desk: self.desk,
-            _suspended: suspended,
-            _turn: turn,
-        }
+        turn.keep()
     }
-}
 
-/// The terminal is left to a program until this is dropped.
-struct Held<'a> {
-    desk: &'a Desk,
-    // NB: Fields are dropped in order, and the turn is to be over last.
-    _suspended: Suspended<'a>,
-    _turn: Turn<'a>,
-}
-
-impl Drop for Held<'_> {
-    fn drop(&mut self) {
+    fn end(&self, id: u64) {
         // A program which was killed can't do this itself.
         self.desk.restore();
+
+        // That of another program is remembered for both.
+        if let Some(keyboard) = &self.desk.keyboard
+            && self.desk.turns.is_left_to_another(id)
+        {
+            keyboard.hold();
+        }
+
+        self.terminal.resume();
+        self.desk.turns.leave(id);
     }
 }
 
-/// Who waits for the terminal, in order. It is the turn of the first one.
+/// Who uses the terminal and who waits for it, in order.
+///
+/// It is the turn of the first one once nobody uses it. While it is left to a
+/// program, it is also the turn of the first one who is at or below whoever did
+/// that, who would else wait for themselves. Either way only one question is
+/// asked at a time.
 #[derive(Default)]
 struct Turns {
     waiting: Mutex<Waiting>,
-    /// Notified when a turn is over.
+    /// Notified when it can be the turn of somebody else.
     changed: Condvar,
 }
 
 #[derive(Default)]
 struct Waiting {
     next: u64,
-    queue: VecDeque<(u64, Option<Waker>)>,
+    queue: Vec<Place>,
+}
+
+struct Place {
+    id: u64,
+    /// Whose it is, as [`Current::path`] has it.
+    path: Arc<[NodeId]>,
+    usage: Use,
+    has_turn: bool,
+    waker: Option<Waker>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Question,
+    Program,
+}
+
+impl Place {
+    /// Whether `other` is the same task or step or below it. Everything is below
+    /// what is outside of any.
+    fn is_above(&self, other: &Self) -> bool {
+        self.path
+            .last()
+            .is_none_or(|node| other.path.contains(node))
+    }
 }
 
 impl Waiting {
-    fn is_first(&self, id: u64) -> bool {
-        self.queue.front().is_some_and(|(first, _)| *first == id)
+    fn in_use(&self) -> impl Iterator<Item = &Place> {
+        self.queue.iter().filter(|place| place.has_turn)
+    }
+
+    /// Whose turn it is, out of those who wait for it.
+    fn up_next(&mut self) -> Option<&mut Place> {
+        if self.in_use().any(|place| place.usage == Use::Question) {
+            return None;
+        }
+
+        let is_free = self.in_use().next().is_none();
+
+        let index = self.queue.iter().position(|place| {
+            !place.has_turn && (is_free || self.in_use().any(|user| user.is_above(place)))
+        })?;
+
+        self.queue.get_mut(index)
     }
 }
 
 impl Turns {
-    fn queue(&self) -> Turn<'_> {
+    fn queue(&self, path: &Arc<[NodeId]>, usage: Use) -> Turn<'_> {
         let mut waiting = self.lock();
         let id = waiting.next;
         waiting.next = id.wrapping_add(1);
-        waiting.queue.push_back((id, None));
+
+        waiting.queue.push(Place {
+            id,
+            path: path.clone(),
+            usage,
+            has_turn: false,
+            waker: None,
+        });
+
         Turn { turns: self, id }
+    }
+
+    /// Start the turn of `id`, or give `waiting` back if it has to wait.
+    fn start<'a>(
+        &self,
+        mut waiting: MutexGuard<'a, Waiting>,
+        id: u64,
+    ) -> Result<(), MutexGuard<'a, Waiting>> {
+        match waiting.up_next() {
+            Some(place) if place.id == id => place.has_turn = true,
+            _ => return Err(waiting),
+        }
+
+        // It can be the turn of those below it now.
+        self.notify(waiting);
+        Ok(())
+    }
+
+    /// Whether the terminal is left to a program other than that of `id`.
+    fn is_left_to_another(&self, id: u64) -> bool {
+        let waiting = self.lock();
+        let is_another = |place: &Place| place.id != id && place.usage == Use::Program;
+        waiting.in_use().any(is_another)
+    }
+
+    fn leave(&self, id: u64) {
+        let mut waiting = self.lock();
+        let index = waiting.queue.iter().position(|place| place.id == id);
+        let left = index.map(|index| waiting.queue.remove(index));
+        self.notify(waiting);
+        drop(left);
+    }
+
+    fn notify(&self, mut waiting: MutexGuard<'_, Waiting>) {
+        let waker = waiting.up_next().and_then(|place| place.waker.take());
+
+        // NB: A waker can run anything, so the lock must be gone by then.
+        drop(waiting);
+        self.changed.notify_all();
+
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Waiting> {
@@ -948,49 +1265,43 @@ impl Turn<'_> {
                 return false;
             }
 
-            let waiting = self.turns.lock();
-
-            if waiting.is_first(self.id) {
+            let Err(waiting) = self.turns.start(self.turns.lock(), self.id) else {
                 return true;
-            }
+            };
 
             let waited = self.turns.changed.wait_timeout(waiting, INTERVAL);
             drop(waited);
         }
     }
 
+    async fn wait_async(&self) {
+        future::poll_fn(|cx| self.poll(cx.waker())).await;
+    }
+
     fn poll(&self, waker: &Waker) -> Poll<()> {
-        let mut waiting = self.turns.lock();
-
-        if waiting.is_first(self.id) {
+        let Err(mut waiting) = self.turns.start(self.turns.lock(), self.id) else {
             return Poll::Ready(());
-        }
+        };
 
-        let own = waiting.queue.iter_mut().find(|(id, _)| *id == self.id);
+        let own = waiting.queue.iter_mut().find(|place| place.id == self.id);
 
-        if let Some((_, own)) = own {
-            *own = Some(waker.clone());
+        if let Some(own) = own {
+            own.waker = Some(waker.clone());
         }
 
         Poll::Pending
+    }
+
+    /// Have it last until [`Turns::leave`] is called with the returned id.
+    fn keep(self) -> u64 {
+        let id = self.id;
+        mem::forget(self);
+        id
     }
 }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        let next = {
-            let mut waiting = self.turns.lock();
-            waiting.queue.retain(|(id, _)| *id != self.id);
-            waiting
-                .queue
-                .front_mut()
-                .and_then(|(_, waker)| waker.take())
-        };
-
-        self.turns.changed.notify_all();
-
-        if let Some(waker) = next {
-            waker.wake();
-        }
+        self.turns.leave(self.id);
     }
 }

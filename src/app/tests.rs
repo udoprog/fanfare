@@ -16,8 +16,8 @@ use tracing::{debug, info, warn};
 use super::*;
 use crate::terminal::tests::Buf;
 use crate::{
-    Confirm, Diagnostic, Group, Input, Interrupt, List, Parallel, Report, Secret, Table, Watch,
-    prompt,
+    Confirm, Diagnostic, Group, Input, Interrupt, List, Parallel, Report, Scope, Secret, Table,
+    Watch, prompt,
 };
 
 const COLUMNS: u16 = 60;
@@ -43,6 +43,8 @@ struct User {
     seen: Mutex<Vec<String>>,
     screen: Buf,
     restored: AtomicU64,
+    /// Whether how the terminal is set up is remembered.
+    is_held: AtomicBool,
 }
 
 enum Act {
@@ -111,9 +113,12 @@ impl Keyboard for Typed {
         }
     }
 
-    fn hold(&self) {}
+    fn hold(&self) {
+        self.0.is_held.store(true, Ordering::Relaxed);
+    }
 
     fn restore(&self) {
+        self.0.is_held.store(false, Ordering::Relaxed);
         self.0.restored.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -1191,6 +1196,175 @@ an editor
     );
 }
 
+/// Fail if `f` takes forever, such as by waiting for itself.
+fn in_time<T>(f: impl FnOnce() -> T + Send + 'static) -> T
+where
+    T: Send + 'static,
+{
+    let (sender, done) = std::sync::mpsc::channel();
+
+    thread::spawn(move || {
+        _ = sender.send(f());
+    });
+
+    done.recv_timeout(Duration::from_secs(20))
+        .expect("it panics or hangs")
+}
+
+#[test]
+fn who_has_the_terminal_does_not_wait_for_it() {
+    let (fake, user) = Fake::attended();
+
+    let code = in_time({
+        let (fake, user) = (fake.clone(), user.clone());
+
+        move || {
+            fake.run(app(), |_| {
+                let task = Scope::current().step("editing");
+                let terminal = task.interactive();
+
+                // The same one, and one which is started in it.
+                user.act([Act::Type("y"), Act::Type("a")]);
+                assert!(task.confirm("same?", "pass `--yes`").ask()?);
+                let step = task.step("naming");
+                assert_eq!(step.input("step?", "pass `--name`").ask()?, "a");
+
+                // A program in a program, where the outer one still needs it.
+                drop(step.interactive());
+                assert!(user.is_held.load(Ordering::Relaxed));
+
+                // A task of a group in it, on another thread.
+                user.act([Act::Type("b")]);
+                let group = step.group("files", 1);
+                let file = group.task("file");
+                let asking = || file.secret("thread?", "set `SECRET`").ask();
+                let answer = thread::scope(|scope| scope.spawn(asking).join().unwrap());
+                assert_eq!(answer?, "b");
+
+                drop(terminal);
+                assert!(!user.is_held.load(Ordering::Relaxed));
+                Ok::<_, Error>(())
+            })
+        }
+    });
+
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(user.seen().len(), 3);
+}
+
+#[test]
+fn others_wait_until_the_terminal_is_taken_back() {
+    let (fake, user) = Fake::attended();
+
+    let code = in_time({
+        let (fake, user) = (fake.clone(), user.clone());
+
+        move || {
+            fake.run(app(), |_| {
+                let scope = Scope::current();
+                let group = scope.group("deploy", 2);
+                let (api, web) = (group.task("api"), group.task("web"));
+                let terminal = web.interactive();
+
+                let mut asking = pin!(api.confirm("other?", "pass `--yes`").ask_async());
+                assert!(poll(asking.as_mut()).is_pending());
+                let mut program = pin!(scope.interactive_async());
+                assert!(poll(program.as_mut()).is_pending());
+                thread::sleep(Duration::from_millis(20));
+                assert_eq!(user.seen().len(), 0);
+
+                user.act([Act::Type("y"), Act::Type("n")]);
+                assert!(web.confirm("own?", "pass `--yes`").ask()?);
+                assert!(poll(program.as_mut()).is_pending());
+                drop(terminal);
+
+                // Which of them is first is up to the thread which asks.
+                let (mut answer, mut had_turn) = (None, false);
+
+                while answer.is_none() || !had_turn {
+                    if answer.is_none()
+                        && let Poll::Ready(answered) = poll(asking.as_mut())
+                    {
+                        answer = Some(answered?);
+                    }
+
+                    had_turn = had_turn || poll(program.as_mut()).is_ready();
+                    thread::yield_now();
+                }
+
+                assert_eq!(answer, Some(false));
+                Ok::<_, Error>(())
+            })
+        }
+    });
+
+    assert_eq!(code, ExitCode::SUCCESS);
+    let seen = user.seen();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].contains("own?"), "{seen:?}");
+    assert!(seen[1].contains("other?"), "{seen:?}");
+}
+
+#[test]
+fn a_question_is_given_up_on_once_what_asks_is_over() {
+    let (fake, user) = Fake::attended();
+
+    let code = in_time({
+        let (fake, user) = (fake.clone(), user.clone());
+
+        move || {
+            fake.run(app(), |_| {
+                let step = Scope::current().step("publishing");
+                let scope = Scope::clone(&step);
+                user.meanwhile(move || step.ok());
+                user.act([Act::Wait]);
+
+                // It is over while the question is there, and before it is.
+                for _ in 0..2 {
+                    let error = scope.confirm("sure?", "pass `--yes`").ask().unwrap_err();
+                    assert_eq!(error.to_string(), "cannot ask in something which is over");
+                }
+
+                assert_eq!(user.seen().len(), 1);
+                scope.confirm("sure?", "pass `--yes`").ask().map(drop)
+            })
+        }
+    });
+
+    // Nobody pressed Ctrl-C.
+    assert_eq!(code, ExitCode::FAILURE);
+}
+
+#[test]
+fn interrupting_a_question_of_a_scope() {
+    let (fake, user) = Fake::attended();
+
+    let code = in_time({
+        let (fake, user) = (fake.clone(), user.clone());
+
+        move || {
+            fake.run(app(), |_| {
+                let step = Scope::current().step("publishing");
+                let interrupt = step.interrupt();
+                let terminal = step.interactive();
+                let other = Scope::current();
+
+                user.meanwhile(move || interrupt.set());
+                user.act([Act::Wait]);
+                assert!(step.confirm("sure?", "pass `--yes`").ask().is_err());
+
+                // One which waits for its turn is given up on as well.
+                let error = other.confirm("other?", "pass `--yes`").ask().unwrap_err();
+                drop(terminal);
+                Err::<(), _>(error)
+            })
+        }
+    });
+
+    assert_eq!(code, ExitCode::from(130));
+    assert_eq!(user.seen().len(), 1);
+}
+
 #[test]
 fn asking_in_a_future() {
     let (fake, user) = Fake::attended();
@@ -1362,6 +1536,49 @@ fn asking_in_a_host() {
 }
 
 #[test]
+fn leaving_the_terminal_to_a_program_in_a_host() {
+    let page = Arc::new(Page::default());
+
+    let app = host::run_in(page.clone(), || app().start());
+
+    let mut future = pin!(app.run_async(async |scope| {
+        let group = scope.group("deploy", 2);
+        let (api, web) = (group.task("api"), group.task("web"));
+        let terminal = web.interactive_async().await;
+
+        let mut other = pin!(api.confirm("other?", "pass `--yes`").ask_async());
+        let mut program = Box::pin(api.interactive_async());
+        assert!(poll(other.as_mut()).is_pending());
+        assert!(poll(program.as_mut()).is_pending());
+
+        let step = web.step("editing");
+        page.type_lines([Some("y")]);
+        drop(step.interactive_async().await);
+        assert!(step.confirm("own?", "pass `--yes`").ask_async().await?);
+
+        page.type_lines([Some("n")]);
+        assert!(poll(other.as_mut()).is_pending());
+        drop(terminal);
+        assert!(!other.await?);
+        drop(program.as_mut().await);
+        drop(program);
+
+        // It ends while it waits for its turn.
+        let terminal = web.interactive_async().await;
+        let mut late = pin!(api.confirm("late?", "pass `--yes`").ask_async());
+        assert!(poll(late.as_mut()).is_pending());
+        api.ok();
+        drop(terminal);
+        let error = late.await.unwrap_err();
+        assert_eq!(error.to_string(), "cannot ask in something which is over");
+        Ok::<_, Error>(())
+    }));
+
+    let code = poll_in(&page, future.as_mut());
+    assert_eq!(code, Poll::Ready(ExitCode::SUCCESS));
+}
+
+#[test]
 fn giving_up_on_a_question_in_a_host() {
     let page = Arc::new(Page::default());
 
@@ -1403,6 +1620,11 @@ fn a_future_which_asks_can_be_sent() {
     fn is_send(_: impl Send) {}
 
     is_send(Confirm::new("sure?", "pass `--yes`").ask_async());
+
+    let scope = Scope::current();
+    is_send(scope.confirm("sure?", "pass `--yes`").ask_async());
+    is_send(scope.interactive_async());
+    is_send(scope.interactive());
 }
 
 fn poll<F>(future: std::pin::Pin<&mut F>) -> Poll<F::Output>

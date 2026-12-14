@@ -339,10 +339,9 @@ static DEFAULT: OnceLock<Weak<dyn Sink>> = OnceLock::new();
 #[derive(Clone)]
 pub(crate) struct Current {
     sink: Arc<dyn Sink>,
-    node: Option<NodeId>,
-    /// Whether the terminal was left to this already, so that there is no need to
-    /// wait for a turn.
-    has_terminal: bool,
+    /// The task or step this is, after those it was started in. Empty outside of
+    /// one.
+    path: Arc<[NodeId]>,
     /// That of the group it runs in, used instead of the one of the sink.
     interrupt: Option<Interrupt>,
 }
@@ -367,8 +366,7 @@ impl Current {
     pub(crate) fn new(sink: Arc<dyn Sink>, node: Option<NodeId>) -> Self {
         Self {
             sink,
-            node,
-            has_terminal: false,
+            path: node.into_iter().collect(),
             interrupt: None,
         }
     }
@@ -423,18 +421,10 @@ impl Current {
         }
     }
 
-    /// The same sink, with another task or step.
+    /// The same sink, with a task or step which is started in this.
     pub(crate) fn with_node(&self, node: NodeId) -> Self {
         Self {
-            node: Some(node),
-            ..self.clone()
-        }
-    }
-
-    /// The same, where the terminal was left to what runs in it.
-    pub(crate) fn with_terminal(&self) -> Self {
-        Self {
-            has_terminal: true,
+            path: self.path.iter().copied().chain([node]).collect(),
             ..self.clone()
         }
     }
@@ -448,7 +438,11 @@ impl Current {
     }
 
     pub(crate) fn node(&self) -> Option<NodeId> {
-        self.node
+        self.path.last().copied()
+    }
+
+    pub(crate) fn path(&self) -> &Arc<[NodeId]> {
+        &self.path
     }
 
     pub(crate) fn send(&self, change: Change) {
@@ -470,16 +464,22 @@ impl Current {
 
     /// Whether the task or step this is in has ended, or the whole run.
     pub(crate) fn is_over(&self) -> bool {
-        self.sink.is_over() || self.node.is_some_and(|node| !self.sink.is_running(node))
+        self.sink.is_over() || self.node().is_some_and(|node| !self.sink.is_running(node))
+    }
+
+    /// Whether the whole run has ended, or is to.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.sink.is_over() || self.interrupt().is_some_and(Interrupt::is_set)
     }
 
     /// Whether a step of the current task or step failed with this already.
     pub(crate) fn is_told(&self, failure: &Failure) -> bool {
-        self.node
+        self.node()
             .is_some_and(|node| self.sink.is_told(node, failure))
     }
 
-    /// Ask the user something. It is given up on once `is_dropped`.
+    /// Ask the user something. It is given up on once `is_dropped`, or once the
+    /// task or step this is in has ended.
     pub(crate) fn ask(
         &self,
         question: &Question,
@@ -488,8 +488,9 @@ impl Current {
         // NB: The sink only knows about its own interrupt.
         let is_interrupted = || self.interrupt.as_ref().is_some_and(Interrupt::is_set);
 
-        self.sink
-            .ask(self.asking(question), &|| is_dropped() || is_interrupted())
+        self.sink.ask(self.asking(question), &|| {
+            is_dropped() || is_interrupted() || self.is_over()
+        })
     }
 
     /// Ask the user something without blocking, until this is dropped. `None` if
@@ -501,11 +502,11 @@ impl Current {
         self.sink.ask_async(self.asking(question))
     }
 
-    fn asking<'a>(&self, question: &'a Question) -> Asking<'a> {
+    fn asking<'a>(&'a self, question: &'a Question) -> Asking<'a> {
         Asking {
             question,
-            node: self.node,
-            has_terminal: self.has_terminal,
+            node: self.node(),
+            path: &self.path,
         }
     }
 
@@ -513,15 +514,14 @@ impl Current {
         self.sink.waits_for_answers()
     }
 
-    /// `None` as well if the terminal was left to this already.
     pub(crate) fn stage(&self) -> Option<Stage<'_>> {
-        self.sink.stage().filter(|_| !self.has_terminal)
+        self.sink.stage()
     }
 
     /// Tell something about the current task or step.
     pub(crate) fn feedback(&self, feedback: Feedback) {
         self.send(Change::Feedback {
-            node: self.node,
+            node: self.node(),
             feedback,
         });
     }
@@ -529,7 +529,7 @@ impl Current {
     /// Log something in the current task or step.
     pub(crate) fn log(&self, event: LogEvent) {
         self.send(Change::Log {
-            node: self.node,
+            node: self.node(),
             event,
         });
     }

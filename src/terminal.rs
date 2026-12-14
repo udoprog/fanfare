@@ -322,8 +322,25 @@ impl Terminal {
     /// What is drawn is gone once this returns. Anything which is written in the
     /// meantime is held back, and follows when the last guard is dropped.
     pub(crate) fn suspend(&self) -> Suspended<'_> {
-        self.change(|state| state.suspended = state.suspended.saturating_add(1));
+        self.pause();
         Suspended { terminal: self }
+    }
+
+    /// The same as [`Terminal::suspend`] without a guard. [`Terminal::resume`] is
+    /// to be called once for each time this is.
+    pub(crate) fn pause(&self) {
+        self.change(|state| state.suspended = state.suspended.saturating_add(1));
+    }
+
+    pub(crate) fn resume(&self) {
+        self.change(|state| {
+            state.suspended = state.suspended.saturating_sub(1);
+
+            // NB: It is only left if whoever asked panicked.
+            if state.suspended == 0 && state.question.take().is_some() {
+                state.asides.push(Aside::Break);
+            }
+        });
     }
 
     /// Leave the terminal to `f`, which writes whole lines to it by other means.
@@ -502,14 +519,7 @@ impl Suspended<'_> {
 
 impl Drop for Suspended<'_> {
     fn drop(&mut self) {
-        self.terminal.change(|state| {
-            state.suspended = state.suspended.saturating_sub(1);
-
-            // NB: It is only left if whoever asked panicked.
-            if state.suspended == 0 && state.question.take().is_some() {
-                state.asides.push(Aside::Break);
-            }
-        });
+        self.terminal.resume();
     }
 }
 

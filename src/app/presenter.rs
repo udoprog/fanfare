@@ -262,7 +262,8 @@ impl Sink for Presenter {
         let host = self.host.as_deref().filter(|host| host.has_keyboard())?;
 
         Some(Box::pin(async move {
-            let is_over = || self.lock().finished;
+            let has_ended = || asking.node.is_some_and(|node| !self.is_running(node));
+            let is_over = || has_ended() || self.lock().finished;
             let start = || self.lock().renderer.question(asking.node);
             let terminal = &self.terminal;
             self.desk

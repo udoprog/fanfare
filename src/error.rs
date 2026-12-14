@@ -79,6 +79,8 @@ pub(crate) enum Message {
     Interrupted,
     #[message("cannot ask without a terminal")]
     NoTerminal,
+    #[message("cannot ask in something which is over")]
+    AskedTooLate,
     #[message("there was no answer")]
     NoAnswer,
     #[message("cannot read the answer")]

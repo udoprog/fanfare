@@ -77,10 +77,15 @@ impl Wake for Woken {
     }
 }
 
+fn path(nodes: &[NodeId]) -> Arc<[NodeId]> {
+    nodes.into()
+}
+
 #[test]
 fn turns_are_taken_in_order() {
     let turns = Turns::default();
-    let [first, second, third] = [(); 3].map(|()| turns.queue());
+    let [first, second, third] =
+        [(); 3].map(|()| turns.queue(&path(&[NodeId::next()]), Use::Question));
     let woken = Arc::new(Woken::default());
     let waker = Waker::from(woken.clone());
 
@@ -100,14 +105,81 @@ fn turns_are_taken_in_order() {
 #[test]
 fn a_turn_is_waited_for() {
     let turns = Turns::default();
-    let first = turns.queue();
-    let second = turns.queue();
+    let [first, second] = [(); 2].map(|()| turns.queue(&path(&[NodeId::next()]), Use::Program));
+    assert!(first.wait(&|| false));
 
     thread::scope(|scope| {
         let waiting = scope.spawn(|| second.wait(&|| false));
         drop(first);
         assert!(waiting.join().unwrap());
     });
+}
+
+#[test]
+fn those_at_or_below_who_has_the_terminal_go_ahead() {
+    let turns = Turns::default();
+    let [task, step, sibling, other] = [(); 4].map(|()| NodeId::next());
+    let waker = Waker::noop();
+
+    let program = turns.queue(&path(&[task, step]), Use::Program);
+    assert!(program.poll(waker).is_ready());
+
+    // It makes no difference that these were there first.
+    let others = [&[][..], &[task], &[task, sibling], &[other]]
+        .map(|nodes| turns.queue(&path(nodes), Use::Question));
+
+    let same = turns.queue(&path(&[task, step]), Use::Program);
+    let below = turns.queue(&path(&[task, step, NodeId::next()]), Use::Program);
+    assert!(same.poll(waker).is_ready());
+    assert!(below.poll(waker).is_ready());
+
+    let first = turns.queue(&path(&[task, step]), Use::Question);
+    let second = turns.queue(&path(&[task, step]), Use::Question);
+    assert!(first.poll(waker).is_ready());
+    // Nobody can answer two questions at once.
+    assert!(second.poll(waker).is_pending());
+    drop(first);
+    assert!(second.poll(waker).is_ready());
+    drop(second);
+
+    for left in [program, same, below] {
+        assert!(others.iter().all(|turn| turn.poll(waker).is_pending()));
+        drop(left);
+    }
+
+    for turn in others {
+        assert!(turn.poll(waker).is_ready());
+    }
+}
+
+#[test]
+fn everything_is_below_what_is_outside() {
+    let turns = Turns::default();
+    let outside = turns.queue(&path(&[]), Use::Program);
+    let task = turns.queue(&path(&[NodeId::next()]), Use::Question);
+    assert!(outside.wait(&|| false));
+    assert!(task.poll(Waker::noop()).is_ready());
+}
+
+#[test]
+fn those_below_are_woken_once_the_terminal_is_left_to_a_program() {
+    let turns = Turns::default();
+    let [task, step, other] = [(); 3].map(|()| NodeId::next());
+    let woken = Arc::new(Woken::default());
+
+    let asked = turns.queue(&path(&[other]), Use::Question);
+    assert!(asked.wait(&|| false));
+
+    let program = turns.queue(&path(&[task]), Use::Program);
+    let below = turns.queue(&path(&[task, step]), Use::Question);
+    assert!(program.poll(Waker::noop()).is_pending());
+    assert!(below.poll(&Waker::from(woken.clone())).is_pending());
+
+    drop(asked);
+    assert_eq!(woken.0.load(Ordering::Relaxed), 0);
+    assert!(program.poll(Waker::noop()).is_ready());
+    assert_eq!(woken.0.load(Ordering::Relaxed), 1);
+    assert!(below.poll(Waker::noop()).is_ready());
 }
 
 #[test]
@@ -126,4 +198,41 @@ fn asking_in_a_future_without_a_terminal_fails_at_once() {
     });
 
     assert_eq!(described.questions(), ["go on?"]);
+}
+
+#[test]
+fn a_recorder_answers_what_is_asked_in_it() {
+    let recorder = crate::testing::Recorder::new()
+        .answer("go on?", "y")
+        .answer("which version?", "")
+        .answer("password?", "hunter2");
+
+    let step = recorder.step("publishing");
+    assert!(step.confirm("go on?", INSTEAD).ask().unwrap());
+
+    let version = step.input("which version?", INSTEAD).default("1.8.3");
+    assert_eq!(version.ask().unwrap(), "1.8.3");
+
+    let _terminal = step.interactive();
+    let mut asking = pin!(step.secret("password?", INSTEAD).ask_async());
+    let asked = asking
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    assert!(matches!(asked, Poll::Ready(Ok(password)) if password == "hunter2"));
+
+    let late = step.confirm("go on?", INSTEAD);
+    step.ok();
+    let error = late.ask().unwrap_err();
+    assert_eq!(error.to_string(), "cannot ask in something which is over");
+    assert!(!error.is_interrupted());
+
+    let outside = Scope::clone(&recorder);
+    let described = recorder.end();
+    let asked = ["go on?", "which version?", "password?"];
+    assert_eq!(described.task("publishing").questions(), asked);
+
+    // Not even one outside of any task can ask after that.
+    assert!(outside.0.as_ref().unwrap().is_over());
+    let error = outside.confirm("go on?", INSTEAD).ask().unwrap_err();
+    assert!(error.is_interrupted());
 }

@@ -484,6 +484,10 @@ impl Sink for Recording {
         Some(&self.state.interrupt)
     }
 
+    fn is_over(&self) -> bool {
+        lock(&self.state.record).is_none()
+    }
+
     fn is_running(&self, node: NodeId) -> bool {
         lock(&self.state.record)
             .as_ref()

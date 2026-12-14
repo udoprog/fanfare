@@ -10,13 +10,11 @@ use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tracing_core::dispatcher::{self, DefaultGuard, Dispatch};
-
 use crate::diagnostic::Diagnostic;
 use crate::error::Error;
 use crate::host;
 use crate::line::format_bytes;
-use crate::log::{self, scoped_dispatch};
+use crate::log::{self, Logs};
 use crate::model::{
     self, Change, Current, Entered, Feedback, GroupId, NodeId, Outcome, Progress, Unit,
 };
@@ -878,6 +876,7 @@ impl Scope {
     ///     tracing::info!(count = 12, "using cached layers");
     /// }
     /// ```
+    #[cfg(feature = "tracing01")]
     pub fn span(&self) -> tracing::Span {
         self.0.as_ref().map_or_else(tracing::Span::none, log::span)
     }
@@ -895,7 +894,7 @@ impl Scope {
     {
         let surroundings = Surroundings {
             current: self.0.clone(),
-            dispatch: None,
+            logs: Logs::default(),
         };
 
         follow(surroundings, future).await
@@ -1536,11 +1535,11 @@ impl Drop for Node {
     }
 }
 
-/// What code is run in, to be entered wherever it ends up running. What is `None`
-/// is left as it is there.
+/// What code is run in, to be entered wherever it ends up running. What there is
+/// none of is left as it is there.
 struct Surroundings {
     current: Option<Current>,
-    dispatch: Option<Dispatch>,
+    logs: Logs,
 }
 
 impl Surroundings {
@@ -1551,15 +1550,12 @@ impl Surroundings {
     fn of(scope: &Scope) -> Self {
         Self {
             current: scope.0.clone(),
-            dispatch: scoped_dispatch(),
+            logs: Logs::current(),
         }
     }
 
-    fn enter(&self) -> (Option<Entered>, Option<DefaultGuard>) {
-        (
-            self.current.clone().map(Current::enter),
-            self.dispatch.as_ref().map(dispatcher::set_default),
-        )
+    fn enter(&self) -> (Option<Entered>, log::Entered) {
+        (self.current.clone().map(Current::enter), self.logs.enter())
     }
 }
 

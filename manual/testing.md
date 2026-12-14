@@ -169,9 +169,8 @@ assert_eq!(described.task("pulling").logs()[0].message(), "using cached layers")
 ```
 
 The `log` crate only has one logger for the whole process, so its events aren't
-recorded unless you install one. The docs of
-[`testing`](https://docs.rs/fanfare/latest/fanfare/testing/index.html#log-events) show
-how.
+recorded unless you install one. The docs of [`Recorder::log_layer`] show how.
 
+[`Recorder::log_layer`]: https://docs.rs/fanfare/latest/fanfare/testing/struct.Recorder.html#method.log_layer
 [`testing`]: https://docs.rs/fanfare/latest/fanfare/testing/index.html
 [`Scope`]: https://docs.rs/fanfare/latest/fanfare/struct.Scope.html

@@ -114,7 +114,8 @@ impl ColorChoice {
 /// | otherwise | what is worth knowing |
 ///
 /// `RUST_LOG` wins over these for the logs it is about, see
-/// [`App`](crate::App#logs).
+/// [`App`](crate::App#logs). Without the `tracing01` feature there are no logs, so
+/// it has no effect, and `--debug` and `--trace` only do what `--verbose` does.
 ///
 /// # Examples
 ///

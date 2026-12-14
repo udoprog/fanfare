@@ -60,9 +60,7 @@ pub(super) fn install(presenter: &Arc<Presenter>, filter: Option<Filter>) -> Ins
     Current::set_default(presenter);
 
     if let Some(filter) = filter {
-        // NB: It only fails if the application has a subscriber or a logger of its
-        // own, which it keeps.
-        _ = log::install(filter, Arc::downgrade(presenter) as _);
+        log::install(filter, Arc::downgrade(presenter) as _);
     }
 
     show_panics(Arc::downgrade(presenter));

@@ -31,13 +31,12 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures_util::FutureExt;
-use tracing_core::dispatcher::{self, DefaultGuard, Dispatch};
 
 use self::presenter::Presenter;
 use crate::describe::{Scope, inherit_async};
 use crate::error::Error;
 use crate::host::Host;
-use crate::log::{Filter, LogLayer};
+use crate::log::{self, Filter, LogLayer, Logs};
 use crate::model::{Current, Entered, Level};
 use crate::prompt::Keyboard;
 use crate::report::{AnyError, Errors, Report};
@@ -100,6 +99,9 @@ const PANICKED: u8 = 101;
 /// An application which has set up a subscriber or a logger before this keeps it.
 /// Its logs are only shown if it is connected with [`AppBuilder::logs`].
 ///
+/// This needs the `tracing01` feature, and `log04` for what is logged through
+/// `log`. Both are enabled by default. Without them nothing is installed.
+///
 /// # Examples
 ///
 /// ```
@@ -133,7 +135,7 @@ pub struct App {
     scope: Scope,
     presenter: Arc<Presenter>,
     /// Where logs go, unless that is the same for the whole process.
-    dispatch: Option<Dispatch>,
+    logs: Logs,
     /// Stops what was started for the run when dropped.
     _installed: Option<native::Installed>,
 }
@@ -397,6 +399,7 @@ impl AppBuilder {
     ///     .start();
     /// # drop(app);
     /// ```
+    #[cfg(feature = "tracing01")]
     pub fn crates(mut self, crates: impl IntoIterator<Item: Into<String>>) -> Self {
         self.crates.extend(crates.into_iter().map(Into::into));
         self
@@ -424,6 +427,7 @@ impl AppBuilder {
     /// let app = App::builder("ship").logs(&layer).start();
     /// # drop(app);
     /// ```
+    #[cfg(feature = "tracing01")]
     pub fn logs(mut self, layer: &LogLayer) -> Self {
         self.logs = Some(layer.clone());
         self
@@ -456,7 +460,7 @@ impl AppBuilder {
     pub fn start(mut self) -> App {
         if let Some(host) = self.host.take() {
             let (mut app, filter) = App::new(self, hosted::outside(&host));
-            app.dispatch = hosted::install(&host, &app.presenter, filter);
+            app.logs = hosted::install(&host, &app.presenter, filter);
             return app;
         }
 
@@ -532,18 +536,15 @@ impl App {
         let app = Self {
             scope: Scope(Some(Current::new(presenter.clone(), None))),
             presenter,
-            dispatch: None,
+            logs: Logs::default(),
             _installed: None,
         };
 
         (app, filter)
     }
 
-    fn enter(&self) -> (Option<Entered>, Option<DefaultGuard>) {
-        (
-            self.scope.0.clone().map(Current::enter),
-            self.dispatch.as_ref().map(dispatcher::set_default),
-        )
+    fn enter(&self) -> (Option<Entered>, log::Entered) {
+        (self.scope.0.clone().map(Current::enter), self.logs.enter())
     }
 
     fn finish<T, E, M>(self, result: Result<Result<T, E>, Box<dyn Any + Send>>) -> ExitCode

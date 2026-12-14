@@ -28,6 +28,8 @@ jobs:
     - run: cargo build --lib --all-features
     - run: cargo build --lib --no-default-features --features anyhow
     - run: cargo build --lib --no-default-features --features clap
+    - run: cargo build --lib --no-default-features --features log04
+    - run: cargo build --lib --no-default-features --features tracing01
 
   wasm:
     runs-on: ubuntu-latest
@@ -36,6 +38,7 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
       with:
         targets: wasm32-unknown-unknown
+    - run: cargo check --lib --no-default-features --target wasm32-unknown-unknown
     - run: cargo check --lib --all-features --target wasm32-unknown-unknown
 
   clippy:

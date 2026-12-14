@@ -188,6 +188,16 @@ Where the code asks a question, give the answer with
 
 ## Features
 
+These are enabled by default:
+
+* `tracing01`: takes in what is logged through [`tracing`] 0.1.
+* `log04`: takes in what is logged through [`log`] 0.4. Enables `tracing01`.
+
+Leave them out with `default-features = false`. No logs are taken in then, the
+crates they need aren't built, and everything else works the same.
+
+These are not:
+
 * `anyhow`: lets [`Errors`] find the context of an [`anyhow::Error`][anyhow].
   Enable it if you give errors of your own to its `context`, or their hints and
   exit codes are missed.
@@ -239,5 +249,7 @@ laid out for people. There is no colour in any of it, unless that was asked for.
 [anyhow]: https://docs.rs/anyhow/latest/anyhow/struct.Error.html
 [clap]: https://docs.rs/clap
 [examples]: https://github.com/udoprog/fanfare/tree/main/examples
+[`log`]: https://docs.rs/log/0.4
+[`tracing`]: https://docs.rs/tracing/0.1
 [manual]: https://udoprog.github.io/fanfare/#/manual/
 [testing::Recorder::answer]: https://docs.rs/fanfare/latest/fanfare/testing/struct.Recorder.html#method.answer

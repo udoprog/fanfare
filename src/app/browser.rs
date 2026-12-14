@@ -36,8 +36,7 @@ pub(super) fn install(presenter: &Arc<Presenter>, filter: Option<Filter>) -> Ins
     Current::set_default(presenter);
 
     if let Some(filter) = filter {
-        // NB: As in `native.rs`.
-        _ = log::install(filter, Arc::downgrade(presenter) as _);
+        log::install(filter, Arc::downgrade(presenter) as _);
     }
 
     Installed

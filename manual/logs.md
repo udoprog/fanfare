@@ -35,6 +35,23 @@ dependencies:
 
 Logging an error doesn't make anything fail. Return one for that.
 
+## Turning it off
+
+Two features of fanfare are behind this, and both are enabled by default:
+
+* `tracing01` takes in what is logged through `tracing` 0.1.
+* `log04` takes in what is logged through `log` 0.4. It enables `tracing01`.
+
+An application which has no use for logs can leave them out, along with the crates they
+need:
+
+```sh
+cargo add fanfare --no-default-features
+```
+
+Add `--features tracing01` for `tracing` alone. Without either, `RUST_LOG` has no
+effect, and `--debug` and `--trace` are the same as `--verbose`.
+
 ## Which task it is from
 
 An event doesn't say which task or step it is from, only which `tracing` span it

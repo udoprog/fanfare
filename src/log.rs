@@ -6,19 +6,18 @@ use std::ptr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, ThreadId};
 
-use because::Context as _;
-use tracing_core::dispatcher::{self, Dispatch};
+use tracing_core::dispatcher::{self, DefaultGuard, Dispatch};
 use tracing_core::field::Visit;
 use tracing_core::span::{Attributes, Id, Record};
 use tracing_core::subscriber::NoSubscriber;
-use tracing_core::{Event, LevelFilter, Subscriber};
+use tracing_core::{Event, LevelFilter, Metadata, Subscriber};
+#[cfg(feature = "log04")]
 use tracing_log::{AsLog, LogTracer, NormalizeEvent};
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use tracing_subscriber::registry::{LookupSpan, Registry};
 
 use crate::describe::text;
-use crate::error::{Error, Message};
 use crate::model::{Change, Current, Field, Level, LogEvent, NodeId, Sink, Span};
 
 /// The target of the spans which say what a scope is about.
@@ -263,13 +262,11 @@ where
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         self.handle(|sink| {
-            // Events which come from `log` all have the same metadata, and what
-            // they are really about in fields.
-            let normalized = event.normalized_metadata();
-            let metadata = normalized.as_ref().unwrap_or_else(|| event.metadata());
+            let forwarded = forwarded(event);
+            let metadata = forwarded.as_ref().unwrap_or_else(|| event.metadata());
 
             let mut visitor = FieldVisitor {
-                from_log: normalized.is_some(),
+                from_log: forwarded.is_some(),
                 ..FieldVisitor::default()
             };
 
@@ -491,19 +488,41 @@ fn parse_directive(directive: &str) -> Option<(Option<&str>, LevelFilter)> {
     }
 }
 
-/// The dispatcher of the current thread, unless it is the one of the process,
-/// which every thread has anyway.
-pub(crate) fn scoped_dispatch() -> Option<Dispatch> {
-    // NB: `tracing` doesn't tell which of them it is. But asking for it while it
-    // is in use only gives the one of the process for as long as no thread has
-    // one of its own, and otherwise one which does nothing.
-    dispatcher::get_default(|dispatch| {
-        if is_none(dispatch) || !dispatcher::get_default(is_none) {
-            return None;
-        }
+/// Where the current thread logs to, if that isn't the same for the process.
+#[derive(Default)]
+pub(crate) struct Logs(Option<Dispatch>);
 
-        Some(dispatch.clone())
-    })
+/// Leaves what was entered once dropped.
+pub(crate) type Entered = Option<DefaultGuard>;
+
+impl Logs {
+    /// Log to `sink`, for as long as something else keeps it.
+    pub(crate) fn new(filter: Filter, sink: Weak<dyn Sink>) -> Self {
+        let layer = LogLayer::new();
+        layer.connect(sink);
+        // NB: Other threads can let more through.
+        forward_log(LevelFilter::TRACE);
+        Self(Some(filter.into_dispatch(layer).0))
+    }
+
+    /// Those of the current thread. There are none if it only has the dispatcher
+    /// of the process, which every thread has anyway.
+    pub(crate) fn current() -> Self {
+        // NB: `tracing` doesn't tell which of them it is. But asking for it while
+        // it is in use only gives the one of the process for as long as no thread
+        // has one of its own, and otherwise one which does nothing.
+        Self(dispatcher::get_default(|dispatch| {
+            if is_none(dispatch) || !dispatcher::get_default(is_none) {
+                return None;
+            }
+
+            Some(dispatch.clone())
+        }))
+    }
+
+    pub(crate) fn enter(&self) -> Entered {
+        self.0.as_ref().map(dispatcher::set_default)
+    }
 }
 
 fn is_none(dispatch: &Dispatch) -> bool {
@@ -512,30 +531,42 @@ fn is_none(dispatch: &Dispatch) -> bool {
 
 /// Have `log` forward to the `tracing` subscriber of each thread, unless the
 /// process has a logger already.
-pub(crate) fn forward_log() {
-    _ = LogTracer::builder()
-        .with_max_level(LevelFilter::TRACE.as_log())
-        .init();
+#[cfg(feature = "log04")]
+fn forward_log(level: LevelFilter) {
+    _ = LogTracer::builder().with_max_level(level.as_log()).init();
 }
 
-/// Take in what is logged through `tracing` and `log` in the whole process, for
-/// as long as something else keeps `sink`.
+#[cfg(not(feature = "log04"))]
+fn forward_log(_: LevelFilter) {}
+
+/// What an event which was forwarded from `log` is really about. Those all have
+/// the same metadata, and this in fields.
+#[cfg(feature = "log04")]
+fn forwarded<'a>(event: &'a Event<'a>) -> Option<Metadata<'a>> {
+    event.normalized_metadata()
+}
+
+#[cfg(not(feature = "log04"))]
+fn forwarded<'a>(_: &'a Event<'a>) -> Option<Metadata<'a>> {
+    None
+}
+
+/// Take in what is logged in the whole process, for as long as something else
+/// keeps `sink`.
 ///
-/// # Errors
-///
-/// Errors if the process has a subscriber or a logger already.
-pub(crate) fn install(filter: Filter, sink: Weak<dyn Sink>) -> Result<(), Error> {
+/// A subscriber or a logger which the process has already is left alone.
+pub(crate) fn install(filter: Filter, sink: Weak<dyn Sink>) {
     let layer = LogLayer::new();
     layer.connect(sink);
 
     let (dispatch, invalid) = filter.into_dispatch(layer.clone());
-    dispatcher::set_global_default(dispatch).context(Message::InstallSubscriber)?;
+
+    if dispatcher::set_global_default(dispatch).is_err() {
+        return;
+    }
 
     // NB: The level is only known once the subscriber is in place.
-    LogTracer::builder()
-        .with_max_level(LevelFilter::current().as_log())
-        .init()
-        .context(Message::InstallLogger)?;
+    forward_log(LevelFilter::current());
 
     for directive in invalid {
         let event = LogEvent {
@@ -548,8 +579,6 @@ pub(crate) fn install(filter: Filter, sink: Weak<dyn Sink>) -> Result<(), Error>
 
         layer.handle(|sink| sink.send(Change::Log { node: None, event }));
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -558,6 +587,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
+    #[cfg(feature = "log04")]
     use log::Log;
     use tracing::subscriber::with_default;
     use tracing::{Dispatch, debug, error, info, info_span, trace, warn};
@@ -630,6 +660,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "log04")]
     fn log_record(target: &str, level: log::Level, message: &str) {
         LogTracer::new().log(
             &log::Record::builder()
@@ -871,6 +902,7 @@ mod tests {
         assert_eq!(messages(&sink), [(None, String::from("shown"))]);
     }
 
+    #[cfg(feature = "log04")]
     #[test]
     fn log_events_are_taken_in() {
         let filter = Filter::new(["app"], Level::Info, None);

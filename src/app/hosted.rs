@@ -4,12 +4,10 @@
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use tracing_core::Dispatch;
-
 use super::Outside;
 use super::presenter::Presenter;
 use crate::host::Host;
-use crate::log::{self, Filter, LogLayer};
+use crate::log::{Filter, Logs};
 use crate::settings::Terminals;
 use crate::terminal::Size;
 
@@ -50,13 +48,8 @@ pub(super) fn install(
     host: &Arc<dyn Host>,
     presenter: &Arc<Presenter>,
     filter: Option<Filter>,
-) -> Option<Dispatch> {
-    let dispatch = filter.map(|filter| {
-        let layer = LogLayer::new();
-        layer.connect(Arc::downgrade(presenter) as _);
-        log::forward_log();
-        filter.into_dispatch(layer).0
-    });
+) -> Logs {
+    let logs = filter.map(|filter| Logs::new(filter, Arc::downgrade(presenter) as _));
 
     // NB: The presenter has the host, which is free to keep this.
     let weak = Arc::downgrade(presenter);
@@ -68,7 +61,7 @@ pub(super) fn install(
     };
 
     host.start(presenter.is_live(), Box::new(redraw));
-    dispatch
+    logs.unwrap_or_default()
 }
 
 struct Writer(Arc<dyn Host>);

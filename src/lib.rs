@@ -185,6 +185,16 @@
 //!
 //! ## Features
 //!
+//! These are enabled by default:
+//!
+//! * `tracing01`: takes in what is logged through [`tracing`] 0.1.
+//! * `log04`: takes in what is logged through [`log`] 0.4. Enables `tracing01`.
+//!
+//! Leave them out with `default-features = false`. No logs are taken in then, the
+//! crates they need aren't built, and everything else works the same.
+//!
+//! These are not:
+//!
 //! * `anyhow`: lets [`Errors`] find the context of an [`anyhow::Error`][anyhow].
 //!   Enable it if you give errors of your own to its `context`, or their hints and
 //!   exit codes are missed.
@@ -207,6 +217,8 @@
 //! [anyhow]: https://docs.rs/anyhow/latest/anyhow/struct.Error.html
 //! [clap]: https://docs.rs/clap
 //! [examples]: https://github.com/udoprog/fanfare/tree/main/examples
+//! [`log`]: https://docs.rs/log/0.4
+//! [`tracing`]: https://docs.rs/tracing/0.1
 //! [manual]: https://udoprog.github.io/fanfare/#/manual/
 
 mod app;
@@ -216,6 +228,10 @@ mod error;
 #[doc(hidden)]
 pub mod host;
 mod line;
+#[cfg(feature = "tracing01")]
+mod log;
+#[cfg(not(feature = "tracing01"))]
+#[path = "log/off.rs"]
 mod log;
 mod model;
 mod output;
@@ -235,6 +251,7 @@ pub use self::describe::{
 };
 pub use self::diagnostic::{Diagnostic, Severity};
 pub use self::error::Error;
+#[cfg(feature = "tracing01")]
 pub use self::log::LogLayer;
 pub use self::output::{Cell, Diff, List, Printable, Table};
 pub use self::parallel::{Interrupt, Outcome, Outcomes, Parallel};
@@ -244,7 +261,7 @@ pub use self::settings::{Accent, ColorChoice, Flags};
 pub use self::watch::Watch;
 
 /// Runs the examples in the manual.
-#[cfg(all(doctest, feature = "anyhow", feature = "clap"))]
+#[cfg(all(doctest, feature = "anyhow", feature = "clap", feature = "log04"))]
 mod manual {
     #[doc = include_str!("../manual/README.md")]
     mod readme {}

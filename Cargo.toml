@@ -32,15 +32,18 @@ clap = { version = "4.6.10", default-features = false, features = ["std", "deriv
 futures-channel = { version = "0.3.34", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 similar = { version = "3.3.0", default-features = false }
-tracing = { version = "0.1.44", default-features = false }
-tracing-core = "0.1.37"
-tracing-log = { version = "0.2.0", default-features = false, features = ["std", "log-tracer"] }
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "registry"] }
+tracing = { version = "0.1.44", default-features = false, optional = true }
+tracing-core = { version = "0.1.37", optional = true }
+tracing-log = { version = "0.2.0", default-features = false, features = ["std", "log-tracer"], optional = true }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "registry"], optional = true }
 unicode-width = "0.2.3"
 
 [features]
+default = ["log04", "tracing01"]
 anyhow = ["dep:anyhow"]
 clap = ["dep:clap"]
+log04 = ["tracing01", "dep:tracing-log"]
+tracing01 = ["dep:tracing", "dep:tracing-core", "dep:tracing-subscriber"]
 
 [dev-dependencies]
 anyhow = "1.0.105"
@@ -66,7 +69,7 @@ required-features = ["clap"]
 [[example]]
 name = "casts"
 path = "tests/casts/make.rs"
-required-features = ["clap"]
+required-features = ["clap", "log04"]
 
 [[example]]
 name = "check"
@@ -86,7 +89,7 @@ required-features = ["clap"]
 
 [[example]]
 name = "logs"
-required-features = ["clap"]
+required-features = ["clap", "log04"]
 
 [[example]]
 name = "results"
@@ -99,7 +102,19 @@ required-features = ["clap"]
 [[test]]
 name = "casts"
 path = "tests/casts/main.rs"
-required-features = ["clap"]
+required-features = ["clap", "log04"]
+
+[[test]]
+name = "global_subscriber"
+required-features = ["tracing01"]
+
+[[test]]
+name = "logged_elsewhere_first"
+required-features = ["tracing01"]
+
+[[test]]
+name = "logging_while_logging"
+required-features = ["tracing01"]
 
 [package.metadata.docs.rs]
 all-features = true

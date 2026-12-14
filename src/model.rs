@@ -213,6 +213,7 @@ pub(crate) enum Change {
         node: Option<NodeId>,
         feedback: Feedback,
     },
+    #[cfg_attr(not(feature = "tracing01"), allow(dead_code))]
     Log {
         /// The task or step it happened in, or `None` outside of one.
         node: Option<NodeId>,
@@ -314,6 +315,30 @@ pub(crate) struct LogEvent {
     pub(crate) spans: Vec<Span>,
 }
 
+impl fmt::Display for LogEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}:", self.level, self.target)?;
+
+        if !self.message.is_empty() {
+            write!(f, " {}", self.message)?;
+        }
+
+        for field in &self.fields {
+            write!(f, " {}={}", field.name, field.value)?;
+        }
+
+        for span in self.spans.iter().rev() {
+            write!(f, " in {}", span.name)?;
+
+            for field in &span.fields {
+                write!(f, " {}={}", field.name, field.value)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
 /// How important a log event is, the least important first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Level {
@@ -321,7 +346,20 @@ pub(crate) enum Level {
     Debug,
     Info,
     Warn,
+    #[cfg_attr(not(feature = "tracing01"), allow(dead_code))]
     Error,
+}
+
+impl fmt::Display for Level {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Trace => "TRACE",
+            Self::Debug => "DEBUG",
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -444,6 +482,7 @@ impl Current {
         }
     }
 
+    #[cfg(feature = "tracing01")]
     pub(crate) fn sink(&self) -> &Arc<dyn Sink> {
         &self.sink
     }

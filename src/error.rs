@@ -2,9 +2,6 @@
 
 use std::io;
 
-use tracing_core::dispatcher::SetGlobalDefaultError;
-use tracing_log::log_tracer::SetLoggerError;
-
 /// An error raised by fanfare, such as by [`Outcomes::into_result`] when some of
 /// the tasks failed.
 ///
@@ -64,10 +61,6 @@ impl Error {
 
 #[derive(because::Message)]
 pub(crate) enum Message {
-    #[message("Installing the tracing subscriber")]
-    InstallSubscriber,
-    #[message("Installing the logger of the log crate")]
-    InstallLogger,
     #[message("Writing to stdout")]
     WritingStdout,
     #[cfg(not(target_family = "wasm"))]
@@ -93,8 +86,6 @@ pub(crate) enum Message {
 #[derive(Debug, because::Source)]
 enum Source {
     Error(Error),
-    SetSubscriber(SetGlobalDefaultError),
-    SetLogger(SetLoggerError),
     Io(io::Error),
     #[cfg(not(target_family = "wasm"))]
     CtrlC(ctrlc::Error),

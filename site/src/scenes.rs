@@ -15,6 +15,8 @@ use sockel::{Cast, CastPlayer, Stack, use_breakpoint};
 
 use crate::class;
 use crate::code::Rust;
+use crate::live::Live;
+use crate::ship;
 
 /// A run of an example, recorded for a wide and for a narrow window.
 #[derive(Clone, Copy, PartialEq)]
@@ -223,8 +225,16 @@ fn Words(props: &WordsProps) -> Html {
     }
 }
 
+fn without_imports(code: &'static str) -> &'static str {
+    code.find("\npub ")
+        .and_then(|at| code.get(at..))
+        .unwrap_or(code)
+        .trim()
+}
+
 #[function_component]
 pub fn Scenes() -> Html {
+    let is_wide = use_breakpoint("phone");
     let lean = classes!(class::SPLIT, class::LEAN);
 
     html! {
@@ -269,7 +279,7 @@ pub fn Scenes() -> Html {
                 <Rust code={SERVE_CODE} />
             </div>
 
-            <div class={lean}>
+            <div class={lean.clone()}>
                 <Stack>
                     <Words title="Results which can be used">
                         { "Progress goes away once it has served its purpose, and what the command \
@@ -279,6 +289,18 @@ pub fn Scenes() -> Html {
                     <Player recording={DIFF} />
                 </Stack>
                 <Rust code={DIFF_CODE} />
+            </div>
+
+            <div class={lean}>
+                <Stack>
+                    <Words title="Run it yourself">
+                        { "This one is no recording. It is an application built with fanfare, which \
+                           runs on this page. Pick its flags, and interrupt it at any time to see \
+                           what it makes of that." }
+                    </Words>
+                    <Live columns={if is_wide { 80 } else { 44 }} />
+                </Stack>
+                <Rust code={without_imports(ship::CODE)} />
             </div>
         </div>
     }

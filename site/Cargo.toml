@@ -6,12 +6,21 @@ edition = "2024"
 publish = false
 
 [dependencies]
-sockel = { version = "0.24.3", default-features = false, features = ["button", "layout", "tabs", "head", "code-snippet", "card-grid", "manual", "cast-player"] }
+because = "0.2.1"
+fanfare = { path = ".." }
+futures-util = "0.3.34"
+gloo-timers = { version = "0.4.1", features = ["futures"] }
+sockel = { version = "0.24.3", default-features = false, features = ["button", "layout", "tabs", "head", "code-snippet", "card-grid", "checkbox", "manual", "cast-player", "terminal"] }
 trug-manual = { version = "0.4.0", default-features = false, features = ["sockel-core024"] }
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
-web-sys = { version = "0.3.107", features = ["Clipboard", "Document", "Element", "IntersectionObserver", "IntersectionObserverEntry", "IntersectionObserverInit", "Location", "Navigator", "Window"] }
+web-sys = { version = "0.3.107", features = ["Clipboard", "Document", "Element", "IntersectionObserver", "IntersectionObserverEntry", "IntersectionObserverInit", "Location", "Navigator", "Performance", "Window"] }
 yew = { version = "0.23.0", features = ["csr"] }
 
 [build-dependencies]
 trug-include = "0.2.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1

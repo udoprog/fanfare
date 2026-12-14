@@ -1,5 +1,5 @@
 //! Lets an application run in something other than a process with a terminal,
-//! such as a simulation which records what it shows.
+//! such as a page in a browser, or a simulation which records what it shows.
 //!
 //! This is not a part of the API. It is public for the tools of fanfare itself,
 //! and any release can change it.

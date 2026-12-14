@@ -16,6 +16,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::describe::{Group, Task, text};
 use crate::error::{Error, Message};
+use crate::host;
 use crate::model::Current;
 use crate::report::AnyError;
 
@@ -227,6 +228,10 @@ impl Parallel {
                 .collect::<Vec<_>>();
 
             let mut ended = work();
+
+            if let Some(host) = host::current() {
+                host.join();
+            }
 
             for thread in threads {
                 ended.extend(thread.join().unwrap_or_else(|panic| resume_unwind(panic)));
@@ -860,6 +865,14 @@ impl Interrupt {
     /// assert_eq!(poll(|| answers.next()?), Some(42));
     /// ```
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        if let Some(host) = host::current() {
+            if !self.is_set() {
+                host.wait(timeout);
+            }
+
+            return self.is_set();
+        }
+
         // NB: There is no clock in a browser, and asking for the time panics.
         if !cfg!(all(target_family = "wasm", target_os = "unknown")) {
             let signal = Arc::new(Signal::default());

@@ -9,22 +9,23 @@
 
 use std::io;
 use std::process::ExitCode;
-use std::thread;
 use std::time::Duration;
 
 use clap::Parser;
-use fanfare::{App, Flags};
+use fanfare::{App, Flags, Interrupt};
 
 /// Deploy a service, and log what happens.
 #[derive(Parser)]
-struct Args {
+pub struct Args {
     #[command(flatten)]
     flags: Flags,
 }
 
 fn main() -> ExitCode {
-    let args = Args::parse();
+    run(Args::parse())
+}
 
+pub fn run(args: Args) -> ExitCode {
     // This crate isn't called `ship`, so it has to be named.
     let app = App::new("ship").crates([env!("CARGO_CRATE_NAME")]);
 
@@ -87,5 +88,5 @@ mod pool {
 
 /// Stands in for the actual work.
 fn wait(millis: u64) {
-    thread::sleep(Duration::from_millis(millis));
+    Interrupt::current().wait_timeout(Duration::from_millis(millis));
 }

@@ -212,6 +212,8 @@ mod app;
 mod describe;
 mod diagnostic;
 mod error;
+#[doc(hidden)]
+pub mod host;
 mod line;
 mod log;
 mod model;

@@ -15,7 +15,7 @@ use fanfare::{App, Flags, Interrupt};
 
 /// Deploy a service.
 #[derive(Parser)]
-struct Args {
+pub struct Args {
     /// The service to deploy.
     #[arg(default_value = "web")]
     service: String,
@@ -36,8 +36,10 @@ const ASSETS: [&str; 5] = [
 ];
 
 fn main() -> ExitCode {
-    let args = Args::parse();
+    run(Args::parse())
+}
 
+pub fn run(args: Args) -> ExitCode {
     App::new("ship")
         .flags(args.flags)
         .run(|| fanfare::step(format!("deploy {}", args.service), deploy))

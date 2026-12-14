@@ -4,8 +4,10 @@
 //! passed in as [`Outside`]. Only `native.rs` gets at the real ones, and at what
 //! there is once for the whole process: the default sink, the subscriber, the
 //! panic hook, Ctrl-C, and the thread which redraws. `browser.rs` stands in for
-//! it where there is none of that.
+//! it where there is none of that, and `hosted.rs` where an application is run in
+//! something else.
 
+mod hosted;
 #[cfg(target_family = "wasm")]
 #[path = "app/browser.rs"]
 mod native;
@@ -28,10 +30,12 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures_util::FutureExt;
+use tracing_core::dispatcher::{self, DefaultGuard, Dispatch};
 
 use self::presenter::Presenter;
 use crate::describe::inherit_async;
 use crate::error::Error;
+use crate::host::{self, Host};
 use crate::log::Filter;
 use crate::model::{Current, Entered, Level};
 use crate::prompt::Keyboard;
@@ -308,6 +312,8 @@ struct Outside {
     stdout: Box<dyn Write + Send>,
     /// What the user answers with, or `None` if nobody can be asked.
     keyboard: Option<Box<dyn Keyboard>>,
+    /// What this comes from, unless it is this process.
+    host: Option<Arc<dyn Host>>,
 }
 
 type EnvFn = dyn Fn(&str) -> Option<OsString>;
@@ -316,13 +322,21 @@ type SizeFn = dyn Fn() -> Option<Size> + Send + Sync;
 /// A run which is set up. It is over once this is dropped.
 struct Run {
     presenter: Arc<Presenter>,
+    /// Where logs go, unless that is the same for the whole process.
+    dispatch: Option<Dispatch>,
     /// Stops what was started for the run when dropped.
     _installed: Option<native::Installed>,
 }
 
 impl Run {
-    /// Set up a run in this process.
+    /// Set up a run in this process, or in what stands in for it.
     fn install(app: App) -> Self {
+        if let Some(host) = host::for_run() {
+            let (mut run, filter) = Self::new(app, hosted::outside(&host));
+            run.dispatch = Some(hosted::install(&host, &run.presenter, filter));
+            return run;
+        }
+
         let (mut run, filter) = Self::new(app, native::outside());
         run._installed = Some(native::install(&run.presenter, filter));
         run
@@ -347,14 +361,18 @@ impl Run {
 
         let run = Self {
             presenter: Arc::new(Presenter::new(app, &settings, outside)),
+            dispatch: None,
             _installed: None,
         };
 
         (run, filter)
     }
 
-    fn enter(&self) -> Entered {
-        Current::new(self.presenter.clone(), None).enter()
+    fn enter(&self) -> (Entered, Option<DefaultGuard>) {
+        (
+            Current::new(self.presenter.clone(), None).enter(),
+            self.dispatch.as_ref().map(dispatcher::set_default),
+        )
     }
 
     fn run<T, E, M>(self, body: impl FnOnce() -> Result<T, E>) -> ExitCode

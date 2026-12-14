@@ -12,6 +12,7 @@ use std::time::Duration;
 use tracing_core::dispatcher::{self, DefaultGuard, Dispatch};
 
 use crate::error::Error;
+use crate::host::Thread;
 use crate::log::scoped_dispatch;
 use crate::model::{
     self, Change, Current, Entered, Feedback, GroupId, NodeId, Outcome, Progress, Unit,
@@ -370,8 +371,12 @@ pub fn output(output: impl AsRef<[u8]>) {
 /// ```
 pub fn inherit<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
     let surroundings = Surroundings::get();
+    let thread = Thread::spawn();
 
     move || {
+        // Dropped after everything else.
+        let thread = thread;
+        thread.enter();
         let _entered = surroundings.enter();
         f()
     }

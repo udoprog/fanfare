@@ -7,15 +7,14 @@
 
 use std::io;
 use std::process::ExitCode;
-use std::thread;
 use std::time::Duration;
 
 use clap::Parser;
-use fanfare::{App, Diagnostic, Flags, Severity};
+use fanfare::{App, Diagnostic, Flags, Interrupt, Severity};
 
 /// Check the manifest of every service.
 #[derive(Parser)]
-struct Args {
+pub struct Args {
     /// Treat warnings as errors.
     #[arg(long)]
     strict: bool,
@@ -43,8 +42,10 @@ const MANIFESTS: [(&str, &str); 4] = [
 ];
 
 fn main() -> ExitCode {
-    let args = Args::parse();
+    run(Args::parse())
+}
 
+pub fn run(args: Args) -> ExitCode {
     App::new("ship")
         .flags(args.flags)
         .run(|| fanfare::step("check", || check_all(args.strict)))
@@ -99,5 +100,5 @@ fn check(line: &str, strict: bool) -> Option<Diagnostic> {
 
 /// Stands in for the actual work.
 fn wait(millis: u64) {
-    thread::sleep(Duration::from_millis(millis));
+    Interrupt::current().wait_timeout(Duration::from_millis(millis));
 }

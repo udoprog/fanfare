@@ -1,0 +1,44 @@
+//! Whether the casts on the site are what the example applications show.
+
+mod cast;
+mod simulation;
+
+use self::cast::CASTS;
+
+macro_rules! committed {
+    ($($name:literal),* $(,)?) => {
+        [$(($name, include_str!(concat!("../../site/casts/", $name, ".cast")))),*]
+    };
+}
+
+const COMMITTED: [(&str, &str); CASTS.len()] = committed![
+    "check",
+    "deploy",
+    "deploy_plain",
+    "deploy_all",
+    "deploy_all_narrow",
+    "deploy_all_plain",
+    "download",
+    "logs",
+    "results_diff",
+    "results_table",
+    "serve",
+];
+
+#[test]
+fn are_up_to_date() {
+    let pairs = CASTS.iter().zip(COMMITTED);
+
+    let outdated = pairs.filter_map(|(cast, (name, committed))| {
+        assert_eq!(cast.name, name, "they are in the same order");
+        (cast.make() != committed).then_some(name)
+    });
+
+    let outdated = outdated.collect::<Vec<_>>();
+
+    assert!(
+        outdated.is_empty(),
+        "out of date: {}\n\nMake them again with:\n    cargo run --all-features --example casts",
+        outdated.join(", "),
+    );
+}

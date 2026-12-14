@@ -42,6 +42,7 @@ pub(super) fn outside() -> Outside {
         stderr: Box::new(io::stderr()),
         stdout: Box::new(io::stdout()),
         keyboard: prompt::keyboard(),
+        host: None,
     }
 }
 

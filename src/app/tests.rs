@@ -176,6 +176,7 @@ impl Fake {
             stderr: Box::new(self.stderr.clone()),
             stdout: Box::new(self.stdout.clone()),
             keyboard: (self.user.clone()).map(|user| Box::new(Typed(user)) as Box<dyn Keyboard>),
+            host: None,
         }
     }
 

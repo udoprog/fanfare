@@ -14,7 +14,7 @@ use tokio::time::sleep;
 
 /// Download the images of every service.
 #[derive(Parser)]
-struct Args {
+pub struct Args {
     #[command(flatten)]
     flags: Flags,
 }
@@ -37,7 +37,10 @@ const IMAGES: [Image; 6] = [
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let args = Args::parse();
+    run(Args::parse()).await
+}
+
+pub async fn run(args: Args) -> ExitCode {
     App::new("ship").flags(args.flags).run_async(pull()).await
 }
 

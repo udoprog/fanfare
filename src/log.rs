@@ -360,6 +360,14 @@ fn is_none(dispatch: &Dispatch) -> bool {
     dispatch.is::<NoSubscriber>()
 }
 
+/// Have `log` forward to the `tracing` subscriber of each thread, unless the
+/// process has a logger already.
+pub(crate) fn forward_log() {
+    _ = LogTracer::builder()
+        .with_max_level(LevelFilter::TRACE.as_log())
+        .init();
+}
+
 /// Take in what is logged through `tracing` and `log` in the whole process.
 ///
 /// The default sink should be set before this, since it warns about directives

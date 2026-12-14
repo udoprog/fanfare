@@ -31,6 +31,7 @@ use std::time::Duration;
 use crate::app;
 use crate::diagnostic::Diagnostic;
 use crate::error::Error;
+use crate::host::Host;
 use crate::output::Printed;
 use crate::parallel::Interrupt;
 use crate::prompt::{Asking, Question, Stage};
@@ -83,6 +84,11 @@ pub(crate) trait Sink: Send + Sync {
 
     /// What is set once the user wants the run to stop, if there is a way to.
     fn interrupt(&self) -> Option<&Interrupt> {
+        None
+    }
+
+    /// What the application runs in, if that isn't a process of its own.
+    fn host(&self) -> Option<&Arc<dyn Host>> {
         None
     }
 
@@ -427,6 +433,10 @@ impl Current {
 
     pub(crate) fn interrupt(&self) -> Option<&Interrupt> {
         self.interrupt.as_ref().or_else(|| self.sink.interrupt())
+    }
+
+    pub(crate) fn host(&self) -> Option<&Arc<dyn Host>> {
+        self.sink.host()
     }
 
     /// Whether a step of the current task or step failed with this already.

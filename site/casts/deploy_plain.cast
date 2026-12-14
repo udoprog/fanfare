@@ -1,0 +1,8 @@
+{"version": 2, "width": 80, "height": 24}
+[0.000, "o", "\u001b[?25l"]
+[0.400, "o", "✓   0.4s reading manifests · 3 changed\r\n"]
+[3.200, "o", "✓   2.8s building › compiling · 8 crates\r\n"]
+[3.800, "o", "✓   0.6s building › packing · 48.2 MB\r\n✓   3.4s building\r\n"]
+[5.300, "o", "✓   1.5s uploading › assets · 5 files\r\n"]
+[6.240, "o", "✓   2.4s uploading › image · 48.2 MB\r\n✓   2.4s uploading\r\n○        migrating · skipped: the schema is up to date\r\n"]
+[7.440, "o", "!   warn one replica was slow to start\r\nHint: run `ship logs web` to see why\r\n✓   1.2s switching traffic · revision 42\r\n✓   7.4s ship deploy web · https://web.example.com\r\n"]

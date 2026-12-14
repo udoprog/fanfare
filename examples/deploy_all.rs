@@ -14,7 +14,7 @@ use fanfare::{App, Errors, Flags, Interrupt, Parallel};
 
 /// Deploy every service.
 #[derive(Parser)]
-struct Args {
+pub struct Args {
     /// How many services to deploy at once.
     #[arg(long, default_value_t = 4)]
     at_once: usize,
@@ -80,8 +80,10 @@ enum Source {
 }
 
 fn main() -> ExitCode {
-    let args = Args::parse();
+    run(Args::parse())
+}
 
+pub fn run(args: Args) -> ExitCode {
     let errors = Errors::new().on(|error: &Error, report| {
         if let Message::Compiling { name } = &error.message {
             report.hint(format!("run `ship build {name}` to build it on its own"));

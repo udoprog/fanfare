@@ -9,15 +9,14 @@
 
 use std::io;
 use std::process::ExitCode;
-use std::thread;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use fanfare::{App, Cell, Diff, Flags, List, Table};
+use fanfare::{App, Cell, Diff, Flags, Interrupt, List, Table};
 
 /// Look at what is deployed.
 #[derive(Parser)]
-struct Args {
+pub struct Args {
     #[command(subcommand)]
     command: Command,
     #[command(flatten)]
@@ -54,12 +53,16 @@ const WEB: &str = "image = \"web\"\nport = 8080\nreplicas = 2\ntimeout = \"30s\"
 const CACHE: &str = "image = \"cache\"\nreplicas = 1\n";
 
 fn main() -> ExitCode {
-    let args = Args::parse();
-
-    App::new("ship").flags(args.flags).run(|| run(args.command))
+    run(Args::parse())
 }
 
-fn run(command: Command) -> io::Result<()> {
+pub fn run(args: Args) -> ExitCode {
+    App::new("ship")
+        .flags(args.flags)
+        .run(|| show(args.command))
+}
+
+fn show(command: Command) -> io::Result<()> {
     fanfare::step("asking the cluster", ask)?;
 
     match command {
@@ -114,5 +117,5 @@ fn diff() {
 
 /// Stands in for the actual work.
 fn wait(millis: u64) {
-    thread::sleep(Duration::from_millis(millis));
+    Interrupt::current().wait_timeout(Duration::from_millis(millis));
 }

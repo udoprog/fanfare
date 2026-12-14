@@ -12,7 +12,7 @@ repository = "https://github.com/udoprog/fanfare"
 license = "MIT OR Apache-2.0"
 keywords = ["cli", "progress", "terminal", "tracing"]
 categories = ["command-line-interface"]
-include = ["/LICENSE-*", "/README.md", "/src", "/tests", "/examples"]
+include = ["/LICENSE-*", "/README.md", "/src", "/tests/*.rs", "/examples"]
 
 [lints.clippy]
 unwrap_used = "deny"
@@ -45,7 +45,7 @@ clap = ["dep:clap"]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 log = "0.4.35"
-tokio = { version = "1.54.2", features = ["rt", "macros", "time"] }
+tokio = { version = "1.54.2", features = ["rt", "macros", "time", "test-util"] }
 tracing = "0.1.44"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
@@ -60,6 +60,11 @@ winapi-util = "0.1.11"
 
 [[example]]
 name = "ask"
+required-features = ["clap"]
+
+[[example]]
+name = "casts"
+path = "tests/casts/make.rs"
 required-features = ["clap"]
 
 [[example]]
@@ -88,6 +93,11 @@ required-features = ["clap"]
 
 [[example]]
 name = "serve"
+required-features = ["clap"]
+
+[[test]]
+name = "casts"
+path = "tests/casts/main.rs"
 required-features = ["clap"]
 
 [package.metadata.docs.rs]

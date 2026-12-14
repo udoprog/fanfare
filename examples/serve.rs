@@ -15,7 +15,7 @@ use fanfare::{App, Flags, Interrupt, Watch};
 
 /// Serve a site of documentation, and build it again when it changes.
 #[derive(Parser)]
-struct Args {
+pub struct Args {
     /// The port to serve it on.
     #[arg(long, default_value_t = 8080)]
     port: u16,
@@ -33,8 +33,10 @@ const CHANGES: [(u64, &str, usize, &str); 4] = [
 ];
 
 fn main() -> ExitCode {
-    let args = Args::parse();
+    run(Args::parse())
+}
 
+pub fn run(args: Args) -> ExitCode {
     App::new("quill")
         .flags(args.flags)
         .run(|| Watch::start("serve").run(|watch| serve(watch, args.port)))

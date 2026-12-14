@@ -2,11 +2,12 @@
 //! together.
 
 use std::mem;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use super::{App, Outside, SizeFn};
 use crate::error::Error;
+use crate::host::Host;
 use crate::model::{Change, Failure, Feedback, NodeId, Outcome, Sink};
 use crate::output::Printed;
 use crate::parallel::Interrupt;
@@ -30,6 +31,7 @@ pub(super) struct Presenter {
     is_live: bool,
     errors: Errors,
     interrupt: Interrupt,
+    host: Option<Arc<dyn Host>>,
     state: Mutex<State>,
 }
 
@@ -63,6 +65,7 @@ impl Presenter {
             is_live: settings.live,
             errors: app.errors,
             interrupt: Interrupt::new(),
+            host: outside.host,
             state: Mutex::new(State {
                 renderer,
                 printed: Vec::new(),
@@ -227,6 +230,10 @@ impl Sink for Presenter {
 
     fn interrupt(&self) -> Option<&Interrupt> {
         Some(&self.interrupt)
+    }
+
+    fn host(&self) -> Option<&Arc<dyn Host>> {
+        self.host.as_ref()
     }
 
     fn is_told(&self, node: NodeId, failure: &Failure) -> bool {

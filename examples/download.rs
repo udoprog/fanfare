@@ -41,7 +41,11 @@ async fn main() -> ExitCode {
 }
 
 pub async fn run(args: Args) -> ExitCode {
-    App::new("ship").flags(args.flags).run_async(pull()).await
+    App::builder("ship")
+        .flags(args.flags)
+        .start()
+        .run_async(|_| pull())
+        .await
 }
 
 async fn pull() -> Result<(), fanfare::Error> {

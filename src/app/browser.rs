@@ -33,7 +33,7 @@ pub(super) fn outside() -> Outside {
 pub(super) struct Installed;
 
 pub(super) fn install(presenter: &Arc<Presenter>, filter: Filter) -> Installed {
-    Current::set_default(presenter.clone());
+    Current::set_default(presenter);
     // NB: As in `native.rs`.
     _ = log::install(filter);
     Installed

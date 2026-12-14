@@ -916,25 +916,19 @@ impl Interrupt {
     }
 }
 
-/// Set `interrupt` at the first Ctrl-C, and end the program at the next.
-///
-/// Before it ends `end` is called on a thread of its own, to put the terminal in
-/// order and give the exit code.
+/// Call `pressed` at each Ctrl-C, on a thread of its own, and end the program if
+/// it gives an exit code.
 ///
 /// Nothing is done where SIGINT is ignored, as in a background job of a script,
 /// or where the application handles it already.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn on_ctrl_c(
-    interrupt: &Interrupt,
-    end: impl FnOnce() -> i32 + Send + 'static,
+    mut pressed: impl FnMut() -> Option<i32> + Send + 'static,
 ) -> Result<(), Error> {
     use because::Context;
 
-    let interrupt = interrupt.clone();
-    let mut end = Some(end);
-
     let handler = move || {
-        if let Some(code) = pressed(&interrupt, &mut end) {
+        if let Some(code) = pressed() {
             std::process::exit(code);
         }
     };
@@ -943,17 +937,6 @@ pub(crate) fn on_ctrl_c(
         Err(ctrlc::Error::MultipleHandlers) => Ok(()),
         result => result.context(Message::HandleCtrlC),
     }
-}
-
-/// Returns the exit code if the program is to end.
-#[cfg(not(target_family = "wasm"))]
-fn pressed(interrupt: &Interrupt, end: &mut Option<impl FnOnce() -> i32>) -> Option<i32> {
-    if !interrupt.is_set() {
-        interrupt.set();
-        return None;
-    }
-
-    Some(end.take()?())
 }
 
 #[cfg(test)]
@@ -1654,16 +1637,5 @@ mod tests {
 
         assert!(interrupt.wait_timeout(Duration::ZERO));
         assert!(interrupt.wait_timeout(Duration::MAX));
-    }
-
-    #[test]
-    fn the_second_ctrl_c_ends() {
-        let interrupt = Interrupt::new();
-        let mut end = Some(|| 130);
-
-        assert_eq!(pressed(&interrupt, &mut end), None);
-        assert!(interrupt.is_set());
-        assert_eq!(pressed(&interrupt, &mut end), Some(130));
-        assert_eq!(pressed(&interrupt, &mut end), None);
     }
 }

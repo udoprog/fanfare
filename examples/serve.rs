@@ -37,9 +37,10 @@ fn main() -> ExitCode {
 }
 
 pub fn run(args: Args) -> ExitCode {
-    App::new("quill")
+    App::builder("quill")
         .flags(args.flags)
-        .run(|| Watch::start("serve").run(|watch| serve(watch, args.port)))
+        .start()
+        .run(|_| Watch::start("serve").run(|watch| serve(watch, args.port)))
 }
 
 fn serve(watch: &Watch, port: u16) -> Result<()> {

@@ -87,7 +87,7 @@ pub async fn run(flags: Flags, started: impl FnOnce(Interrupt)) -> ExitCode {
         }
     });
 
-    let body = async {
+    let body = async |_| {
         started(Interrupt::current());
 
         Parallel::new("deploy")
@@ -98,9 +98,10 @@ pub async fn run(flags: Flags, started: impl FnOnce(Interrupt)) -> ExitCode {
             .map(drop)
     };
 
-    App::new("ship")
+    App::builder("ship")
         .flags(flags)
         .errors(errors)
+        .start()
         .run_async(body)
         .await
 }

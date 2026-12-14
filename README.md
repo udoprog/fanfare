@@ -58,7 +58,7 @@ fn deploy(service: &str) -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
-    App::new("ship").run(|| {
+    App::builder("ship").start().run(|_| {
         let services = ["api", "docs"];
 
         Parallel::new("deploy")

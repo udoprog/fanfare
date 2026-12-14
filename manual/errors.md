@@ -22,7 +22,7 @@ it. This is one from the `deploy_all` example, where the program which failed al
   to find.
 
 Don't print errors yourself, and don't turn them into warnings. What matters is
-that they reach the body of `App`, which also decides the [exit
+that they reach the `App`, which also decides the [exit
 code](getting-started.md#the-exit-code).
 
 ## Adding context
@@ -66,7 +66,9 @@ fn errors() -> Errors {
 }
 
 fn main() -> ExitCode {
-    App::new("ship").errors(errors()).run(|| {
+    let app = App::builder("ship").errors(errors()).start();
+
+    app.run(|_| {
         fanfare::step("cleaning", || io::Result::Ok(()))
     })
 }

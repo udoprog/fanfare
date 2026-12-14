@@ -46,9 +46,10 @@ fn main() -> ExitCode {
 }
 
 pub fn run(args: Args) -> ExitCode {
-    App::new("ship")
+    App::builder("ship")
         .flags(args.flags)
-        .run(|| fanfare::step("check", || check_all(args.strict)))
+        .start()
+        .run(|_| fanfare::step("check", || check_all(args.strict)))
 }
 
 fn check_all(strict: bool) -> io::Result<ExitCode> {

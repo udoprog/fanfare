@@ -18,7 +18,8 @@ use fanfare::{App, Interrupt};
 const LAYERS: usize = 5;
 
 fn main() -> ExitCode {
-    App::new("ship").run(|| fanfare::step("deploy web", deploy))
+    let app = App::builder("ship").start();
+    app.run(|_| fanfare::step("deploy web", deploy))
 }
 
 fn deploy() -> io::Result<()> {
@@ -62,20 +63,48 @@ printed. The same run is then:
 
 ## What App does
 
-[`App`] takes care of a run from setup to exit code, and goes in `main`. Name it
-after your program, since the name is shown and is also what its [environment
-variables](settings.md) start with.
+[`App`] takes care of a run from setup to exit code, and goes in `main`.
+`App::builder` names it after your program, since the name is shown and is also
+what its [environment variables](settings.md) start with. `start` sets it up, and
+`run` runs the rest of your program and ends it.
 
-* What is described in the body is shown on stderr, together with what is
+* What is described while it runs is shown on stderr, together with what is
   [logged](logs.md). [Results](results.md) go to stdout once everything else is
   over.
-* The error the body returns is shown, unless a task already failed with it. Any
+* The error it ends with is shown, unless a task already failed with it. Any
   type of error will do.
 * However the run ends, a panic included, nothing which was being drawn is left
   on the terminal.
 
-Call it once. Parse arguments before it, so that `--help` and the like don't
+Start it once. Parse arguments before that, so that `--help` and the like don't
 start a run.
+
+`run` is a convenience. You can also keep the `App`, report to it, and end it
+yourself:
+
+```rust
+use std::io;
+use std::process::ExitCode;
+
+use fanfare::{App, Scope};
+
+fn main() -> ExitCode {
+    let app = App::builder("ship").start();
+    let result = deploy(&app);
+    app.end(result)
+}
+
+fn deploy(scope: &Scope) -> io::Result<()> {
+    scope.step("uploading").ok();
+    scope.step("migrating").skip("no database");
+    Ok(())
+}
+```
+
+`&app` is a [`Scope`], which is where something is reported to. A clone of it can be
+kept for longer than the `App`: what is reported through it then is ignored, and a
+question fails. An `App` which is dropped without being ended cancels what is
+running and puts the terminal in order, but shows no error.
 
 Functions such as `fanfare::step` do nothing but run your code when there is no
 `App`. A library can use them without asking anything of the programs it is used
@@ -86,13 +115,13 @@ While it runs, leave stdout and stderr to it. What you write with `println!` or
 
 ## The exit code
 
-| The body | Exit code |
+| The `App` | Exit code |
 |---|---|
-| returns `Ok` | 0 |
-| returns `Ok` with an `ExitCode` | that one |
-| returns an error | 1, or [the one you picked](errors.md#exit-codes) for that type of error |
-| returns an error after Ctrl-C | 130 |
-| panics | 101 |
+| ends with `Ok` | 0 |
+| ends with `Ok` and an `ExitCode` | that one |
+| ends with an error | 1, or [the one you picked](errors.md#exit-codes) for that type of error |
+| ends with an error after Ctrl-C | 130 |
+| panics in `run` | 101 |
 
 ## Ctrl-C
 
@@ -114,7 +143,7 @@ use fanfare::App;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    App::new("ship").run_async(deploy()).await
+    App::builder("ship").start().run_async(|_| deploy()).await
 }
 
 async fn deploy() -> io::Result<()> {
@@ -140,4 +169,5 @@ cargo run --all-features --example deploy_all
 ```
 
 [`App`]: https://docs.rs/fanfare/latest/fanfare/struct.App.html
+[`Scope`]: https://docs.rs/fanfare/latest/fanfare/struct.Scope.html
 [examples]: ../examples

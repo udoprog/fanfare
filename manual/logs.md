@@ -67,10 +67,10 @@ Your application is the crate with the name which was given to `App`. If it is m
 up of several, or its crate is called something else, name those too:
 
 ```rust
-use fanfare::App;
+use fanfare::{App, AppBuilder};
 
-fn app() -> App {
-    App::new("ship").crates(["ship-image", "ship-config"])
+fn app() -> AppBuilder {
+    App::builder("ship").crates(["ship-image", "ship-config"])
 }
 ```
 
@@ -97,8 +97,8 @@ warning.
 
 ## A subscriber of your own
 
-If a `tracing` subscriber or a logger was installed before the `App` is run, it
-stays. The flags and `RUST_LOG` then have no say in what is logged. Add [`LogLayer`]
+If a `tracing` subscriber or a logger was installed before the `App` is started,
+it stays. The flags and `RUST_LOG` then have no say in what is logged. Add [`LogLayer`]
 to your subscriber to still have events shown with the rest, along with a filter,
 as the layer has none:
 

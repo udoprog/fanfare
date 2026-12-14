@@ -25,7 +25,7 @@ pub(crate) mod state;
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -97,6 +97,11 @@ pub(crate) trait Sink: Send + Sync {
     /// Whether a step of `node` failed with `failure` already, or with what
     /// caused it.
     fn is_told(&self, _node: NodeId, _failure: &Failure) -> bool {
+        false
+    }
+
+    /// Whether the run has ended, so that what is sent is ignored.
+    fn is_over(&self) -> bool {
         false
     }
 
@@ -328,7 +333,7 @@ thread_local! {
     static CURRENT: Cell<Option<Current>> = const { Cell::new(None) };
 }
 
-static DEFAULT: OnceLock<Arc<dyn Sink>> = OnceLock::new();
+static DEFAULT: OnceLock<Weak<dyn Sink>> = OnceLock::new();
 
 /// Where the changes of a thread go, and the task or step it is running.
 #[derive(Clone)]
@@ -373,7 +378,8 @@ impl Current {
     }
 
     /// What was last entered on this thread and not left, or else the default
-    /// sink outside of any task. `None` if there is no default either.
+    /// sink outside of any task. `None` if there is no default either, or if it is
+    /// gone.
     pub(crate) fn get() -> Option<Self> {
         // NB: This fails while the thread is shutting down, which logging does
         // not have to care about.
@@ -386,15 +392,20 @@ impl Current {
         current
             .ok()
             .flatten()
-            .or_else(|| Some(Self::new(DEFAULT.get()?.clone(), None)))
+            .or_else(|| Some(Self::new(DEFAULT.get()?.upgrade()?, None)))
     }
 
-    /// Use `sink` on every thread which has not entered anything. Returns
-    /// `false` if there is a default already, which is then kept.
+    /// Use `sink` on every thread which has not entered anything, for as long as
+    /// something else keeps it. Returns `false` if there is a default already,
+    /// which is then kept.
     ///
     /// This is for the application. Tests enter a sink of their own instead,
     /// which keeps them apart.
-    pub(crate) fn set_default(sink: Arc<dyn Sink>) -> bool {
+    pub(crate) fn set_default<S>(sink: &Arc<S>) -> bool
+    where
+        S: Sink + 'static,
+    {
+        let sink = Arc::downgrade(sink);
         DEFAULT.set(sink).is_ok()
     }
 
@@ -457,9 +468,9 @@ impl Current {
         self.sink.host()
     }
 
-    /// Whether the task or step this is in has ended.
+    /// Whether the task or step this is in has ended, or the whole run.
     pub(crate) fn is_over(&self) -> bool {
-        self.node.is_some_and(|node| !self.sink.is_running(node))
+        self.sink.is_over() || self.node.is_some_and(|node| !self.sink.is_running(node))
     }
 
     /// Whether a step of the current task or step failed with this already.

@@ -11,7 +11,8 @@ use fanfare::{App, Interrupt};
 const LAYERS: usize = 5;
 
 fn main() -> ExitCode {
-    App::new("ship").run(|| fanfare::step("deploy web", deploy))
+    let app = App::builder("ship").start();
+    app.run(|_| fanfare::step("deploy web", deploy))
 }
 
 fn deploy() -> io::Result<()> {

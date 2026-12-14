@@ -24,6 +24,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::Write;
 use std::iter;
+use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::{ExitCode, Termination};
 use std::sync::{Arc, LazyLock};
@@ -33,7 +34,7 @@ use futures_util::FutureExt;
 use tracing_core::dispatcher::{self, DefaultGuard, Dispatch};
 
 use self::presenter::Presenter;
-use crate::describe::inherit_async;
+use crate::describe::{Scope, inherit_async};
 use crate::error::Error;
 use crate::host::{self, Host};
 use crate::log::Filter;
@@ -48,23 +49,30 @@ const INTERRUPTED: u8 = 130;
 /// The exit code of a program which panicked.
 const PANICKED: u8 = 101;
 
-/// An application, which is run from setup to exit code.
+/// An application which is running, from [`start`] to its exit code.
 ///
-/// While it runs, what it describes is shown on stderr, along with what is
-/// logged through `tracing` and `log`. [Results] are written to stdout once
-/// everything else is over.
+/// What is reported to it is shown on stderr, along with what is logged through
+/// `tracing` and `log`. [Results] are written to stdout once everything else is
+/// over. It dereferences to its [`Scope`], which is what is outside of any task.
+///
+/// End it with [`end`], or have [`run`] do so. One which is only dropped puts the
+/// terminal in order and cancels what is still running, and has no error or exit
+/// code.
+///
+/// A clone of its [`Scope`] can outlive it. What is reported through that is then
+/// ignored, and a question fails.
 ///
 /// # How it ends
 ///
-/// The error the body returns is shown, other than what a task already failed
-/// with. The exit code is:
+/// The error it ends with is shown, other than what a task already failed with.
+/// The exit code is:
 ///
-/// | When the body | Exit code |
+/// | When it | Exit code |
 /// |---|---|
-/// | returns `Ok` | 0, or the [`ExitCode`] it returns |
-/// | returns an error | 1, or the one picked with [`Report::exit_with`] |
-/// | returns an error after Ctrl-C | 130 |
-/// | panics | 101 |
+/// | ends with `Ok` | 0, or the [`ExitCode`] in it |
+/// | ends with an error | 1, or the one picked with [`Report::exit_with`] |
+/// | ends with an error after Ctrl-C | 130 |
+/// | panics in [`run`] or [`run_async`] | 101 |
 ///
 /// It is also 1 if results could not be written, unless whoever read them
 /// stopped doing so, such as `head`.
@@ -72,8 +80,8 @@ const PANICKED: u8 = 101;
 /// # Ctrl-C
 ///
 /// The first Ctrl-C only asks the application to stop. [`Parallel`] then starts
-/// nothing new, and anything else can ask [`Interrupt::current`]. The second one
-/// ends the program right away.
+/// nothing new, and anything else can ask [`Scope::interrupt`]. The second one
+/// ends the program right away, as does any once the application is over.
 ///
 /// Work stops early by returning an error, so a task or step which ends with one
 /// after that is cancelled, and didn't fail. What the error says is only shown
@@ -95,29 +103,37 @@ const PANICKED: u8 = 101;
 /// use std::io;
 /// use std::process::ExitCode;
 ///
-/// use fanfare::App;
+/// use fanfare::{App, Scope};
 ///
 /// fn main() -> ExitCode {
-///     App::new("ship").run(|| {
-///         fanfare::step("building", || {
-///             fanfare::result("3 files");
-///             io::Result::Ok(())
-///         })
-///     })
+///     let app = App::builder("ship").start();
+///     let result = build(&app);
+///     app.end(result)
+/// }
+///
+/// fn build(scope: &Scope) -> io::Result<()> {
+///     let step = scope.step("building");
+///     step.result("3 files");
+///     step.ok();
+///     Ok(())
 /// }
 /// ```
 ///
 /// [Results]: crate::List
-/// [`Interrupt::current`]: crate::Interrupt::current
 /// [`LogLayer`]: crate::LogLayer
 /// [`Parallel`]: crate::Parallel
-#[must_use = "nothing is done until this is run"]
+/// [`end`]: App::end
+/// [`run_async`]: App::run_async
+/// [`run`]: App::run
+/// [`start`]: AppBuilder::start
+#[must_use = "the application is over once this is dropped"]
 pub struct App {
-    name: String,
-    accent: Accent,
-    flags: Flags,
-    errors: Errors,
-    crates: Vec<String>,
+    scope: Scope,
+    presenter: Arc<Presenter>,
+    /// Where logs go, unless that is the same for the whole process.
+    dispatch: Option<Dispatch>,
+    /// Stops what was started for the run when dropped.
+    _installed: Option<native::Installed>,
 }
 
 impl App {
@@ -126,13 +142,15 @@ impl App {
     /// # Examples
     ///
     /// ```
-    /// let app = fanfare::App::new(env!("CARGO_PKG_NAME"));
+    /// use fanfare::App;
+    ///
+    /// let app = App::builder(env!("CARGO_PKG_NAME")).start();
     /// # drop(app);
     /// ```
-    pub fn new(name: impl Into<String>) -> Self {
+    pub fn builder(name: impl Into<String>) -> AppBuilder {
         let name = name.into();
 
-        Self {
+        AppBuilder {
             crates: vec![name.clone()],
             name,
             accent: Accent::default(),
@@ -141,6 +159,155 @@ impl App {
         }
     }
 
+    /// Run `body` as all that is left of this, and give the exit code to end the
+    /// program with.
+    ///
+    /// This is [`App::end`] with what `body` returns. One which panics ends the
+    /// application as well, with an exit code of its own.
+    ///
+    /// # Examples
+    ///
+    /// An async runtime can be started in it:
+    ///
+    /// ```
+    /// use std::process::ExitCode;
+    ///
+    /// use fanfare::{App, Error, Scope};
+    ///
+    /// async fn deploy(scope: &Scope) -> Result<(), Error> {
+    ///     scope.step("uploading").ok();
+    ///     Ok(())
+    /// }
+    ///
+    /// fn main() -> ExitCode {
+    ///     let app = App::builder("ship").start();
+    ///     app.run(|scope| futures_executor::block_on(deploy(scope)))
+    /// }
+    /// # mod futures_executor {
+    /// #     pub fn block_on<T>(future: impl Future<Output = T>) -> T {
+    /// #         use futures_util::FutureExt;
+    /// #         future.now_or_never().unwrap()
+    /// #     }
+    /// # }
+    /// ```
+    #[must_use = "the program is to end with the exit code"]
+    pub fn run<T, E, M>(self, body: impl FnOnce(&Scope) -> Result<T, E>) -> ExitCode
+    where
+        T: Termination,
+        E: AnyError<M>,
+    {
+        let result = {
+            let _entered = self.enter();
+            catch_unwind(AssertUnwindSafe(|| body(&self)))
+        };
+
+        self.finish(result)
+    }
+
+    /// Run the future `body` returns as all that is left of this, and give the
+    /// exit code to end the program with.
+    ///
+    /// This is [`App::run`] for a `main` which is already run by an async
+    /// runtime. Any will do. The application is over if this is dropped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::process::ExitCode;
+    ///
+    /// use fanfare::{App, Error, Scope};
+    ///
+    /// async fn deploy(scope: Scope) -> Result<(), Error> {
+    ///     scope.step("uploading").ok();
+    ///     Ok(())
+    /// }
+    ///
+    /// // This is `main` with an attribute such as `#[tokio::main]`.
+    /// async fn start() -> ExitCode {
+    ///     App::builder("ship").start().run_async(deploy).await
+    /// }
+    /// ```
+    #[must_use = "the program is to end with the exit code"]
+    pub async fn run_async<T, E, M, F>(self, body: impl FnOnce(Scope) -> F) -> ExitCode
+    where
+        F: Future<Output = Result<T, E>>,
+        T: Termination,
+        E: AnyError<M>,
+    {
+        let future = catch_unwind(AssertUnwindSafe(|| {
+            let _entered = self.enter();
+            inherit_async(body(self.scope.clone()))
+        }));
+
+        let result = match future {
+            Ok(future) => AssertUnwindSafe(future).catch_unwind().await,
+            Err(panic) => Err(panic),
+        };
+
+        self.finish(result)
+    }
+
+    /// End this by how it went, and give the exit code to end the program with.
+    ///
+    /// What is still running is cancelled, the error is shown, and results are
+    /// written.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::fs;
+    /// use std::process::ExitCode;
+    ///
+    /// use fanfare::App;
+    ///
+    /// let app = App::builder("ship").start();
+    /// let result = app.step("reading").end(fs::read("not/there"));
+    /// assert_eq!(app.end(result.map(drop)), ExitCode::FAILURE);
+    /// ```
+    #[must_use = "the program is to end with the exit code"]
+    pub fn end<T, E, M>(self, result: Result<T, E>) -> ExitCode
+    where
+        T: Termination,
+        E: AnyError<M>,
+    {
+        self.finish(Ok(result))
+    }
+}
+
+impl Deref for App {
+    type Target = Scope;
+
+    fn deref(&self) -> &Scope {
+        &self.scope
+    }
+}
+
+impl fmt::Debug for App {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("App").finish_non_exhaustive()
+    }
+}
+
+/// An [`App`] which is about to be started, see [`App::builder`].
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::{Accent, App};
+///
+/// let app = App::builder("ship").accent(Accent::Magenta).start();
+/// # drop(app);
+/// ```
+#[must_use = "nothing is done until this is started"]
+pub struct AppBuilder {
+    name: String,
+    accent: Accent,
+    flags: Flags,
+    errors: Errors,
+    crates: Vec<String>,
+}
+
+impl AppBuilder {
     /// Set the colour which sets the application apart from others.
     ///
     /// # Examples
@@ -148,7 +315,7 @@ impl App {
     /// ```
     /// use fanfare::{Accent, App};
     ///
-    /// let app = App::new("ship").accent(Accent::Magenta);
+    /// let app = App::builder("ship").accent(Accent::Magenta).start();
     /// # drop(app);
     /// ```
     pub fn accent(mut self, accent: Accent) -> Self {
@@ -166,7 +333,7 @@ impl App {
     /// let mut flags = Flags::default();
     /// flags.verbose = std::env::args().any(|arg| arg == "--verbose");
     ///
-    /// let app = App::new("ship").flags(flags);
+    /// let app = App::builder("ship").flags(flags).start();
     /// # drop(app);
     /// ```
     pub fn flags(mut self, flags: Flags) -> Self {
@@ -200,7 +367,8 @@ impl App {
     ///     report.exit_with(2);
     /// });
     ///
-    /// let code = App::new("ship").errors(errors).run(|| Err::<(), _>(NoConfig));
+    /// let app = App::builder("ship").errors(errors).start();
+    /// let code = app.end(Err::<(), _>(NoConfig));
     /// assert_eq!(code, ExitCode::from(2));
     /// ```
     pub fn errors(mut self, errors: Errors) -> Self {
@@ -216,7 +384,11 @@ impl App {
     /// # Examples
     ///
     /// ```
-    /// let app = fanfare::App::new("ship").crates(["ship-image", "ship-config"]);
+    /// use fanfare::App;
+    ///
+    /// let app = App::builder("ship")
+    ///     .crates(["ship-image", "ship-config"])
+    ///     .start();
     /// # drop(app);
     /// ```
     pub fn crates(mut self, crates: impl IntoIterator<Item: Into<String>>) -> Self {
@@ -224,77 +396,39 @@ impl App {
         self
     }
 
-    /// Run `body`, and give the exit code to end the program with.
+    /// Start the application.
     ///
-    /// This is to be called once, from `main`. A `body` which panics ends the run
-    /// as well, so that nothing is left on the terminal.
+    /// This is to be called once, from `main`. It looks at the terminal and the
+    /// environment, and from here on takes in what is logged, the message of a
+    /// panic, and Ctrl-C.
     ///
     /// # Examples
-    ///
-    /// An async runtime can be started in it:
     ///
     /// ```
     /// use std::process::ExitCode;
     ///
-    /// use fanfare::App;
+    /// use fanfare::{App, Error};
     ///
-    /// async fn deploy() -> Result<(), fanfare::Error> {
-    ///     Ok(())
-    /// }
-    ///
-    /// fn main() -> ExitCode {
-    ///     App::new("ship").run(|| futures_executor::block_on(deploy()))
-    /// }
-    /// # mod futures_executor {
-    /// #     pub fn block_on<T>(future: impl Future<Output = T>) -> T {
-    /// #         use futures_util::FutureExt;
-    /// #         future.now_or_never().unwrap()
-    /// #     }
-    /// # }
+    /// let app = App::builder("ship").start();
+    /// app.step("building").ok();
+    /// assert_eq!(app.end(Ok::<_, Error>(())), ExitCode::SUCCESS);
     /// ```
-    #[must_use = "the program is to end with the exit code"]
-    pub fn run<T, E, M>(self, body: impl FnOnce() -> Result<T, E>) -> ExitCode
-    where
-        T: Termination,
-        E: AnyError<M>,
-    {
-        Run::install(self).run(body)
-    }
+    pub fn start(self) -> App {
+        if let Some(host) = host::for_run() {
+            let (mut app, filter) = App::new(self, hosted::outside(&host));
+            app.dispatch = Some(hosted::install(&host, &app.presenter, filter));
+            return app;
+        }
 
-    /// Run a future, and give the exit code to end the program with.
-    ///
-    /// This is [`App::run`] for a `main` which is already run by an async
-    /// runtime. Any will do. The run is over if this is dropped.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::process::ExitCode;
-    ///
-    /// use fanfare::App;
-    ///
-    /// async fn deploy() -> Result<(), fanfare::Error> {
-    ///     Ok(())
-    /// }
-    ///
-    /// // This is `main` with an attribute such as `#[tokio::main]`.
-    /// async fn start() -> ExitCode {
-    ///     App::new("ship").run_async(deploy()).await
-    /// }
-    /// ```
-    #[must_use = "the program is to end with the exit code"]
-    pub async fn run_async<T, E, M>(self, body: impl Future<Output = Result<T, E>>) -> ExitCode
-    where
-        T: Termination,
-        E: AnyError<M>,
-    {
-        Run::install(self).run_async(body).await
+        let (mut app, filter) = App::new(self, native::outside());
+        app._installed = Some(native::install(&app.presenter, filter));
+        app
     }
 }
 
-impl fmt::Debug for App {
+impl fmt::Debug for AppBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("App")
+        f.debug_struct("AppBuilder")
             .field("name", &self.name)
             .finish_non_exhaustive()
     }
@@ -319,34 +453,20 @@ struct Outside {
 type EnvFn = dyn Fn(&str) -> Option<OsString>;
 type SizeFn = dyn Fn() -> Option<Size> + Send + Sync;
 
-/// A run which is set up. It is over once this is dropped.
-struct Run {
-    presenter: Arc<Presenter>,
-    /// Where logs go, unless that is the same for the whole process.
-    dispatch: Option<Dispatch>,
-    /// Stops what was started for the run when dropped.
-    _installed: Option<native::Installed>,
-}
-
-impl Run {
-    /// Set up a run in this process, or in what stands in for it.
-    fn install(app: App) -> Self {
-        if let Some(host) = host::for_run() {
-            let (mut run, filter) = Self::new(app, hosted::outside(&host));
-            run.dispatch = Some(hosted::install(&host, &run.presenter, filter));
-            return run;
-        }
-
-        let (mut run, filter) = Self::new(app, native::outside());
-        run._installed = Some(native::install(&run.presenter, filter));
-        run
-    }
-
+impl App {
     /// Set up a run which leaves the process alone. Nothing is logged until the
     /// filter is in place.
-    fn new(app: App, outside: Outside) -> (Self, Filter) {
+    fn new(builder: AppBuilder, outside: Outside) -> (Self, Filter) {
+        let AppBuilder {
+            name,
+            accent,
+            flags,
+            crates,
+            ..
+        } = &builder;
+
         let env = &outside.env;
-        let settings = Settings::new(&app.name, app.accent, &app.flags, env, outside.terminals);
+        let settings = Settings::new(name, *accent, flags, env, outside.terminals);
 
         let level = match settings.verbosity {
             Verbosity::Quiet => Level::Warn,
@@ -357,52 +477,27 @@ impl Run {
 
         let directives = env("RUST_LOG");
         let directives = directives.as_ref().map(|value| value.to_string_lossy());
-        let filter = Filter::new(&app.crates, level, directives.as_deref());
+        let filter = Filter::new(crates, level, directives.as_deref());
+        let presenter = Arc::new(Presenter::new(builder, &settings, outside));
 
-        let run = Self {
-            presenter: Arc::new(Presenter::new(app, &settings, outside)),
+        let app = Self {
+            scope: Scope(Some(Current::new(presenter.clone(), None))),
+            presenter,
             dispatch: None,
             _installed: None,
         };
 
-        (run, filter)
+        (app, filter)
     }
 
-    fn enter(&self) -> (Entered, Option<DefaultGuard>) {
+    fn enter(&self) -> (Option<Entered>, Option<DefaultGuard>) {
         (
-            Current::new(self.presenter.clone(), None).enter(),
+            self.scope.0.clone().map(Current::enter),
             self.dispatch.as_ref().map(dispatcher::set_default),
         )
     }
 
-    fn run<T, E, M>(self, body: impl FnOnce() -> Result<T, E>) -> ExitCode
-    where
-        T: Termination,
-        E: AnyError<M>,
-    {
-        let result = {
-            let _entered = self.enter();
-            catch_unwind(AssertUnwindSafe(body))
-        };
-
-        self.end(result)
-    }
-
-    async fn run_async<T, E, M>(self, body: impl Future<Output = Result<T, E>>) -> ExitCode
-    where
-        T: Termination,
-        E: AnyError<M>,
-    {
-        let body = {
-            let _entered = self.enter();
-            inherit_async(body)
-        };
-
-        let result = AssertUnwindSafe(body).catch_unwind().await;
-        self.end(result)
-    }
-
-    fn end<T, E, M>(self, result: Result<Result<T, E>, Box<dyn Any + Send>>) -> ExitCode
+    fn finish<T, E, M>(self, result: Result<Result<T, E>, Box<dyn Any + Send>>) -> ExitCode
     where
         T: Termination,
         E: AnyError<M>,
@@ -455,7 +550,7 @@ impl Run {
 /// What asks the user something where there is no run.
 pub(crate) fn alone() -> Current {
     static ALONE: LazyLock<Arc<Presenter>> = LazyLock::new(|| {
-        let (app, outside) = (App::new(""), native::outside());
+        let (app, outside) = (App::builder(""), native::outside());
         let (env, terminals) = (&outside.env, outside.terminals);
         let settings = Settings::new(&app.name, app.accent, &app.flags, env, terminals);
         Arc::new(Presenter::new(app, &settings, outside))
@@ -464,7 +559,7 @@ pub(crate) fn alone() -> Current {
     Current::new(ALONE.clone(), None)
 }
 
-impl Drop for Run {
+impl Drop for App {
     fn drop(&mut self) {
         self.presenter.finish(None);
     }

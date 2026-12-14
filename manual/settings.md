@@ -81,10 +81,11 @@ struct Args {
 fn main() -> ExitCode {
     let args = Args::parse();
 
-    App::new("ship")
+    App::builder("ship")
         .accent(Accent::Magenta)
         .flags(args.flags)
-        .run(|| fanfare::step(format!("deploy {}", args.service), || io::Result::Ok(())))
+        .start()
+        .run(|_| fanfare::step(format!("deploy {}", args.service), || io::Result::Ok(())))
 }
 ```
 

@@ -185,7 +185,11 @@ impl Fake {
         self.millis.fetch_add(millis, Ordering::Relaxed);
     }
 
-    fn run<T, E, M>(&self, app: App, body: impl FnOnce(&Presenter) -> Result<T, E>) -> ExitCode
+    fn run<T, E, M>(
+        &self,
+        app: AppBuilder,
+        body: impl FnOnce(&Presenter) -> Result<T, E>,
+    ) -> ExitCode
     where
         T: Termination,
         E: AnyError<M>,
@@ -195,7 +199,7 @@ impl Fake {
 
     fn run_in<T, E, M>(
         &self,
-        app: App,
+        app: AppBuilder,
         outside: Outside,
         body: impl FnOnce(&Presenter) -> Result<T, E>,
     ) -> ExitCode
@@ -203,10 +207,10 @@ impl Fake {
         T: Termination,
         E: AnyError<M>,
     {
-        let (run, filter) = Run::new(app, outside);
-        let presenter = run.presenter.clone();
+        let (app, filter) = App::new(app, outside);
+        let presenter = app.presenter.clone();
         let (dispatch, _) = filter.into_dispatch();
-        tracing::dispatcher::with_default(&dispatch, || run.run(|| body(&presenter)))
+        tracing::dispatcher::with_default(&dispatch, || app.run(|_| body(&presenter)))
     }
 
     #[track_caller]
@@ -231,8 +235,8 @@ fn assert_text(actual: &str, expected: &str) {
     );
 }
 
-fn app() -> App {
-    App::new("ship")
+fn app() -> AppBuilder {
+    App::builder("ship")
 }
 
 fn ok() -> io::Result<()> {
@@ -765,8 +769,8 @@ printed before
     fake.assert_shown(expected);
 
     let fake = Fake::terminal().env("NO_COLOR", "1");
-    let (run, _) = Run::new(app(), fake.outside());
-    let presenter = run.presenter.clone();
+    let (app, _) = App::new(app(), fake.outside());
+    let presenter = app.presenter.clone();
 
     let body = crate::step_async("building", async {
         List::new(["printed before"]).print();
@@ -777,7 +781,7 @@ printed before
         ok()
     });
 
-    let mut future = pin!(run.run_async(body));
+    let mut future = pin!(app.run_async(|_| body));
     assert!(poll(future.as_mut()).is_pending());
     assert_eq!(poll(future), Poll::Ready(ExitCode::from(101)));
     fake.assert_shown(expected);
@@ -1190,7 +1194,7 @@ an editor
 #[test]
 fn asking_in_a_future() {
     let (fake, user) = Fake::attended();
-    let (run, _) = Run::new(app(), fake.outside());
+    let (app, _) = App::new(app(), fake.outside());
     let (asked, is_asked) = std::sync::mpsc::channel();
 
     let body = {
@@ -1218,7 +1222,7 @@ fn asking_in_a_future() {
         }
     };
 
-    let mut future = pin!(run.run_async(body));
+    let mut future = pin!(app.run_async(|_| body));
     assert!(poll(future.as_mut()).is_pending());
     is_asked.recv().unwrap();
 
@@ -1306,7 +1310,9 @@ where
 fn asking_in_a_host() {
     let page = Arc::new(Page::default());
 
-    let mut future = pin!(app().run_async(async {
+    let app = host::run_in(page.clone(), || app().start());
+
+    let mut future = pin!(app.run_async(async |_| {
         let deploy = Parallel::new("deploy").at_once(3);
         let names = ["api", "web", "status"].map(|name| (name, name));
 
@@ -1359,7 +1365,9 @@ fn asking_in_a_host() {
 fn giving_up_on_a_question_in_a_host() {
     let page = Arc::new(Page::default());
 
-    let mut future = pin!(app().run_async(async {
+    let app = host::run_in(page.clone(), || app().start());
+
+    let mut future = pin!(app.run_async(async |_| {
         let confirm = Confirm::new("sure?", "pass `--yes`");
 
         // It is taken back once nobody waits for it.
@@ -1422,7 +1430,7 @@ async fn pause() {
 #[test]
 fn dropping_a_future_ends_the_run() {
     let fake = Fake::terminal().env("NO_COLOR", "1");
-    let (run, _) = Run::new(app(), fake.outside());
+    let (app, _) = App::new(app(), fake.outside());
 
     let body = crate::step_async("building", async {
         pause().await;
@@ -1430,7 +1438,7 @@ fn dropping_a_future_ends_the_run() {
     });
 
     {
-        let mut future = Box::pin(run.run_async(body));
+        let mut future = Box::pin(app.run_async(|_| body));
         assert!(poll(future.as_mut()).is_pending());
         fake.assert_shown("⠋   0.0s ship building\n");
     }
@@ -1458,6 +1466,208 @@ fn nothing_is_shown_once_it_is_over() {
     group.task("web").ok();
     drop(group);
     assert_eq!(fake.stderr.text(), shown);
+}
+
+#[test]
+fn ending_by_hand() {
+    let fake = Fake::piped();
+    let (app, _) = App::new(app(), fake.outside());
+    let left = app.step("serving");
+
+    let result = app.step("building").end(Err::<(), _>(error("no disk")));
+    assert_eq!(app.end(result), ExitCode::FAILURE);
+
+    fake.assert_shown(
+        "
+✗   0.0s ship building · no disk
+■   0.0s ship serving · cancelled
+",
+    );
+
+    left.ok();
+
+    let (app, _) = App::new(self::app(), Fake::piped().outside());
+    let code = app.end(Ok::<_, Error>(ExitCode::from(7)));
+    assert_eq!(code, ExitCode::from(7));
+}
+
+#[test]
+fn ending_on_another_thread() {
+    let fake = Fake::piped();
+    let (app, _) = App::new(app(), fake.outside());
+    let step = app.step("building");
+
+    let code = thread::spawn(move || {
+        step.ok();
+        app.end(ok())
+    });
+
+    assert_eq!(code.join().unwrap(), ExitCode::SUCCESS);
+    fake.assert_shown("✓   0.0s ship building\n");
+}
+
+#[test]
+fn dropping_an_app_puts_the_terminal_in_order() {
+    let (fake, user) = Fake::attended();
+    let (app, _) = App::new(app(), fake.outside());
+    let step = app.step("building");
+    fake.assert_shown("⠋   0.0s ship building\n");
+    assert_eq!(user.restored.load(Ordering::Relaxed), 0);
+
+    drop(app);
+    fake.assert_shown("■   0.0s ship building · cancelled\n");
+    assert_ne!(user.restored.load(Ordering::Relaxed), 0);
+    step.ok();
+    fake.assert_shown("■   0.0s ship building · cancelled\n");
+}
+
+#[test]
+fn a_panic_before_the_future_is_caught() {
+    let (app, _) = App::new(app(), Fake::piped().outside());
+
+    #[allow(unreachable_code)]
+    let body = |_| {
+        std::panic::resume_unwind(Box::new("boom"));
+        future::ready(ok())
+    };
+
+    let code = poll(pin!(app.run_async(body)));
+    assert_eq!(code, Poll::Ready(ExitCode::from(101)));
+}
+
+/// Ends an app, with what is left of it.
+fn outlived(fake: &Fake) -> [Scope; 2] {
+    let (app, _) = App::new(app(), fake.outside());
+    let step = app.step("building");
+    let scopes = [Scope::clone(&app), Scope::clone(&step)];
+    step.ok();
+    assert_eq!(app.end(ok()), ExitCode::SUCCESS);
+    scopes
+}
+
+#[test]
+fn what_is_reported_to_an_app_which_is_over_is_ignored() {
+    let fake = Fake::terminal().env("NO_COLOR", "1");
+    let scopes = outlived(&fake);
+    let shown = fake.stderr.text();
+
+    for scope in scopes {
+        scope.activity("main.rs");
+        scope.progress(1, 2);
+        scope.output("printed\n");
+        scope.result("3 files");
+        scope.hint("try again");
+        scope.warning("too late").hint("try again");
+        scope.skip_task("too late");
+        scope.step("testing").ok();
+        scope.watch("serve").fail_with(&error("no port"));
+
+        let group = scope.group("deploy", 1);
+        let task = group.task("web");
+        task.step("uploading").fail();
+        _ = task.run(|_| Err::<(), _>(error("no replicas")));
+
+        scope.print(List::new(["api"]));
+        scope.emit(Diagnostic::error("unknown key"));
+
+        scope.enter(|| {
+            List::new(["api"]).print();
+            Diagnostic::error("unknown key").emit();
+        });
+    }
+
+    assert_eq!(fake.stderr.text(), shown);
+}
+
+#[test]
+fn a_question_to_an_app_which_is_over_fails() {
+    // NB: The user panics if they are asked, since there is nothing they do.
+    let (fake, user) = Fake::attended();
+
+    for scope in outlived(&fake) {
+        let confirm = Confirm::new("sure?", "pass `--yes`");
+        let error = scope.enter(|| confirm.clone().ask()).unwrap_err();
+        assert!(error.is_interrupted());
+
+        let mut asked = pin!(scope.follow(confirm.ask_async()));
+
+        let answer = loop {
+            if let Poll::Ready(answer) = poll(asked.as_mut()) {
+                break answer;
+            }
+
+            thread::yield_now();
+        };
+
+        assert!(answer.is_err());
+    }
+
+    let page = Arc::new(Page::default());
+    let app = host::run_in(page.clone(), || app().start());
+    let scope = Scope::clone(&app);
+    drop(app);
+
+    page.type_lines([Some("y")]);
+    let confirm = Confirm::new("sure?", "pass `--yes`");
+    let answer = poll(pin!(scope.follow(confirm.ask_async())));
+    assert!(matches!(answer, Poll::Ready(Err(_))));
+
+    assert!(user.seen().is_empty());
+    page.assert_shown("");
+}
+
+#[test]
+fn a_question_is_given_up_on_once_the_app_is_over() {
+    let (fake, user) = Fake::attended();
+    let (app, _) = App::new(app(), fake.outside());
+    let scope = Scope::clone(&app);
+    let (asked, is_asked) = std::sync::mpsc::channel();
+    user.meanwhile(move || asked.send(()).unwrap());
+    user.act([Act::Wait]);
+
+    let answer = thread::spawn(move || scope.enter(|| Confirm::new("sure?", "pass `--yes`").ask()));
+
+    is_asked.recv().unwrap();
+    drop(app);
+    assert!(answer.join().unwrap().unwrap_err().is_interrupted());
+}
+
+#[test]
+fn nothing_keeps_an_app_which_is_over() {
+    let (app, _) = App::new(app(), Fake::piped().outside());
+    let presenter = Arc::downgrade(&app.presenter);
+    app.step("building").ok();
+    assert_eq!(app.end(ok()), ExitCode::SUCCESS);
+    assert!(presenter.upgrade().is_none());
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn ctrl_c_ends_the_program_unless_it_can_stop() {
+    let pressed = native::pressed;
+
+    let fake = Fake::terminal().env("NO_COLOR", "1");
+    let (app, _) = App::new(app(), fake.outside());
+    let presenter = Arc::downgrade(&app.presenter);
+    let step = app.step("building");
+
+    assert_eq!(pressed(&presenter), None);
+    assert!(step.interrupt().is_set());
+    assert!(!step.0.scope.0.as_ref().unwrap().is_over());
+    assert_eq!(pressed(&presenter), Some(130));
+    fake.assert_shown("■   0.0s ship building · cancelled\n");
+
+    // There is nothing left which could stop by itself.
+    let (app, _) = App::new(self::app(), Fake::piped().outside());
+    let presenter = Arc::downgrade(&app.presenter);
+    let scope = Scope::clone(&app);
+    drop(app);
+    assert_eq!(pressed(&presenter), Some(130));
+    assert!(!scope.interrupt().is_set());
+
+    drop(scope);
+    assert!(presenter.upgrade().is_none());
+    assert_eq!(pressed(&presenter), Some(130));
 }
 
 /// Logs something the first time it is called.

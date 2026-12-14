@@ -90,7 +90,9 @@ pub fn run(args: Args) -> ExitCode {
         }
     });
 
-    App::new("ship").flags(args.flags).errors(errors).run(|| {
+    let app = App::builder("ship").flags(args.flags).errors(errors);
+
+    app.start().run(|_| {
         Parallel::new("deploy")
             .at_once(args.at_once)
             .run(SERVICES.map(|s| (s.name, s)), deploy)

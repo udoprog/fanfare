@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 
-use super::{App, Outside, SizeFn};
+use super::{AppBuilder, Outside, SizeFn};
 use crate::error::Error;
 use crate::host::Host;
 use crate::model::{Change, Failure, Feedback, NodeId, Outcome, Sink};
@@ -45,7 +45,7 @@ struct State {
 }
 
 impl Presenter {
-    pub(super) fn new(app: App, settings: &Settings, outside: Outside) -> Self {
+    pub(super) fn new(app: AppBuilder, settings: &Settings, outside: Outside) -> Self {
         let renderer = Renderer::new(render::Options {
             name: app.name,
             crates: app.crates,
@@ -236,6 +236,10 @@ impl Sink for Presenter {
 
     fn host(&self) -> Option<&Arc<dyn Host>> {
         self.host.as_ref()
+    }
+
+    fn is_over(&self) -> bool {
+        self.lock().finished
     }
 
     fn is_running(&self, node: NodeId) -> bool {

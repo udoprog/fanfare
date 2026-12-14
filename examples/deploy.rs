@@ -43,9 +43,10 @@ fn main() -> ExitCode {
 }
 
 pub fn run(args: Args) -> ExitCode {
-    App::new("ship")
+    App::builder("ship")
         .flags(args.flags)
-        .run(|| fanfare::step(format!("deploy {}", args.service), deploy))
+        .start()
+        .run(|_| fanfare::step(format!("deploy {}", args.service), deploy))
 }
 
 fn deploy() -> Result<()> {

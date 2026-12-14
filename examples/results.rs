@@ -57,9 +57,10 @@ fn main() -> ExitCode {
 }
 
 pub fn run(args: Args) -> ExitCode {
-    App::new("ship")
+    App::builder("ship")
         .flags(args.flags)
-        .run(|| show(args.command))
+        .start()
+        .run(|_| show(args.command))
 }
 
 fn show(command: Command) -> io::Result<()> {

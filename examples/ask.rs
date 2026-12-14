@@ -64,9 +64,10 @@ async fn main() -> ExitCode {
 }
 
 pub async fn run(args: Args) -> ExitCode {
-    App::new("ship")
+    App::builder("ship")
         .flags(args.flags)
-        .run_async(publish_all(args.yes, args.token.as_deref()))
+        .start()
+        .run_async(|_| publish_all(args.yes, args.token.as_deref()))
         .await
 }
 

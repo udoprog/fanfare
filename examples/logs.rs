@@ -27,9 +27,9 @@ fn main() -> ExitCode {
 
 pub fn run(args: Args) -> ExitCode {
     // This crate isn't called `ship`, so it has to be named.
-    let app = App::new("ship").crates([env!("CARGO_CRATE_NAME")]);
+    let app = App::builder("ship").crates([env!("CARGO_CRATE_NAME")]);
 
-    app.flags(args.flags).run(|| {
+    app.flags(args.flags).start().run(|_| {
         tracing::debug!(path = "/srv/shop/ship.toml", "found settings");
         tracing::info!("using the settings in `ship.toml`");
 

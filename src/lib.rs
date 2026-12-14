@@ -55,7 +55,7 @@
 //! }
 //!
 //! fn main() -> ExitCode {
-//!     App::new("ship").run(|| {
+//!     App::builder("ship").start().run(|_| {
 //!         let services = ["api", "docs"];
 //!
 //!         Parallel::new("deploy")
@@ -228,7 +228,7 @@ mod terminal;
 pub mod testing;
 mod watch;
 
-pub use self::app::App;
+pub use self::app::{App, AppBuilder};
 pub use self::describe::{
     Group, Scope, Step, Task, Warning, activity, bytes, hint, inherit, inherit_async, output,
     progress, progress_bytes, result, skip, skip_task, step, step_async, warning,

@@ -64,7 +64,7 @@ use std::{fs, io};
 use fanfare::{App, Diagnostic};
 
 fn main() -> ExitCode {
-    App::new("ship").run(|| fanfare::step("check", check))
+    App::builder("ship").start().run(|_| fanfare::step("check", check))
 }
 
 fn check() -> io::Result<ExitCode> {

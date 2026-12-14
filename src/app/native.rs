@@ -3,8 +3,8 @@
 use std::env;
 use std::io::{self, IsTerminal};
 use std::panic;
-use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use terminal_size::{Height, Width, terminal_size_of};
 use super::presenter::Presenter;
 use super::{INTERRUPTED, Outside};
 use crate::log::{self, Filter};
-use crate::model::{Current, Feedback, Warning};
+use crate::model::{Current, Feedback, Sink, Warning};
 use crate::parallel::on_ctrl_c;
 use crate::prompt;
 use crate::settings::Terminals;
@@ -56,20 +56,20 @@ pub(super) struct Installed {
 }
 
 pub(super) fn install(presenter: &Arc<Presenter>, filter: Filter) -> Installed {
-    Current::set_default(presenter.clone());
+    Current::set_default(presenter);
 
     // NB: It only fails if the application has a subscriber or a logger of its
     // own, which it keeps.
     _ = log::install(filter);
 
-    show_panics(presenter.clone());
+    show_panics(Arc::downgrade(presenter));
 
-    let end = {
-        let presenter = presenter.clone();
-        move || end_now(presenter)
+    let pressed = {
+        let presenter = Arc::downgrade(presenter);
+        move || pressed(&presenter)
     };
 
-    if let Err(error) = on_ctrl_c(presenter.interrupt(), end) {
+    if let Err(error) = on_ctrl_c(pressed) {
         let warning = presenter.errors().report(&error);
         let causes = warning.causes().join(": ");
         let warning = Warning::new(format!("{}: {causes}", warning.message()));
@@ -77,12 +77,12 @@ pub(super) fn install(presenter: &Arc<Presenter>, filter: Filter) -> Installed {
     }
 
     Installed {
-        _ticker: start_ticker(presenter.clone()),
+        _ticker: start_ticker(presenter),
     }
 }
 
 /// Have what is drawn make way for the message of a panic.
-fn show_panics(presenter: Arc<Presenter>) {
+fn show_panics(presenter: Weak<Presenter>) {
     // NB: The hook can't be changed while panicking, such as in a destructor.
     if thread::panicking() {
         return;
@@ -91,6 +91,11 @@ fn show_panics(presenter: Arc<Presenter>) {
     let previous = panic::take_hook();
 
     panic::set_hook(Box::new(move |info| {
+        let Some(presenter) = presenter.upgrade() else {
+            previous(info);
+            return;
+        };
+
         if cfg!(panic = "abort") {
             // Nothing else runs after this.
             presenter.finish(None);
@@ -98,6 +103,21 @@ fn show_panics(presenter: Arc<Presenter>) {
 
         presenter.aside(|| previous(info));
     }));
+}
+
+/// Returns the exit code if Ctrl-C is to end the program. The first one only asks
+/// the run to stop, while there is one.
+pub(super) fn pressed(presenter: &Weak<Presenter>) -> Option<i32> {
+    let Some(presenter) = presenter.upgrade() else {
+        return Some(i32::from(INTERRUPTED));
+    };
+
+    if !presenter.is_over() && !presenter.interrupt().is_set() {
+        presenter.interrupt().set();
+        return None;
+    }
+
+    Some(end_now(presenter))
 }
 
 /// Put the terminal in order for a program which ends right after this.
@@ -116,7 +136,7 @@ fn end_now(presenter: Arc<Presenter>) -> i32 {
     i32::from(INTERRUPTED)
 }
 
-fn start_ticker(presenter: Arc<Presenter>) -> Sender<()> {
+fn start_ticker(presenter: &Arc<Presenter>) -> Sender<()> {
     let (sender, stopped) = mpsc::channel::<()>();
 
     let interval = if presenter.is_live() {
@@ -125,11 +145,17 @@ fn start_ticker(presenter: Arc<Presenter>) -> Sender<()> {
         PLAIN_INTERVAL
     };
 
+    let presenter = Arc::downgrade(presenter);
+
     // NB: Without it, things are still drawn whenever something happens.
     _ = thread::Builder::new()
         .name(String::from("fanfare"))
         .spawn(move || {
             while stopped.recv_timeout(interval) == Err(RecvTimeoutError::Timeout) {
+                let Some(presenter) = presenter.upgrade() else {
+                    break;
+                };
+
                 presenter.tick();
             }
         });

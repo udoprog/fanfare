@@ -12,15 +12,15 @@ use crate::{GITHUB, class};
 
 const CARGO_ADD: &str = "cargo add fanfare";
 
-const EXAMPLE: &str = r#"fn deploy(services: &[&str]) -> io::Result<()> {
-    fanfare::step("deploying", || {
-        for (n, name) in services.iter().enumerate() {
-            fanfare::progress(n, services.len());
-            fanfare::activity(name);
+const EXAMPLE: &str = r#"fn deploy(scope: &Scope) -> io::Result<()> {
+    scope.step("deploying").run(|scope| {
+        for (n, name) in SERVICES.iter().enumerate() {
+            scope.progress(n, SERVICES.len());
+            scope.activity(name);
             restart(name)?;
         }
 
-        fanfare::result("all services restarted");
+        scope.result("all services restarted");
         Ok(())
     })
 }"#;
@@ -35,17 +35,21 @@ struct Demo {
 const FIRST: Demo = Demo {
     tab: "Steps",
     title: "Wrap what you already do",
-    about: "A step takes a closure and returns what it does. It fails if that is an error, and steps which are run inside of it are a part of it. One which isn't needed is skipped, with the reason.",
-    code: r#"fn release(key: Option<&str>) -> io::Result<()> {
-    fanfare::step("releasing", || {
-        fanfare::step("packaging", || package())?;
+    about: "A step runs a closure and returns what it does. It fails if that is an error. The closure is given the scope of the step, and what is started from that is a part of it. A step which isn't needed is skipped, with the reason.",
+    code: r#"fn release(
+    scope: &Scope,
+    key: Option<&str>,
+) -> io::Result<()> {
+    scope.step("releasing").run(|scope| {
+        scope.step("packaging").run(package)?;
+        let signing = scope.step("signing");
 
         let Some(key) = key else {
-            fanfare::skip("signing", "no key");
+            signing.skip("no key");
             return Ok(());
         };
 
-        fanfare::step("signing", || sign(key))
+        signing.run(|_| sign(key))
     })
 }"#,
 };
@@ -57,6 +61,7 @@ const DEMOS: &[Demo] = &[
         title: "Say how far it has come",
         about: "Progress is in items or bytes, with a total if there is one. It is fine to call it for every chunk of a download.",
         code: r#"fn download(
+    scope: &Scope,
     mut from: impl Read,
     size: Option<u64>,
 ) -> io::Result<Vec<u8>> {
@@ -71,7 +76,7 @@ const DEMOS: &[Demo] = &[
         }
 
         data.extend(chunk.iter().take(n));
-        fanfare::progress_bytes(data.len() as u64, size);
+        scope.progress_bytes(data.len() as u64, size);
     }
 }"#,
     },
@@ -94,12 +99,16 @@ for hint in report.hints() {
     Demo {
         tab: "Async",
         title: "Bring any runtime, or none",
-        about: "A future can be a step too. Futures are only polled, so there is no runtime to depend on. What is handed to another thread or spawned on its own stays a part of the step it came from.",
-        code: r#"async fn fetch(name: &str) -> io::Result<()> {
-    fanfare::step_async(format!("fetching {name}"), async {
-        spawn(fanfare::inherit_async(async {
-            fanfare::activity("downloading");
-        }));
+        about: "A future can be a step too. Futures are only polled, so there is no runtime to depend on. A scope can be cloned and sent along with what is spawned or run on another thread, which then reports to the same step.",
+        code: r#"async fn fetch(scope: Scope) -> io::Result<()> {
+    let step = scope.step("fetching");
+
+    step.run_async(async |scope| {
+        let spawned = scope.clone();
+
+        spawn(async move {
+            spawned.activity("downloading");
+        });
 
         Ok(())
     })
@@ -110,7 +119,7 @@ for hint in report.hints() {
         tab: "Schedulers",
         title: "Start and end tasks by hand",
         about: "An application with a scheduler of its own starts a group, and tells its tasks what happened to them. A task which is dropped before it was ended is cancelled.",
-        code: r#"let group = Group::start("ci", 2);
+        code: r#"let group = scope.group("ci", 2);
 
 let test = group.task("test");
 let clippy = group.task("clippy");
@@ -149,15 +158,15 @@ const HIGHLIGHTS: &[(&str, &str)] = &[
     ),
     (
         "Logs have a context",
-        "Events from tracing and log belong to the task or step they happened in, those of dependencies included.",
+        "Events from tracing and log are part of the output, those of dependencies included. Enter the span of a task, and they are shown with it.",
     ),
     (
         "Programs you run",
         "Pass on what a program printed as it is, in as many parts as it came.",
     ),
     (
-        "Libraries can join in",
-        "Progress and activity are plain functions which apply to whatever is going on. There is no handle to pass around.",
+        "Handles you pass around",
+        "A function takes the scope it reports to, which works the same for an app, a task or a step. Libraries and other threads can be given one too.",
     ),
     (
         "It doesn't panic",

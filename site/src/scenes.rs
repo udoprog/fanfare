@@ -63,18 +63,24 @@ const SERVE: Recording = recording!("serve", "examples/serve.rs", Some(Duration:
 
 const DIFF: Recording = recording!("results_diff", "examples/results.rs", None);
 
-const DEPLOY_ALL_CODE: &str = r#"Parallel::new("deploy")
+const DEPLOY_ALL_CODE: &str = r#"scope
+    .parallel("deploy")
     .at_once(args.at_once)
-    .run(SERVICES.map(|s| (s.name, s)), |_, service| deploy(service))
+    .run(SERVICES.map(|s| (s.name, s)), deploy)
 
-fn deploy(service: Service) -> Result<(), Error> {
+fn deploy(
+    scope: &Scope,
+    service: Service,
+) -> Result<(), Error> {
     if service.state == State::Frozen {
-        fanfare::skip_task("frozen until 2027-01-04");
+        scope.skip_task("frozen until 2027-01-04");
         return Ok(());
     }
 
-    fanfare::step("building", || build(&service))?;
-    fanfare::step("uploading", upload)?;
+    scope
+        .step("building")
+        .run(|scope| build(scope, &service))?;
+    scope.step("uploading").run(upload)?;
     // ..
 }
 
@@ -89,18 +95,20 @@ Errors::new().on(|error: &Error, report| {
     }
 })"#;
 
-const DEPLOY_CODE: &str = r#"fanfare::skip("migrating", "the schema is up to date");
+const DEPLOY_CODE: &str = r#"scope.step("migrating").skip("the schema is up to date");
+scope.step("switching traffic").run(switch_traffic)?;
 
-fanfare::step("switching traffic", || {
-    fanfare::activity("waiting for 2 of 3 replicas");
+fn switch_traffic(scope: &Scope) -> Result<()> {
+    scope.activity("waiting for 2 of 3 replicas");
     // ..
-    fanfare::warning("one replica was slow to start")
+    scope
+        .warning("one replica was slow to start")
         .hint("run `ship logs web` to see why");
-    fanfare::result("revision 42");
+    scope.result("revision 42");
     Ok(())
-})?;"#;
+}"#;
 
-const ASK_CODE: &str = r#"let confirm = Confirm::new(
+const ASK_CODE: &str = r#"let confirm = scope.confirm(
     format!(
         "publish {} for everyone to see?",
         service.name
@@ -109,20 +117,23 @@ const ASK_CODE: &str = r#"let confirm = Confirm::new(
 );
 
 if !confirm.ask_async().await? {
-    fanfare::skip_task("not to be published");
+    scope.skip_task("not to be published");
     return Ok(());
 }
 
-version = Input::new(
-    "which version?",
-    "pass `--yes` for the next one",
-)
-.default(version)
-.ask_async()
-.await?;"#;
+version = scope
+    .input(
+        "which version?",
+        "pass `--yes` for the next one",
+    )
+    .default(version)
+    .ask_async()
+    .await?;"#;
 
 const SERVE_CODE: &str = r#"fn serve(watch: &Watch, port: u16) -> Result<()> {
-    watch.build("build").run(|_| build(48, "plain"))?;
+    watch
+        .build("build")
+        .run(|scope| build(scope, 48, "plain"))?;
     watch.serving(format_args!(
         "http://127.0.0.1:{port}"
     ));
@@ -134,20 +145,25 @@ const SERVE_CODE: &str = r#"fn serve(watch: &Watch, port: u16) -> Result<()> {
                 "build",
                 format_args!("{path} changed"),
             )
-            .run(|_| build(pages, theme));
+            .run(|scope| build(scope, pages, theme));
     }
 
     // ..
 }"#;
 
-const DIFF_CODE: &str = r#"fn diff() {
+const DIFF_CODE: &str = r#"fn diff(scope: &Scope) {
     let new = WEB
         .replace("replicas = 2", "replicas = 3");
 
-    Diff::changed("services/web.toml", WEB, new)
-        .print();
-    Diff::created("services/cache.toml", CACHE)
-        .print();
+    scope.print(Diff::changed(
+        "services/web.toml",
+        WEB,
+        new,
+    ));
+    scope.print(Diff::created(
+        "services/cache.toml",
+        CACHE,
+    ));
 }"#;
 
 /// Whether the element has been in view, half of it at least.

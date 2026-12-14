@@ -1,12 +1,10 @@
 //! A terminal where `ship deploy` is run on the page, with the flags and the
 //! Ctrl-C of the visitor.
 
-use std::cell::OnceCell;
 use std::fmt;
 use std::future::poll_fn;
 use std::pin::pin;
 use std::process::ExitCode;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -185,7 +183,7 @@ impl fmt::Display for Prompt<'_> {
 
 /// A run, which is given up once this is dropped.
 struct Run {
-    interrupt: Rc<OnceCell<Interrupt>>,
+    interrupt: Interrupt,
     is_interrupted: bool,
     handle: AbortHandle,
 }
@@ -226,30 +224,24 @@ impl Live {
 
     fn start(&mut self, ctx: &Context<Self>) {
         let columns = ctx.props().columns;
-        let interrupt = Rc::new(OnceCell::new());
         let (handle, registration) = AbortHandle::new_pair();
 
         self.terminal = Self::terminal(columns, &self.flags);
         self.terminal.write(&format!("{HIDE_CURSOR}\r\n"));
         self.status = "Running";
 
+        let page = Arc::new(Page::new(columns));
+        let app = App::builder("ship").host(page.clone());
+        let app = ship::start(app, self.flags.clone());
+
         self.run = Some(Run {
-            interrupt: interrupt.clone(),
+            interrupt: app.interrupt(),
             is_interrupted: false,
             handle,
         });
 
-        let run = {
-            let terminal = self.terminal.clone();
-            let flags = self.flags.clone();
-
-            async move {
-                let page = Arc::new(Page::new(columns));
-                let app = App::builder("ship").host(page.clone());
-                let run = ship::run(app, flags, |current| _ = interrupt.set(current));
-                show_in(&terminal, &page, run).await
-            }
-        };
+        let terminal = self.terminal.clone();
+        let run = async move { show_in(&terminal, &page, ship::run(app)).await };
 
         let link = ctx.link().clone();
 
@@ -308,10 +300,8 @@ impl Component for Live {
                     return false;
                 };
 
-                if let Some(interrupt) = run.interrupt.get() {
-                    interrupt.set();
-                    run.is_interrupted = true;
-                }
+                run.interrupt.set();
+                run.is_interrupted = true;
             }
             Msg::Ended(code) => {
                 let is_interrupted = self.run.take().is_some_and(|run| run.is_interrupted);

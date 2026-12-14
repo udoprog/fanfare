@@ -6,7 +6,7 @@ mod deploy;
 use std::pin::pin;
 use std::process::ExitCode;
 
-use fanfare::{AppBuilder, Errors, Flags, Interrupt, Parallel};
+use fanfare::{App, AppBuilder, Errors, Flags, Scope};
 use futures_util::future::{Either, select};
 use gloo_timers::future::TimeoutFuture;
 
@@ -79,44 +79,48 @@ impl Error {
     }
 }
 
-/// Run `ship deploy` as `app`, where `started` gets what Ctrl-C sets.
-pub async fn run(app: AppBuilder, flags: Flags, started: impl FnOnce(Interrupt)) -> ExitCode {
+/// Start `ship` as `app`, which [`run`] then goes on with.
+pub fn start(app: AppBuilder, flags: Flags) -> App {
     let errors = Errors::new().on(|error: &Error, report| {
         if let Message::Building { name } = &error.message {
             report.hint(format!("run `ship build {name}` to try again"));
         }
     });
 
-    let body = async |_| {
-        started(Interrupt::current());
-
-        Parallel::new("deploy")
-            .at_once(2)
-            .run_async(SERVICES.map(|s| (s.name, s)), |_, service| deploy(service))
-            .await
-            .into_result()
-            .map(drop)
-    };
-
-    app.flags(flags)
-        .errors(errors)
-        .start()
-        .run_async(body)
-        .await
+    app.flags(flags).errors(errors).start()
 }
 
-async fn upload() -> Result {
+/// Run `ship deploy`.
+pub async fn run(app: App) -> ExitCode {
+    app.run_async(deploy_all).await
+}
+
+async fn deploy_all(scope: Scope) -> Result<(), fanfare::Error> {
+    scope
+        .parallel("deploy")
+        .at_once(2)
+        .run_async(SERVICES.map(|s| (s.name, s)), deploy)
+        .await
+        .into_result()
+        .map(drop)
+}
+
+async fn upload(scope: Scope) -> Result {
     for done in (0..24_000_000).step_by(600_000) {
-        fanfare::progress_bytes(done, 24_000_000);
-        work(25).await?;
+        scope.progress_bytes(done, 24_000_000);
+        work(&scope, 25).await?;
     }
 
     Ok(())
 }
 
+async fn restart(scope: Scope) -> Result {
+    work(&scope, 500).await
+}
+
 /// Stands in for the actual work, which ends early after Ctrl-C.
-async fn work(millis: u32) -> Result {
-    let interrupt = Interrupt::current();
+async fn work(scope: &Scope, millis: u32) -> Result {
+    let interrupt = scope.interrupt();
 
     match select(TimeoutFuture::new(millis), pin!(interrupt.wait_async())).await {
         Either::Left(..) => Ok(()),

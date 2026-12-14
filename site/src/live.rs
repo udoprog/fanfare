@@ -10,8 +10,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use fanfare::host::{self, Host};
-use fanfare::{Flags, Interrupt};
+use fanfare::host::Host;
+use fanfare::{App, Flags, Interrupt};
 use futures_util::future::{AbortHandle, Abortable, Either, select};
 use gloo_timers::future::TimeoutFuture;
 use wasm_bindgen_futures::spawn_local;
@@ -113,13 +113,12 @@ fn now() -> f64 {
         .map_or(0.0, |performance| performance.now())
 }
 
-/// Run an application in `terminal`, and redraw it for as long as it runs.
-async fn run_in<T>(terminal: &TerminalHandle, columns: u16, run: impl Future<Output = T>) -> T {
-    let page = Arc::new(Page::new(columns));
+/// Show what `run` does in `page`, and redraw it for as long as it runs.
+async fn show_in<T>(terminal: &TerminalHandle, page: &Page, run: impl Future<Output = T>) -> T {
     let mut run = pin!(run);
 
     let run = poll_fn(|cx| {
-        let poll = host::run_in(page.clone(), || run.as_mut().poll(cx));
+        let poll = run.as_mut().poll(cx);
         page.show(terminal);
         poll
     });
@@ -245,8 +244,10 @@ impl Live {
             let flags = self.flags.clone();
 
             async move {
-                let run = ship::run(flags, |current| _ = interrupt.set(current));
-                run_in(&terminal, columns, run).await
+                let page = Arc::new(Page::new(columns));
+                let app = App::builder("ship").host(page.clone());
+                let run = ship::run(app, flags, |current| _ = interrupt.set(current));
+                show_in(&terminal, &page, run).await
             }
         };
 

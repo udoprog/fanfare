@@ -36,7 +36,7 @@ use tracing_core::dispatcher::{self, DefaultGuard, Dispatch};
 use self::presenter::Presenter;
 use crate::describe::{Scope, inherit_async};
 use crate::error::Error;
-use crate::host::{self, Host};
+use crate::host::Host;
 use crate::log::Filter;
 use crate::model::{Current, Entered, Level};
 use crate::prompt::Keyboard;
@@ -156,6 +156,7 @@ impl App {
             accent: Accent::default(),
             flags: Flags::default(),
             errors: Errors::new(),
+            host: None,
         }
     }
 
@@ -305,6 +306,7 @@ pub struct AppBuilder {
     flags: Flags,
     errors: Errors,
     crates: Vec<String>,
+    host: Option<Arc<dyn Host>>,
 }
 
 impl AppBuilder {
@@ -396,6 +398,13 @@ impl AppBuilder {
         self
     }
 
+    /// Run in something other than this process, see [`Host`].
+    #[doc(hidden)]
+    pub fn host(mut self, host: Arc<dyn Host>) -> Self {
+        self.host = Some(host);
+        self
+    }
+
     /// Start the application.
     ///
     /// This is to be called once, from `main`. It looks at the terminal and the
@@ -413,8 +422,8 @@ impl AppBuilder {
     /// app.step("building").ok();
     /// assert_eq!(app.end(Ok::<_, Error>(())), ExitCode::SUCCESS);
     /// ```
-    pub fn start(self) -> App {
-        if let Some(host) = host::for_run() {
+    pub fn start(mut self) -> App {
+        if let Some(host) = self.host.take() {
             let (mut app, filter) = App::new(self, hosted::outside(&host));
             app.dispatch = Some(hosted::install(&host, &app.presenter, filter));
             return app;

@@ -6,7 +6,7 @@ mod deploy;
 use std::pin::pin;
 use std::process::ExitCode;
 
-use fanfare::{App, Errors, Flags, Interrupt, Parallel};
+use fanfare::{AppBuilder, Errors, Flags, Interrupt, Parallel};
 use futures_util::future::{Either, select};
 use gloo_timers::future::TimeoutFuture;
 
@@ -79,8 +79,8 @@ impl Error {
     }
 }
 
-/// Run `ship deploy`, where `started` gets what Ctrl-C sets.
-pub async fn run(flags: Flags, started: impl FnOnce(Interrupt)) -> ExitCode {
+/// Run `ship deploy` as `app`, where `started` gets what Ctrl-C sets.
+pub async fn run(app: AppBuilder, flags: Flags, started: impl FnOnce(Interrupt)) -> ExitCode {
     let errors = Errors::new().on(|error: &Error, report| {
         if let Message::Building { name } = &error.message {
             report.hint(format!("run `ship build {name}` to try again"));
@@ -98,8 +98,7 @@ pub async fn run(flags: Flags, started: impl FnOnce(Interrupt)) -> ExitCode {
             .map(drop)
     };
 
-    App::builder("ship")
-        .flags(flags)
+    app.flags(flags)
         .errors(errors)
         .start()
         .run_async(body)

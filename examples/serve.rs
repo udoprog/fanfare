@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use fanfare::{App, Flags, Interrupt, Watch};
+use fanfare::{App, AppBuilder, Flags, Interrupt, Watch};
 
 /// Serve a site of documentation, and build it again when it changes.
 #[derive(Parser)]
@@ -33,12 +33,11 @@ const CHANGES: [(u64, &str, usize, &str); 4] = [
 ];
 
 fn main() -> ExitCode {
-    run(Args::parse())
+    run(App::builder("quill"), Args::parse())
 }
 
-pub fn run(args: Args) -> ExitCode {
-    App::builder("quill")
-        .flags(args.flags)
+pub fn run(app: AppBuilder, args: Args) -> ExitCode {
+    app.flags(args.flags)
         .start()
         .run(|_| Watch::start("serve").run(|watch| serve(watch, args.port)))
 }

@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use fanfare::{App, Confirm, Flags, Input, Interrupt, Parallel, Secret};
+use fanfare::{App, AppBuilder, Confirm, Flags, Input, Interrupt, Parallel, Secret};
 use tokio::time::sleep;
 
 /// Publish the image of every service.
@@ -56,16 +56,16 @@ const REGISTRY: &str = "registry.example.com";
 async fn main() -> ExitCode {
     let token = env::var("SHIP_TOKEN").ok();
 
-    run(Args {
+    let args = Args {
         token,
         ..Args::parse()
-    })
-    .await
+    };
+
+    run(App::builder("ship"), args).await
 }
 
-pub async fn run(args: Args) -> ExitCode {
-    App::builder("ship")
-        .flags(args.flags)
+pub async fn run(app: AppBuilder, args: Args) -> ExitCode {
+    app.flags(args.flags)
         .start()
         .run_async(|_| publish_all(args.yes, args.token.as_deref()))
         .await

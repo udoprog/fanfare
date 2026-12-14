@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use fanfare::{App, Flags, Interrupt};
+use fanfare::{App, AppBuilder, Flags, Interrupt};
 
 /// Deploy a service, and log what happens.
 #[derive(Parser)]
@@ -22,12 +22,12 @@ pub struct Args {
 }
 
 fn main() -> ExitCode {
-    run(Args::parse())
+    run(App::builder("ship"), Args::parse())
 }
 
-pub fn run(args: Args) -> ExitCode {
+pub fn run(app: AppBuilder, args: Args) -> ExitCode {
     // This crate isn't called `ship`, so it has to be named.
-    let app = App::builder("ship").crates([env!("CARGO_CRATE_NAME")]);
+    let app = app.crates([env!("CARGO_CRATE_NAME")]);
 
     app.flags(args.flags).start().run(|_| {
         tracing::debug!(path = "/srv/shop/ship.toml", "found settings");

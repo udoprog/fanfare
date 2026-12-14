@@ -3,6 +3,7 @@
 use std::process::ExitCode;
 
 use clap::Parser;
+use fanfare::App;
 
 use crate::simulation::{self, Answer, Screen, Written};
 
@@ -33,10 +34,13 @@ mod results;
 mod serve;
 #[allow(dead_code)]
 mod start {
+    use fanfare::AppBuilder;
+
     include!("../../examples/start.rs");
 
-    pub fn run() -> ExitCode {
-        main()
+    /// What `main` does, which the manual shows and so makes the app by itself.
+    pub fn run(app: AppBuilder) -> ExitCode {
+        app.start().run(|_| fanfare::step("deploy web", deploy))
     }
 }
 
@@ -96,6 +100,16 @@ impl Cast {
     }
 }
 
+/// The app which `main` of an example makes.
+macro_rules! app {
+    (serve) => {
+        App::builder("quill")
+    };
+    ($example:ident) => {
+        App::builder("ship")
+    };
+}
+
 macro_rules! cast {
     ($name:literal, $screen:expr, $example:ident $($arg:literal)*, $code:literal) => {
         Cast {
@@ -103,7 +117,7 @@ macro_rules! cast {
             code: $code,
             run: || {
                 let args = $example::Args::parse_from(["ship", $($arg),*]);
-                simulation::run($screen, || $example::run(args))
+                simulation::run($screen, |host| $example::run(app!($example).host(host), args))
             },
         }
     };
@@ -116,7 +130,9 @@ macro_rules! cast_async {
             code: $code,
             run: || {
                 let args = $example::Args::parse_from(["ship"]);
-                simulation::run_async($screen, $answers, $example::run(args))
+                simulation::run_async($screen, $answers, |host| {
+                    $example::run(app!($example).host(host), args)
+                })
             },
         }
     };
@@ -150,12 +166,12 @@ pub const MANUAL: [Cast; 13] = [
     Cast {
         name: "start",
         code: 0,
-        run: || simulation::run(TERMINAL, start::run),
+        run: || simulation::run(TERMINAL, |host| start::run(app!(start).host(host))),
     },
     Cast {
         name: "start_plain",
         code: 0,
-        run: || simulation::run(PLAIN, start::run),
+        run: || simulation::run(PLAIN, |host| start::run(app!(start).host(host))),
     },
     cast_async!("ask_plain", PLAIN, ask, &[], 1),
     cast_async!("ask_refused", TERMINAL, ask, &REFUSED, 0),

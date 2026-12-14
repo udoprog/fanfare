@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use because::Context;
 use clap::Parser;
-use fanfare::{App, Errors, Flags, Interrupt, Parallel};
+use fanfare::{App, AppBuilder, Errors, Flags, Interrupt, Parallel};
 
 /// Deploy every service.
 #[derive(Parser)]
@@ -80,19 +80,17 @@ enum Source {
 }
 
 fn main() -> ExitCode {
-    run(Args::parse())
+    run(App::builder("ship"), Args::parse())
 }
 
-pub fn run(args: Args) -> ExitCode {
+pub fn run(app: AppBuilder, args: Args) -> ExitCode {
     let errors = Errors::new().on(|error: &Error, report| {
         if let Message::Compiling { name } = &error.message {
             report.hint(format!("run `ship build {name}` to build it on its own"));
         }
     });
 
-    let app = App::builder("ship").flags(args.flags).errors(errors);
-
-    app.start().run(|_| {
+    app.flags(args.flags).errors(errors).start().run(|_| {
         Parallel::new("deploy")
             .at_once(args.at_once)
             .run(SERVICES.map(|s| (s.name, s)), |_, service| deploy(service))

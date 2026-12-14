@@ -1472,19 +1472,11 @@ impl Host for Page {
     }
 }
 
-/// Polls a run in `page`.
-fn poll_in<F>(page: &Arc<Page>, future: std::pin::Pin<&mut F>) -> Poll<F::Output>
-where
-    F: Future,
-{
-    host::run_in(page.clone(), || poll(future))
-}
-
 #[test]
 fn asking_in_a_host() {
     let page = Arc::new(Page::default());
 
-    let app = host::run_in(page.clone(), || app().start());
+    let app = app().host(page.clone()).start();
 
     let mut future = pin!(app.run_async(async |_| {
         let deploy = Parallel::new("deploy").at_once(3);
@@ -1513,12 +1505,12 @@ fn asking_in_a_host() {
 
     // The other question waits for its turn, and what is over for the answer.
     for _ in 0..3 {
-        assert!(poll_in(&page, future.as_mut()).is_pending());
+        assert!(poll(future.as_mut()).is_pending());
         page.assert_shown(asked);
     }
 
     page.type_lines(["", "118"].map(Some));
-    assert!(poll_in(&page, future.as_mut()).is_pending());
+    assert!(poll(future.as_mut()).is_pending());
 
     page.assert_shown(
         "
@@ -1529,7 +1521,7 @@ fn asking_in_a_host() {
     );
 
     page.type_lines(["42", "", "hunter2"].map(Some));
-    let code = poll_in(&page, future.as_mut());
+    let code = poll(future.as_mut());
     assert_eq!(code, Poll::Ready(ExitCode::SUCCESS));
     assert_eq!(page.secrets.load(Ordering::Relaxed), 2);
     assert!(!page.screen.text().contains("hunter2"));
@@ -1539,7 +1531,7 @@ fn asking_in_a_host() {
 fn leaving_the_terminal_to_a_program_in_a_host() {
     let page = Arc::new(Page::default());
 
-    let app = host::run_in(page.clone(), || app().start());
+    let app = app().host(page.clone()).start();
 
     let mut future = pin!(app.run_async(async |scope| {
         let group = scope.group("deploy", 2);
@@ -1574,7 +1566,7 @@ fn leaving_the_terminal_to_a_program_in_a_host() {
         Ok::<_, Error>(())
     }));
 
-    let code = poll_in(&page, future.as_mut());
+    let code = poll(future.as_mut());
     assert_eq!(code, Poll::Ready(ExitCode::SUCCESS));
 }
 
@@ -1582,7 +1574,7 @@ fn leaving_the_terminal_to_a_program_in_a_host() {
 fn giving_up_on_a_question_in_a_host() {
     let page = Arc::new(Page::default());
 
-    let app = host::run_in(page.clone(), || app().start());
+    let app = app().host(page.clone()).start();
 
     let mut future = pin!(app.run_async(async |_| {
         let confirm = Confirm::new("sure?", "pass `--yes`");
@@ -1610,7 +1602,7 @@ fn giving_up_on_a_question_in_a_host() {
         Err::<(), _>(error)
     }));
 
-    let code = poll_in(&page, future.as_mut());
+    let code = poll(future.as_mut());
     assert_eq!(code, Poll::Ready(ExitCode::from(130)));
     page.assert_shown(&"?    ask sure? [y/N] \n".repeat(3));
 }
@@ -1825,7 +1817,7 @@ fn a_question_to_an_app_which_is_over_fails() {
     }
 
     let page = Arc::new(Page::default());
-    let app = host::run_in(page.clone(), || app().start());
+    let app = app().host(page.clone()).start();
     let scope = Scope::clone(&app);
     drop(app);
 

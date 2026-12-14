@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use fanfare::{App, Cell, Diff, Flags, Interrupt, List, Table};
+use fanfare::{App, AppBuilder, Cell, Diff, Flags, Interrupt, List, Table};
 
 /// Look at what is deployed.
 #[derive(Parser)]
@@ -53,14 +53,11 @@ const WEB: &str = "image = \"web\"\nport = 8080\nreplicas = 2\ntimeout = \"30s\"
 const CACHE: &str = "image = \"cache\"\nreplicas = 1\n";
 
 fn main() -> ExitCode {
-    run(Args::parse())
+    run(App::builder("ship"), Args::parse())
 }
 
-pub fn run(args: Args) -> ExitCode {
-    App::builder("ship")
-        .flags(args.flags)
-        .start()
-        .run(|_| show(args.command))
+pub fn run(app: AppBuilder, args: Args) -> ExitCode {
+    app.flags(args.flags).start().run(|_| show(args.command))
 }
 
 fn show(command: Command) -> io::Result<()> {

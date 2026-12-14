@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use fanfare::{App, Flags, Interrupt, Parallel};
+use fanfare::{App, AppBuilder, Flags, Interrupt, Parallel};
 use tokio::time::sleep;
 
 /// Download the images of every service.
@@ -37,15 +37,11 @@ const IMAGES: [Image; 6] = [
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    run(Args::parse()).await
+    run(App::builder("ship"), Args::parse()).await
 }
 
-pub async fn run(args: Args) -> ExitCode {
-    App::builder("ship")
-        .flags(args.flags)
-        .start()
-        .run_async(|_| pull())
-        .await
+pub async fn run(app: AppBuilder, args: Args) -> ExitCode {
+    app.flags(args.flags).start().run_async(|_| pull()).await
 }
 
 async fn pull() -> Result<(), fanfare::Error> {

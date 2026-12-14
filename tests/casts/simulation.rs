@@ -2,14 +2,13 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write;
-use std::future::poll_fn;
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::process;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
-use fanfare::host::{self, Host};
+use fanfare::host::Host;
 use tokio::runtime;
 use tokio::time::{Instant, sleep};
 
@@ -43,8 +42,8 @@ pub struct Answer {
     pub typed: &'static str,
 }
 
-/// Run something which uses threads.
-pub fn run<T>(screen: Screen, f: impl FnOnce() -> T) -> (T, Written) {
+/// Run something which uses threads in the host it is given.
+pub fn run<T>(screen: Screen, f: impl FnOnce(Arc<dyn Host>) -> T) -> (T, Written) {
     let threads = Arc::new(Threads {
         screen: Recording::new(screen),
         state: Mutex::new(State::default()),
@@ -53,18 +52,21 @@ pub fn run<T>(screen: Screen, f: impl FnOnce() -> T) -> (T, Written) {
     });
 
     threads.lock().members.insert(thread::current().id());
-    let output = host::run_in(threads.clone(), f);
+    let output = f(threads.clone());
     let written = threads.screen.written();
     (output, written)
 }
 
-/// Run a future which waits with `tokio`. There is nobody to ask without any
-/// `answers`.
-pub fn run_async<T>(
+/// Run a future which waits with `tokio` in the host it is given. There is nobody
+/// to ask without any `answers`.
+pub fn run_async<F>(
     screen: Screen,
     answers: &[Answer],
-    future: impl Future<Output = T>,
-) -> (T, Written) {
+    f: impl FnOnce(Arc<dyn Host>) -> F,
+) -> (F::Output, Written)
+where
+    F: Future,
+{
     // NB: The clock of a paused runtime goes on to what is waited for next once
     // there is nothing else to do.
     let runtime = runtime::Builder::new_current_thread()
@@ -81,9 +83,7 @@ pub fn run_async<T>(
             answers: Mutex::new(answers.iter().copied().collect()),
         });
 
-        let mut future = pin!(future);
-        let output = poll_fn(|cx| host::run_in(paused.clone(), || future.as_mut().poll(cx))).await;
-
+        let output = f(paused.clone()).await;
         (output, paused.screen.written())
     })
 }

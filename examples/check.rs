@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use fanfare::{App, Diagnostic, Flags, Interrupt, Severity};
+use fanfare::{App, AppBuilder, Diagnostic, Flags, Interrupt, Severity};
 
 /// Check the manifest of every service.
 #[derive(Parser)]
@@ -42,12 +42,11 @@ const MANIFESTS: [(&str, &str); 4] = [
 ];
 
 fn main() -> ExitCode {
-    run(Args::parse())
+    run(App::builder("ship"), Args::parse())
 }
 
-pub fn run(args: Args) -> ExitCode {
-    App::builder("ship")
-        .flags(args.flags)
+pub fn run(app: AppBuilder, args: Args) -> ExitCode {
+    app.flags(args.flags)
         .start()
         .run(|_| fanfare::step("check", || check_all(args.strict)))
 }

@@ -4,12 +4,14 @@
 //! This is not a part of the API. It is public for the tools of fanfare itself,
 //! and any release can change it.
 
-use std::cell::Cell;
 use std::future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+
+use crate::describe::Scope;
+use crate::model::Current;
 
 /// What an [`App`](crate::App) is run in.
 ///
@@ -64,45 +66,31 @@ pub trait Host: Send + Sync {
     fn join(&self) {}
 }
 
-thread_local! {
-    static HOST: Cell<Option<Arc<dyn Host>>> = const { Cell::new(None) };
-}
+/// Have what `scope` runs in know of the thread which is about to be spawned to
+/// run `f`. This does nothing for a process.
+pub fn thread<T, F>(scope: &Scope, f: F) -> impl FnOnce() -> T + use<T, F>
+where
+    F: FnOnce() -> T,
+{
+    let thread = Thread::spawn(scope.0.as_ref().and_then(Current::host));
 
-/// Have any [`App`](crate::App) which `f` runs on this thread run in `host`.
-pub fn run_in<T>(host: Arc<dyn Host>, f: impl FnOnce() -> T) -> T {
-    struct Reset(Option<Arc<dyn Host>>);
-
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            _ = HOST.try_with(|cell| cell.replace(self.0.take()));
-        }
+    move || {
+        // Dropped after everything else.
+        let thread = thread;
+        thread.enter();
+        f()
     }
-
-    let previous = HOST.try_with(|cell| cell.replace(Some(host)));
-    let _reset = Reset(previous.ok().flatten());
-    f()
-}
-
-/// What a run which is started on this thread is to run in.
-pub(crate) fn for_run() -> Option<Arc<dyn Host>> {
-    let host = HOST.try_with(|cell| {
-        let host = cell.take();
-        cell.set(host.clone());
-        host
-    });
-
-    host.ok().flatten()
 }
 
 /// A thread which is about to be spawned, until this is dropped.
-pub(crate) struct Thread(Option<(Arc<dyn Host>, u64)>);
+struct Thread(Option<(Arc<dyn Host>, u64)>);
 
 impl Thread {
-    pub(crate) fn spawn(host: Option<&Arc<dyn Host>>) -> Self {
+    fn spawn(host: Option<&Arc<dyn Host>>) -> Self {
         Self(host.map(|host| (host.clone(), host.spawn())))
     }
 
-    pub(crate) fn enter(&self) {
+    fn enter(&self) {
         if let Some((host, id)) = &self.0 {
             host.enter(*id);
         }

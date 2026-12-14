@@ -14,7 +14,7 @@ use tracing_core::dispatcher::{self, DefaultGuard, Dispatch};
 
 use crate::diagnostic::Diagnostic;
 use crate::error::Error;
-use crate::host::Thread;
+use crate::host;
 use crate::line::format_bytes;
 use crate::log::scoped_dispatch;
 use crate::model::{
@@ -404,15 +404,11 @@ where
     F: FnOnce() -> T,
 {
     let surroundings = Surroundings::of(scope);
-    let thread = Thread::spawn(scope.0.as_ref().and_then(Current::host));
 
-    move || {
-        // Dropped after everything else.
-        let thread = thread;
-        thread.enter();
+    host::thread(scope, move || {
         let _entered = surroundings.enter();
         f()
-    }
+    })
 }
 
 /// Make a future part of the current task or step, wherever it is polled.

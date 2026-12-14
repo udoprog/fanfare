@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use fanfare::{App, Flags, Interrupt};
+use fanfare::{App, AppBuilder, Flags, Interrupt, Scope, host};
 
 /// Deploy a service.
 #[derive(Parser)]
@@ -39,17 +39,16 @@ const ASSETS: [&str; 5] = [
 const IMAGE_SIZE: u64 = 48_200_000;
 
 fn main() -> ExitCode {
-    run(Args::parse())
+    run(App::builder("ship"), Args::parse())
 }
 
-pub fn run(args: Args) -> ExitCode {
-    App::builder("ship")
-        .flags(args.flags)
+pub fn run(app: AppBuilder, args: Args) -> ExitCode {
+    app.flags(args.flags)
         .start()
-        .run(|_| fanfare::step(format!("deploy {}", args.service), deploy))
+        .run(|scope| scope.step(format!("deploy {}", args.service)).run(deploy))
 }
 
-fn deploy() -> Result<()> {
+fn deploy(scope: &Scope) -> Result<()> {
     fanfare::step("reading manifests", || {
         work(400)?;
         fanfare::result("3 changed");
@@ -57,7 +56,7 @@ fn deploy() -> Result<()> {
     })?;
 
     fanfare::step("building", build)?;
-    fanfare::step("uploading", upload)?;
+    scope.step("uploading").run(upload)?;
     fanfare::skip("migrating", "the schema is up to date");
 
     fanfare::step("switching traffic", || {
@@ -92,10 +91,13 @@ fn build() -> Result<()> {
 }
 
 /// Both are uploaded at once, so one of them goes on a thread of its own.
-fn upload() -> Result<()> {
-    thread::scope(|scope| {
-        let assets = scope.spawn(fanfare::inherit(|| fanfare::step("assets", upload_assets)));
-        let image = fanfare::step("image", upload_image);
+fn upload(scope: &Scope) -> Result<()> {
+    thread::scope(|threads| {
+        let assets = || scope.step("assets").run(|_| upload_assets());
+
+        // `host::thread` is only there for recording this, and not needed otherwise.
+        let assets = threads.spawn(host::thread(scope, assets));
+        let image = scope.step("image").run(|_| upload_image());
 
         match assets.join() {
             Ok(assets) => assets.and(image),

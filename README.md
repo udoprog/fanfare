@@ -174,7 +174,7 @@ fn publish(is_public: bool) -> io::Result<()> {
     })
 }
 
-let (result, described) = testing::record(|| publish(false));
+let (result, described) = testing::record(|_| publish(false));
 assert!(result.is_ok());
 
 let step = described.task("publishing").step("uploading");

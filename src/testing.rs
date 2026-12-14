@@ -1,9 +1,12 @@
 //! What was described, for tests of applications.
 //!
-//! [`record`] runs a closure and [`record_async`] a future, and both return what
-//! was described meanwhile. A test asks that for a task or step by its name, and
-//! how it went. How any of it looks in a terminal is not part of it, so a new
+//! A [`Recorder`] is a [`Scope`] to give to what is tested, and returns what was
+//! described once it is ended. A test asks that for a task or step by its name,
+//! and how it went. How any of it looks in a terminal is not part of it, so a new
 //! look doesn't break a test.
+//!
+//! [`record`] is a short form which runs a closure, and [`record_async`] one for
+//! a future.
 //!
 //! What the command was run for, such as a [`List`], is in
 //! [`Described::results`].
@@ -16,28 +19,28 @@
 //! ```
 //! use std::io;
 //!
-//! use fanfare::testing::{self, Outcome};
+//! use fanfare::Scope;
+//! use fanfare::testing::{Outcome, Recorder};
 //!
-//! fn build(repo: &str, changed: bool) -> io::Result<()> {
-//!     fanfare::step(repo, || {
+//! fn build(scope: &Scope, repo: &str, changed: bool) -> io::Result<()> {
+//!     scope.step(repo).run(|scope| {
+//!         let step = scope.step("cargo build");
+//!
 //!         if !changed {
-//!             fanfare::skip("cargo build", "nothing changed");
+//!             step.skip("nothing changed");
 //!             return Ok(());
 //!         }
 //!
-//!         fanfare::step("cargo build", || {
-//!             fanfare::warning("no license file");
-//!             Ok(())
-//!         })
+//!         step.warning("no license file");
+//!         step.ok();
+//!         Ok(())
 //!     })
 //! }
 //!
-//! let (result, described) = testing::record(|| {
-//!     build("repos/a", false)?;
-//!     build("repos/b", true)
-//! });
-//!
-//! assert!(result.is_ok());
+//! let recorder = Recorder::new();
+//! build(&recorder, "repos/a", false)?;
+//! build(&recorder, "repos/b", true)?;
+//! let described = recorder.end();
 //!
 //! let step = described.task("repos/a").step("cargo build");
 //! assert_eq!(step.outcome(), Outcome::Skipped("nothing changed"));
@@ -45,6 +48,7 @@
 //! let step = described.task("repos/b").step("cargo build");
 //! assert_eq!(step.outcome(), Outcome::Ok);
 //! assert_eq!(step.warnings(), ["no license file"]);
+//! # io::Result::Ok(())
 //! ```
 //!
 //! # Questions
@@ -55,37 +59,49 @@
 //!
 //! # Threads
 //!
-//! Tests which run at the same time don't see each other. A thread started by
-//! what is recorded takes part through [`inherit`] or [`inherit_async`], as it
-//! has to outside of tests. What it describes once the recording is over is
-//! ignored.
+//! Tests which run at the same time don't see each other. What another thread
+//! reports through a [`Scope`] of the recorder is recorded like anything else,
+//! and is ignored once the recorder has ended.
+//!
+//! Functions such as [`warning()`](crate::warning()) have no scope, and are only
+//! recorded in what [`record`] and [`record_async`] run. A thread started there
+//! takes part through [`inherit`] or [`inherit_async`], as it has to outside of
+//! tests.
 //!
 //! # Ctrl-C
 //!
-//! What is recorded stops as it does after Ctrl-C once [`Interrupt::current`] is
-//! set in it:
+//! What is recorded stops as it does after Ctrl-C once [`Scope::interrupt`] of
+//! the recorder is set:
 //!
 //! ```
 //! use std::io;
 //!
-//! use fanfare::Interrupt;
-//! use fanfare::testing::{self, Outcome};
+//! use fanfare::Scope;
+//! use fanfare::testing::{Outcome, Recorder};
 //!
-//! let (_, described) = testing::record(|| {
-//!     fanfare::step("uploading", || {
-//!         Interrupt::current().set();
-//!         Err::<(), _>(io::Error::other("interrupted"))
+//! fn upload(scope: &Scope) -> io::Result<()> {
+//!     scope.step("uploading").run(|scope| {
+//!         if scope.interrupt().is_set() {
+//!             return Err(io::Error::other("interrupted"));
+//!         }
+//!
+//!         Ok(())
 //!     })
-//! });
+//! }
 //!
+//! let recorder = Recorder::new();
+//! recorder.interrupt().set();
+//! assert!(upload(&recorder).is_err());
+//!
+//! let described = recorder.end();
 //! assert_eq!(described.task("uploading").outcome(), Outcome::Cancelled);
 //! ```
 //!
 //! # Log events
 //!
-//! Events from `tracing` are recorded at every level, for as long as no other
-//! subscriber is put in place by what is recorded. Those of other threads are
-//! too, if they take part as above.
+//! Events from `tracing` are recorded in what [`record`] and [`record_async`]
+//! run, at every level, for as long as no other subscriber is put in place by it.
+//! Those of other threads are too, if they take part through [`inherit`].
 //!
 //! Nothing global is installed for this, so events from the `log` crate are not
 //! seen, since it only has a global logger. Tests which need them can install one
@@ -100,7 +116,7 @@
 //! // Only once for all tests.
 //! LogTracer::init()?;
 //!
-//! let (_, described) = testing::record(|| {
+//! let (_, described) = testing::record(|_| {
 //!     fanfare::step("updating", || {
 //!         thread::scope(|scope| {
 //!             scope.spawn(fanfare::inherit(|| tracing::info!("from a thread")));
@@ -125,6 +141,7 @@
 use std::collections::HashMap;
 use std::fmt::{self, Write};
 use std::mem;
+use std::ops::Deref;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -132,7 +149,7 @@ use tracing_core::dispatcher::{self, Dispatch};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::Registry;
 
-use crate::describe::{inherit_async, text};
+use crate::describe::{Scope, inherit_async, text};
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::error::Error;
 use crate::log::LogLayer;
@@ -148,37 +165,41 @@ use crate::report::Errors;
 
 /// Run `f`, and return what it does along with what it described.
 ///
-/// Tasks and steps which are still running when it returns are cancelled.
+/// It is given the [`Scope`] of a [`Recorder`], which is ended once it returns.
+/// Tasks and steps which are still running by then are cancelled.
 ///
 /// # Examples
 ///
 /// ```
 /// use fanfare::testing;
 ///
-/// let (count, described) = testing::record(|| {
-///     fanfare::warning("no license file");
+/// let (count, described) = testing::record(|scope| {
+///     scope.warning("no license file");
 ///     3
 /// });
 ///
 /// assert_eq!(count, 3);
 /// assert_eq!(described.warnings(), ["no license file"]);
 /// ```
-pub fn record<T>(f: impl FnOnce() -> T) -> (T, Described) {
+pub fn record<T>(f: impl FnOnce(&Scope) -> T) -> (T, Described) {
     Recorder::new().record(f)
 }
 
-/// Run a future, and return what it does along with what it described.
+/// Run the future `f` returns, and return what it does along with what it
+/// described.
 ///
 /// This is [`record`] for a future. Any async runtime will do.
 ///
 /// # Examples
 ///
 /// ```
+/// use std::io;
+///
 /// use fanfare::testing::{self, Outcome};
 ///
 /// async fn fetches() {
-///     let (result, described) = testing::record_async(async {
-///         fanfare::step_async("fetching", async { std::io::Result::Ok(()) }).await
+///     let (result, described) = testing::record_async(async |scope| {
+///         scope.step("fetching").run_async(async |_| io::Result::Ok(())).await
 ///     })
 ///     .await;
 ///
@@ -186,57 +207,78 @@ pub fn record<T>(f: impl FnOnce() -> T) -> (T, Described) {
 ///     assert_eq!(described.task("fetching").outcome(), Outcome::Ok);
 /// }
 /// ```
-pub async fn record_async<F>(future: F) -> (F::Output, Described)
+pub async fn record_async<F>(f: impl FnOnce(Scope) -> F) -> (F::Output, Described)
 where
     F: Future,
 {
-    Recorder::new().record_async(future).await
+    Recorder::new().record_async(f).await
 }
 
-/// Records what is described, for an application which asks the user something or
-/// knows something about its errors.
+/// Records what is reported to it, until it is ended.
 ///
-/// Without either, [`record`] and [`record_async`] are all that is needed.
+/// This dereferences to a [`Scope`] which is outside of any task, so give it to
+/// what is tested. It belongs to neither the process nor the thread: there can be
+/// several at once, and any thread can report to one.
 ///
 /// # Examples
 ///
 /// ```
 /// use std::io;
 ///
-/// use fanfare::Errors;
-/// use fanfare::testing::Recorder;
+/// use fanfare::testing::{Outcome, Recorder};
+/// use fanfare::{Errors, Scope};
+///
+/// fn fetch(scope: &Scope) -> io::Result<()> {
+///     scope.step("fetching").run(|_| Err(io::Error::other("offline")))
+/// }
 ///
 /// let errors = Errors::new().on(|_: &io::Error, report| report.hint("try again"));
 ///
-/// let (_, described) = Recorder::new()
-///     .errors(errors)
-///     .record(|| fanfare::step("fetching", || Err::<(), _>(io::Error::other("offline"))));
+/// let recorder = Recorder::new().errors(errors);
+/// assert!(fetch(&recorder).is_err());
+/// let described = recorder.end();
 ///
+/// assert_eq!(described.task("fetching").outcome(), Outcome::Failed);
 /// assert_eq!(described.task("fetching").hints(), ["try again"]);
 /// ```
-#[derive(Default)]
+#[must_use = "what was described is returned by `end`"]
 pub struct Recorder {
-    errors: Option<Errors>,
-    answers: Vec<(String, String)>,
+    state: Arc<State>,
+    scope: Scope,
 }
 
 impl Recorder {
-    /// Construct a recorder which knows nothing about any error.
+    /// Start a recorder which knows nothing about any error.
     ///
     /// # Examples
     ///
     /// ```
     /// use fanfare::testing::Recorder;
     ///
-    /// let (_, described) = Recorder::new().record(|| fanfare::hint("try again"));
-    /// assert_eq!(described.hints(), ["try again"]);
+    /// let recorder = Recorder::new();
+    /// recorder.hint("try again");
+    /// assert_eq!(recorder.end().hints(), ["try again"]);
     /// ```
     pub fn new() -> Self {
-        Self::default()
+        Self::with_state(Arc::default(), None)
+    }
+
+    fn with_state(state: Arc<State>, errors: Option<Errors>) -> Self {
+        let sink = Arc::new(Recording {
+            state: state.clone(),
+            errors,
+        });
+
+        Self {
+            state,
+            scope: Scope(Some(Current::new(sink, None))),
+        }
     }
 
     /// Use what the application knows about its errors, which is where hints
     /// come from.
+    ///
+    /// It isn't used by what was started before this.
     ///
     /// # Examples
     ///
@@ -247,9 +289,8 @@ impl Recorder {
     /// let recorder = Recorder::new().errors(Errors::new());
     /// # drop(recorder);
     /// ```
-    pub fn errors(mut self, errors: Errors) -> Self {
-        self.errors = Some(errors);
-        self
+    pub fn errors(self, errors: Errors) -> Self {
+        Self::with_state(self.state, Some(errors))
     }
 
     /// Answer `question` by typing `answer`, where an empty one is Enter alone.
@@ -262,50 +303,65 @@ impl Recorder {
     ///
     /// ```
     /// use fanfare::testing::Recorder;
-    /// use fanfare::{Confirm, Error};
+    /// use fanfare::{Confirm, Error, Scope};
     ///
-    /// fn delete() -> Result<bool, Error> {
-    ///     fanfare::step("deleting", || {
+    /// fn delete(scope: &Scope) -> Result<bool, Error> {
+    ///     scope.step("deleting").run(|_| {
     ///         Confirm::new("delete 14 images?", "pass `--yes` to agree to it").ask()
     ///     })
     /// }
     ///
     /// let recorder = Recorder::new().answer("delete 14 images?", "yes");
-    /// let (deleted, _) = recorder.record(delete);
-    /// assert!(deleted?);
+    /// assert!(delete(&recorder)?);
     ///
-    /// let (deleted, described) = Recorder::new().record(delete);
-    /// assert!(deleted.is_err());
+    /// let recorder = Recorder::new();
+    /// assert!(delete(&recorder).is_err());
+    ///
+    /// let described = recorder.end();
     /// assert_eq!(described.task("deleting").hints(), ["pass `--yes` to agree to it"]);
     /// # Ok::<_, Error>(())
     /// ```
-    pub fn answer(mut self, question: impl fmt::Display, answer: impl fmt::Display) -> Self {
-        self.answers.push((text(question), text(answer)));
+    pub fn answer(self, question: impl fmt::Display, answer: impl fmt::Display) -> Self {
+        lock(&self.state.answers).push((text(question), text(answer)));
         self
     }
 
-    /// Run `f`, as [`record`] does.
+    /// End this, and return what was described.
+    ///
+    /// Tasks and steps which are still running are cancelled. What is reported
+    /// later, such as by a thread which is still running, is ignored.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::{Outcome, Recorder};
+    ///
+    /// let recorder = Recorder::new();
+    /// recorder.step("signing").skip("no key");
+    ///
+    /// let described = recorder.end();
+    /// assert_eq!(described.task("signing").outcome(), Outcome::Skipped("no key"));
+    /// ```
+    pub fn end(self) -> Described {
+        self.state.finish()
+    }
+
+    /// Run `f` and end this, as [`record`] does.
     ///
     /// # Examples
     ///
     /// ```
     /// use fanfare::testing::Recorder;
     ///
-    /// let (_, described) = Recorder::new().record(|| fanfare::skip("signing", "no key"));
+    /// let (_, described) = Recorder::new().record(|scope| scope.step("signing").skip("no key"));
     /// assert_eq!(described.tasks().len(), 1);
     /// ```
-    pub fn record<T>(self, f: impl FnOnce() -> T) -> (T, Described) {
-        let sink = Arc::new(self.into_sink());
-
-        let value = {
-            let _entered = Current::new(sink.clone(), None).enter();
-            dispatcher::with_default(dispatch(), f)
-        };
-
-        (value, sink.finish())
+    pub fn record<T>(self, f: impl FnOnce(&Scope) -> T) -> (T, Described) {
+        let value = self.enter(|| dispatcher::with_default(dispatch(), || f(&self)));
+        (value, self.end())
     }
 
-    /// Run a future, as [`record_async`] does.
+    /// Run the future `f` returns and end this, as [`record_async`] does.
     ///
     /// # Examples
     ///
@@ -314,34 +370,35 @@ impl Recorder {
     ///
     /// async fn skips() {
     ///     let (_, described) = Recorder::new()
-    ///         .record_async(async { fanfare::skip("signing", "no key") })
+    ///         .record_async(async |scope| scope.step("signing").skip("no key"))
     ///         .await;
     ///
     ///     assert_eq!(described.tasks().len(), 1);
     /// }
     /// ```
-    pub async fn record_async<F>(self, future: F) -> (F::Output, Described)
+    pub async fn record_async<F>(self, f: impl FnOnce(Scope) -> F) -> (F::Output, Described)
     where
         F: Future,
     {
-        let sink = Arc::new(self.into_sink());
+        let future = self.enter(|| {
+            dispatcher::with_default(dispatch(), || inherit_async(f(self.scope.clone())))
+        });
 
-        let future = {
-            let _entered = Current::new(sink.clone(), None).enter();
-            dispatcher::with_default(dispatch(), || inherit_async(future))
-        };
-
-        (future.await, sink.finish())
+        (future.await, self.end())
     }
+}
 
-    fn into_sink(self) -> Recording {
-        Recording {
-            record: Mutex::new(Some(Record::default())),
-            errors: self.errors,
-            interrupt: Interrupt::new(),
-            answers: Mutex::new(self.answers),
-            questions: Mutex::default(),
-        }
+impl Default for Recorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Deref for Recorder {
+    type Target = Scope;
+
+    fn deref(&self) -> &Scope {
+        &self.scope
     }
 }
 
@@ -367,9 +424,13 @@ fn dispatch() -> &'static Dispatch {
 }
 
 struct Recording {
+    state: Arc<State>,
+    errors: Option<Errors>,
+}
+
+struct State {
     /// `None` once it is over.
     record: Mutex<Option<Record>>,
-    errors: Option<Errors>,
     interrupt: Interrupt,
     /// What is typed for each question, in order.
     answers: Mutex<Vec<(String, String)>>,
@@ -377,9 +438,22 @@ struct Recording {
     questions: Mutex<Vec<(Option<NodeId>, String)>>,
 }
 
-impl Recording {
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            record: Mutex::new(Some(Record::default())),
+            interrupt: Interrupt::new(),
+            answers: Mutex::default(),
+            questions: Mutex::default(),
+        }
+    }
+}
+
+impl State {
     fn finish(&self) -> Described {
         let record = mem::take(&mut *lock(&self.record));
+        // Nothing is answered from here on.
+        lock(&self.answers).clear();
         let questions = mem::take(&mut *lock(&self.questions));
         Described::new(record.unwrap_or_default().finish(Duration::ZERO), questions)
     }
@@ -394,7 +468,7 @@ impl Recording {
 
 impl Sink for Recording {
     fn send(&self, change: Change) {
-        let mut record = lock(&self.record);
+        let mut record = lock(&self.state.record);
 
         if let Some(record) = &mut *record {
             // How long things take is not recorded, so no time ever passes.
@@ -407,25 +481,26 @@ impl Sink for Recording {
     }
 
     fn interrupt(&self) -> Option<&Interrupt> {
-        Some(&self.interrupt)
+        Some(&self.state.interrupt)
     }
 
     fn is_running(&self, node: NodeId) -> bool {
-        lock(&self.record)
+        lock(&self.state.record)
             .as_ref()
             .is_some_and(|r| r.is_running(node))
     }
 
     fn is_told(&self, node: NodeId, failure: &Failure) -> bool {
-        let record = self.record.lock().unwrap_or_else(PoisonError::into_inner);
-        record.as_ref().is_some_and(|r| r.is_told(node, failure))
+        lock(&self.state.record)
+            .as_ref()
+            .is_some_and(|r| r.is_told(node, failure))
     }
 
     fn ask(&self, asking: Asking<'_>, _: &dyn Fn() -> bool) -> Result<String, Error> {
         let question = asking.question;
-        lock(&self.questions).push((asking.node, question.text().to_owned()));
+        lock(&self.state.questions).push((asking.node, question.text().to_owned()));
 
-        while let Some(typed) = self.type_answer(question.text()) {
+        while let Some(typed) = self.state.type_answer(question.text()) {
             if let Ok(answer) = question.accept(&typed) {
                 return Ok(answer);
             }
@@ -450,9 +525,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// # Examples
 ///
 /// ```
+/// use fanfare::Scope;
 /// use fanfare::testing::{self, Outcome};
 ///
-/// let publish = || fanfare::skip("publishing", "not public");
+/// let publish = |scope: &Scope| scope.step("publishing").skip("not public");
 ///
 /// let (_, described) = testing::record(publish);
 /// let (_, again) = testing::record(publish);
@@ -621,7 +697,7 @@ impl Described {
     /// ```
     /// use fanfare::{Group, testing};
     ///
-    /// let (_, described) = testing::record(|| drop(Group::start("upgrade", 12)));
+    /// let (_, described) = testing::record(|_| drop(Group::start("upgrade", 12)));
     /// assert_eq!(described.groups()[0].name(), "upgrade");
     /// ```
     pub fn groups(&self) -> Vec<DescribedGroup<'_>> {
@@ -651,7 +727,7 @@ impl Described {
     /// ```
     /// use fanfare::{Group, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     let group = Group::start("upgrade", 1);
     ///     group.task("kick").ok();
     /// });
@@ -673,7 +749,7 @@ impl Described {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     fanfare::skip("signing", "no key");
     ///     fanfare::skip("publishing", "not public");
     /// });
@@ -698,7 +774,7 @@ impl Described {
     /// ```
     /// use fanfare::testing::{self, Outcome};
     ///
-    /// let (_, described) = testing::record(|| fanfare::skip("signing", "no key"));
+    /// let (_, described) = testing::record(|_| fanfare::skip("signing", "no key"));
     /// assert_eq!(described.task("signing").outcome(), Outcome::Skipped("no key"));
     /// ```
     #[track_caller]
@@ -720,7 +796,7 @@ impl Described {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     fanfare::warning("no license file");
     /// });
     ///
@@ -746,7 +822,7 @@ impl Described {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|| fanfare::hint("run `cargo login` first"));
+    /// let (_, described) = testing::record(|_| fanfare::hint("run `cargo login` first"));
     /// assert_eq!(described.hints(), ["run `cargo login` first"]);
     /// ```
     pub fn hints(&self) -> Vec<&str> {
@@ -769,7 +845,7 @@ impl Described {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|| tracing::info!("updated"));
+    /// let (_, described) = testing::record(|_| tracing::info!("updated"));
     /// assert_eq!(described.logs()[0].message(), "updated");
     /// ```
     pub fn logs(&self) -> Vec<DescribedLog<'_>> {
@@ -783,7 +859,7 @@ impl Described {
     /// ```
     /// use fanfare::{Diagnostic, Severity, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     Diagnostic::error("unknown key `tiemout`").emit();
     ///     Diagnostic::warning("image has no digest").emit();
     /// });
@@ -806,7 +882,7 @@ impl Described {
     /// ```
     /// use fanfare::{Confirm, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     Confirm::new("delete 14 images?", "pass `--yes` to agree to it").ask()
     /// });
     ///
@@ -827,7 +903,7 @@ impl Described {
     /// use fanfare::testing::{self, DescribedResult};
     /// use fanfare::{Diff, List};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     Diff::created("api.toml", "replicas = 1\n").print();
     ///     List::new(["api", "web"]).print();
     /// });
@@ -864,7 +940,7 @@ impl Described {
     /// ```
     /// use fanfare::{List, testing};
     ///
-    /// let (_, described) = testing::record(|| List::new(["api", "web"]).print());
+    /// let (_, described) = testing::record(|_| List::new(["api", "web"]).print());
     /// assert_eq!(described.list().items(), ["api", "web"]);
     /// ```
     #[track_caller]
@@ -892,7 +968,7 @@ impl Described {
     /// ```
     /// use fanfare::{Cell, Table, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     let mut table = Table::new().column("service").number("image");
     ///     table.row([Cell::from("api"), Cell::bytes(31_000_000)]);
     ///     table.print();
@@ -925,7 +1001,7 @@ impl Described {
     /// ```
     /// use fanfare::{Diff, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     Diff::changed("web.toml", "replicas = 2\n", "replicas = 3\n").print();
     /// });
     ///
@@ -1064,7 +1140,7 @@ impl fmt::Display for Described {
 /// use fanfare::testing::{self, Outcome};
 /// use fanfare::Group;
 ///
-/// let (_, described) = testing::record(|| {
+/// let (_, described) = testing::record(|_| {
 ///     let group = Group::start("upgrade", 2);
 ///     group.task("kick").ok();
 /// });
@@ -1088,7 +1164,7 @@ impl<'a> DescribedGroup<'a> {
     /// ```
     /// use fanfare::{Group, testing};
     ///
-    /// let (_, described) = testing::record(|| drop(Group::start("upgrade", None)));
+    /// let (_, described) = testing::record(|_| drop(Group::start("upgrade", None)));
     /// assert_eq!(described.groups()[0].name(), "upgrade");
     /// ```
     pub fn name(&self) -> &'a str {
@@ -1103,7 +1179,7 @@ impl<'a> DescribedGroup<'a> {
     /// ```
     /// use fanfare::{Group, testing};
     ///
-    /// let (_, described) = testing::record(|| drop(Group::start("upgrade", 12)));
+    /// let (_, described) = testing::record(|_| drop(Group::start("upgrade", 12)));
     /// assert_eq!(described.group("upgrade").total(), Some(12));
     /// ```
     pub fn total(&self) -> Option<u64> {
@@ -1117,7 +1193,7 @@ impl<'a> DescribedGroup<'a> {
     /// ```
     /// use fanfare::{Group, testing};
     ///
-    /// let (_, described) = testing::record(|| drop(Group::start("upgrade", 12)));
+    /// let (_, described) = testing::record(|_| drop(Group::start("upgrade", 12)));
     /// assert!(described.group("upgrade").tasks().is_empty());
     /// ```
     pub fn tasks(&self) -> Vec<DescribedNode<'a>> {
@@ -1138,7 +1214,7 @@ impl<'a> DescribedGroup<'a> {
     /// use fanfare::testing::{self, Outcome};
     /// use fanfare::Group;
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     for name in ["test", "clippy"] {
     ///         let group = Group::start(name, 1);
     ///         group.task("kick").ok();
@@ -1199,7 +1275,7 @@ impl fmt::Display for DescribedGroup<'_> {
 ///
 /// use fanfare::testing::{self, Outcome};
 ///
-/// let (_, described) = testing::record(|| {
+/// let (_, described) = testing::record(|_| {
 ///     fanfare::step("upgrading", || {
 ///         fanfare::step("fetching", || {
 ///             fanfare::result("3 crates");
@@ -1231,7 +1307,7 @@ impl<'a> DescribedNode<'a> {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|| fanfare::skip("signing", "no key"));
+    /// let (_, described) = testing::record(|_| fanfare::skip("signing", "no key"));
     /// assert_eq!(described.tasks()[0].name(), "signing");
     /// ```
     pub fn name(&self) -> &'a str {
@@ -1245,7 +1321,7 @@ impl<'a> DescribedNode<'a> {
     /// ```
     /// use fanfare::testing::{self, Outcome};
     ///
-    /// let (_, described) = testing::record(|| fanfare::skip("signing", "no key"));
+    /// let (_, described) = testing::record(|_| fanfare::skip("signing", "no key"));
     /// assert_eq!(described.task("signing").outcome(), Outcome::Skipped("no key"));
     /// ```
     pub fn outcome(&self) -> Outcome<'a> {
@@ -1267,7 +1343,7 @@ impl<'a> DescribedNode<'a> {
     ///
     /// use fanfare::testing::{self, Outcome};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     fanfare::step("kick", || {
     ///         fanfare::skip("publishing", "not public");
     ///         io::Result::Ok(())
@@ -1294,7 +1370,7 @@ impl<'a> DescribedNode<'a> {
     ///
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     fanfare::step("printing", || Err::<(), _>(io::Error::other("out of paper")))
     /// });
     ///
@@ -1312,7 +1388,7 @@ impl<'a> DescribedNode<'a> {
     /// use anyhow::anyhow;
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     let error = anyhow!("out of paper").context("Printing report");
     ///     fanfare::step("printing", || Err::<(), _>(error))
     /// });
@@ -1333,7 +1409,7 @@ impl<'a> DescribedNode<'a> {
     ///
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     fanfare::step("formatting", || {
     ///         fanfare::result("3 files changed");
     ///         io::Result::Ok(())
@@ -1355,7 +1431,7 @@ impl<'a> DescribedNode<'a> {
     ///
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     fanfare::step("checking", || {
     ///         fanfare::warning("no license file");
     ///         io::Result::Ok(())
@@ -1377,7 +1453,7 @@ impl<'a> DescribedNode<'a> {
     /// ```
     /// use fanfare::{Step, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     let step = Step::start("publishing");
     ///     step.hint("run `cargo login` first");
     ///     step.fail();
@@ -1398,7 +1474,7 @@ impl<'a> DescribedNode<'a> {
     ///
     /// use fanfare::{Diagnostic, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     fanfare::step("checking", || {
     ///         Diagnostic::error("unknown key `tiemout`").rule("unknown-key").emit();
     ///         io::Result::Ok(())
@@ -1423,7 +1499,7 @@ impl<'a> DescribedNode<'a> {
     ///
     /// let recorder = Recorder::new().answer("which version?", "1.8.3");
     ///
-    /// let (_, described) = recorder.record(|| {
+    /// let (_, described) = recorder.record(|_| {
     ///     fanfare::step("releasing", || {
     ///         Input::new("which version?", "pass `--version`").ask()
     ///     })
@@ -1443,7 +1519,7 @@ impl<'a> DescribedNode<'a> {
     /// ```
     /// use fanfare::{Step, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     let step = Step::start("compiling");
     ///     step.activity("lib.rs");
     ///     step.activity("main.rs");
@@ -1464,7 +1540,7 @@ impl<'a> DescribedNode<'a> {
     /// ```
     /// use fanfare::{Step, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     let step = Step::start("copying");
     ///     step.progress(1, 2);
     ///     step.progress(2, 2);
@@ -1485,7 +1561,7 @@ impl<'a> DescribedNode<'a> {
     /// ```
     /// use fanfare::{Step, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     let step = Step::start("testing");
     ///     step.output("running 3 tests\n");
     ///     step.ok();
@@ -1508,7 +1584,7 @@ impl<'a> DescribedNode<'a> {
     ///
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     fanfare::step("updating", || {
     ///         tracing::info!("updated");
     ///         io::Result::Ok(())
@@ -1530,7 +1606,7 @@ impl<'a> DescribedNode<'a> {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|| fanfare::skip("signing", "no key"));
+    /// let (_, described) = testing::record(|_| fanfare::skip("signing", "no key"));
     /// assert!(described.task("signing").steps().is_empty());
     /// ```
     pub fn steps(&self) -> Vec<DescribedNode<'a>> {
@@ -1551,7 +1627,7 @@ impl<'a> DescribedNode<'a> {
     /// use fanfare::testing::{self, Outcome};
     /// use fanfare::Group;
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     let group = Group::start("ci", 1);
     ///     let task = group.task("repos/a");
     ///     task.step("cargo build").step("linking").ok();
@@ -1584,7 +1660,7 @@ impl<'a> DescribedNode<'a> {
     ///
     /// use fanfare::{Parallel, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     fanfare::step("building", || {
     ///         let images = Parallel::new("images");
     ///         images.run([("api", 1), ("web", 2)], |_| io::Result::Ok(())).into_result()
@@ -1610,7 +1686,7 @@ impl<'a> DescribedNode<'a> {
     /// use fanfare::testing::{self, Outcome};
     /// use fanfare::{Group, Step};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     let step = Step::start("building");
     ///     step.group("images", 2).task("api").ok();
     ///     step.ok();
@@ -1639,7 +1715,7 @@ impl<'a> DescribedNode<'a> {
     /// ```
     /// use fanfare::{Watch, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     let watch = Watch::start("watch");
     ///     watch.waiting();
     ///     watch.ok();
@@ -1660,7 +1736,7 @@ impl<'a> DescribedNode<'a> {
     /// ```
     /// use fanfare::{Watch, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     let watch = Watch::start("serve");
     ///     watch.serving("http://127.0.0.1:8080");
     ///     watch.ok();
@@ -1685,7 +1761,7 @@ impl<'a> DescribedNode<'a> {
     /// use fanfare::testing::{self, Outcome};
     /// use fanfare::Watch;
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     let watch = Watch::start("serve");
     ///     watch.build("build").ok();
     ///     watch.rebuild("build", "quill.toml changed").fail();
@@ -1711,7 +1787,7 @@ impl<'a> DescribedNode<'a> {
     /// ```
     /// use fanfare::{Watch, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     let watch = Watch::start("serve");
     ///     watch.rebuild("build", "quill.toml changed").ok();
     ///     watch.ok();
@@ -1837,7 +1913,7 @@ impl fmt::Display for DescribedNode<'_> {
 /// ```
 /// use fanfare::testing::{self, Outcome};
 ///
-/// let (_, described) = testing::record(|| fanfare::skip("signing", "no key"));
+/// let (_, described) = testing::record(|_| fanfare::skip("signing", "no key"));
 ///
 /// let Outcome::Skipped(reason) = described.task("signing").outcome() else {
 ///     panic!("it was signed: {described}");
@@ -1867,7 +1943,7 @@ pub enum Outcome<'a> {
 /// ```
 /// use fanfare::testing;
 ///
-/// let (_, described) = testing::record(|| {
+/// let (_, described) = testing::record(|_| {
 ///     fanfare::warning("not logged in").hint("run `cargo login` first");
 /// });
 ///
@@ -1891,7 +1967,7 @@ impl<'a> DescribedWarning<'a> {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     fanfare::warning("not logged in");
     /// });
     ///
@@ -1908,7 +1984,7 @@ impl<'a> DescribedWarning<'a> {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     fanfare::warning("not logged in").hint("run `cargo login` first");
     /// });
     ///
@@ -1949,7 +2025,7 @@ impl fmt::Display for DescribedWarning<'_> {
 /// ```
 /// use fanfare::{Diagnostic, Severity, testing};
 ///
-/// let (_, described) = testing::record(|| {
+/// let (_, described) = testing::record(|_| {
 ///     Diagnostic::error("unknown key `tiemout`")
 ///         .rule("unknown-key")
 ///         .file("web.toml")
@@ -1977,7 +2053,7 @@ impl<'a> DescribedDiagnostic<'a> {
     /// ```
     /// use fanfare::{Diagnostic, Severity, testing};
     ///
-    /// let (_, described) = testing::record(|| Diagnostic::warning("no digest").emit());
+    /// let (_, described) = testing::record(|_| Diagnostic::warning("no digest").emit());
     /// assert_eq!(described.diagnostics()[0].severity(), Severity::Warning);
     /// ```
     pub fn severity(&self) -> Severity {
@@ -1991,7 +2067,7 @@ impl<'a> DescribedDiagnostic<'a> {
     /// ```
     /// use fanfare::{Diagnostic, testing};
     ///
-    /// let (_, described) = testing::record(|| Diagnostic::warning("no digest").emit());
+    /// let (_, described) = testing::record(|_| Diagnostic::warning("no digest").emit());
     /// assert_eq!(described.diagnostics()[0].message(), "no digest");
     /// ```
     pub fn message(&self) -> &'a str {
@@ -2005,7 +2081,7 @@ impl<'a> DescribedDiagnostic<'a> {
     /// ```
     /// use fanfare::{Diagnostic, testing};
     ///
-    /// let (_, described) = testing::record(|| Diagnostic::warning("no digest").emit());
+    /// let (_, described) = testing::record(|_| Diagnostic::warning("no digest").emit());
     /// assert_eq!(described.diagnostics()[0].rule(), None);
     /// ```
     pub fn rule(&self) -> Option<&'a str> {
@@ -2019,7 +2095,7 @@ impl<'a> DescribedDiagnostic<'a> {
     /// ```
     /// use fanfare::{Diagnostic, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     Diagnostic::warning("no digest").file("api.toml").emit();
     /// });
     ///
@@ -2036,7 +2112,7 @@ impl<'a> DescribedDiagnostic<'a> {
     /// ```
     /// use fanfare::{Diagnostic, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     Diagnostic::warning("no digest").file("api.toml").line(3).emit();
     /// });
     ///
@@ -2053,7 +2129,7 @@ impl<'a> DescribedDiagnostic<'a> {
     /// ```
     /// use fanfare::{Diagnostic, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     Diagnostic::warning("no digest").file("api.toml").line(3).column(12).emit();
     /// });
     ///
@@ -2070,7 +2146,7 @@ impl<'a> DescribedDiagnostic<'a> {
     /// ```
     /// use fanfare::{Diagnostic, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     Diagnostic::warning("no digest").note("it changes often").emit();
     /// });
     ///
@@ -2087,7 +2163,7 @@ impl<'a> DescribedDiagnostic<'a> {
     /// ```
     /// use fanfare::{Diagnostic, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     Diagnostic::warning("no digest").hint("run `ship pin api`").emit();
     /// });
     ///
@@ -2140,7 +2216,7 @@ impl fmt::Display for DescribedDiagnostic<'_> {
 /// use fanfare::testing;
 /// use tracing::Level;
 ///
-/// let (_, described) = testing::record(|| {
+/// let (_, described) = testing::record(|_| {
 ///     tracing::warn!(target: "app::index", crates = 3, "index is old");
 /// });
 ///
@@ -2164,7 +2240,7 @@ impl<'a> DescribedLog<'a> {
     /// use fanfare::testing;
     /// use tracing::Level;
     ///
-    /// let (_, described) = testing::record(|| tracing::debug!("updated"));
+    /// let (_, described) = testing::record(|_| tracing::debug!("updated"));
     /// assert_eq!(described.logs()[0].level(), Level::DEBUG);
     /// ```
     pub fn level(&self) -> tracing_core::Level {
@@ -2185,7 +2261,7 @@ impl<'a> DescribedLog<'a> {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|| tracing::info!(target: "app", "updated"));
+    /// let (_, described) = testing::record(|_| tracing::info!(target: "app", "updated"));
     /// assert_eq!(described.logs()[0].target(), "app");
     /// ```
     pub fn target(&self) -> &'a str {
@@ -2199,7 +2275,7 @@ impl<'a> DescribedLog<'a> {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|| tracing::info!("updated {}", "index"));
+    /// let (_, described) = testing::record(|_| tracing::info!("updated {}", "index"));
     /// assert_eq!(described.logs()[0].message(), "updated index");
     /// ```
     pub fn message(&self) -> &'a str {
@@ -2214,7 +2290,7 @@ impl<'a> DescribedLog<'a> {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|| tracing::info!(files = 3, "updated"));
+    /// let (_, described) = testing::record(|_| tracing::info!(files = 3, "updated"));
     /// assert_eq!(described.logs()[0].field("files"), Some("3"));
     /// assert_eq!(described.logs()[0].field("crates"), None);
     /// ```
@@ -2230,7 +2306,7 @@ impl<'a> DescribedLog<'a> {
     /// ```
     /// use fanfare::testing;
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     tracing::info_span!("request").in_scope(|| tracing::info!("sent"));
     /// });
     ///
@@ -2273,7 +2349,7 @@ impl fmt::Display for DescribedLog<'_> {
 /// use fanfare::testing::{self, DescribedResult};
 /// use fanfare::List;
 ///
-/// let (_, described) = testing::record(|| List::new(["api"]).print());
+/// let (_, described) = testing::record(|_| List::new(["api"]).print());
 /// assert!(matches!(described.results()[..], [DescribedResult::List(_)]));
 /// ```
 #[derive(Clone, Copy)]
@@ -2304,7 +2380,7 @@ impl DescribedResult<'_> {
 /// ```
 /// use fanfare::{List, testing};
 ///
-/// let (_, described) = testing::record(|| List::new(["api", "web"]).print());
+/// let (_, described) = testing::record(|_| List::new(["api", "web"]).print());
 /// assert_eq!(described.list().items().len(), 2);
 /// ```
 #[derive(Clone, Copy)]
@@ -2320,7 +2396,7 @@ impl<'a> DescribedList<'a> {
     /// ```
     /// use fanfare::{List, testing};
     ///
-    /// let (_, described) = testing::record(|| List::new(["api", "web"]).print());
+    /// let (_, described) = testing::record(|_| List::new(["api", "web"]).print());
     /// assert_eq!(described.list().items(), ["api", "web"]);
     /// ```
     pub fn items(&self) -> Vec<&'a str> {
@@ -2347,7 +2423,7 @@ impl<'a> DescribedList<'a> {
 /// ```
 /// use fanfare::{Table, testing};
 ///
-/// let (_, described) = testing::record(|| {
+/// let (_, described) = testing::record(|_| {
 ///     let mut table = Table::new().column("service").number("revision");
 ///     table.row(["api", "118"]);
 ///     table.print();
@@ -2370,7 +2446,7 @@ impl<'a> DescribedTable<'a> {
     /// ```
     /// use fanfare::{Table, testing};
     ///
-    /// let (_, described) = testing::record(|| Table::new().column("service").print());
+    /// let (_, described) = testing::record(|_| Table::new().column("service").print());
     /// assert_eq!(described.table().headings(), ["service"]);
     /// ```
     pub fn headings(&self) -> Vec<&'a str> {
@@ -2388,7 +2464,7 @@ impl<'a> DescribedTable<'a> {
     /// ```
     /// use fanfare::{Cell, Table, testing};
     ///
-    /// let (_, described) = testing::record(|| {
+    /// let (_, described) = testing::record(|_| {
     ///     let mut table = Table::new().column("service").number("image");
     ///     table.row([Cell::from("api"), Cell::bytes(31_000_000)]);
     ///     table.row([Cell::from("web"), Cell::bytes(48_200_000)]);
@@ -2423,7 +2499,7 @@ impl<'a> DescribedTable<'a> {
 /// ```
 /// use fanfare::{Diff, testing};
 ///
-/// let (_, described) = testing::record(|| {
+/// let (_, described) = testing::record(|_| {
 ///     Diff::created("worker.toml", "replicas = 1\n").print();
 /// });
 ///
@@ -2445,7 +2521,7 @@ impl<'a> DescribedDiff<'a> {
     /// ```
     /// use fanfare::{Diff, testing};
     ///
-    /// let (_, described) = testing::record(|| Diff::removed("old.toml", "").print());
+    /// let (_, described) = testing::record(|_| Diff::removed("old.toml", "").print());
     /// assert_eq!(described.diff().path(), "old.toml");
     /// ```
     pub fn path(&self) -> &'a str {
@@ -2459,7 +2535,7 @@ impl<'a> DescribedDiff<'a> {
     /// ```
     /// use fanfare::{Diff, testing};
     ///
-    /// let (_, described) = testing::record(|| Diff::changed("web.toml", "a\n", "b\n").print());
+    /// let (_, described) = testing::record(|_| Diff::changed("web.toml", "a\n", "b\n").print());
     /// assert_eq!(described.diff().old_text(), Some("a\n"));
     /// ```
     pub fn old_text(&self) -> Option<&'a str> {
@@ -2473,7 +2549,7 @@ impl<'a> DescribedDiff<'a> {
     /// ```
     /// use fanfare::{Diff, testing};
     ///
-    /// let (_, described) = testing::record(|| Diff::removed("old.toml", "a\n").print());
+    /// let (_, described) = testing::record(|_| Diff::removed("old.toml", "a\n").print());
     /// assert_eq!(described.diff().new_text(), None);
     /// ```
     pub fn new_text(&self) -> Option<&'a str> {
@@ -2670,7 +2746,7 @@ mod tests {
 
     #[test]
     fn failure_shows_everything() {
-        let (_, described) = record(upgrade);
+        let (_, described) = record(|_| upgrade());
 
         let panic = panic_of(|| {
             described.task("repos/a").step("cargo test");
@@ -2704,7 +2780,7 @@ outside of any task
 
     #[test]
     fn nothing_was_described() {
-        let ((), described) = record(|| {});
+        let ((), described) = record(|_| {});
 
         let panic = panic_of(|| {
             described.group("upgrade");
@@ -2718,7 +2794,7 @@ outside of any task
 
     #[test]
     fn failure_shows_diagnostics() {
-        let (_, described) = record(|| {
+        let (_, described) = record(|_| {
             let group = Group::start("check", 1);
             let task = group.task("web");
 
@@ -2774,7 +2850,7 @@ outside of any task
 
     #[test]
     fn a_command_which_keeps_running() {
-        let (_, described) = record(|| {
+        let (_, described) = record(|_| {
             Watch::start("serve").run(|watch| {
                 watch.build("build").run(|_| {
                     crate::result("48 pages");
@@ -2833,7 +2909,7 @@ group serve (of 1)
 
     #[test]
     fn a_watch_which_is_not_up() {
-        let (_, described) = record(|| {
+        let (_, described) = record(|_| {
             _ = Watch::start("serve").run(|watch| {
                 watch.build("build").ok();
                 Err::<(), _>(io::Error::other("port 8080 is in use"))
@@ -2848,7 +2924,7 @@ group serve (of 1)
 
     #[test]
     fn threads_find_things() {
-        let (_, described) = record(|| {
+        let (_, described) = record(|_| {
             crate::step("checking", || {
                 thread::scope(|scope| {
                     scope.spawn(crate::inherit(|| Diagnostic::error("broken").emit()));
@@ -2878,7 +2954,7 @@ group serve (of 1)
 
     #[test]
     fn failure_shows_results() {
-        let ((), described) = record(results);
+        let ((), described) = record(|_| results());
 
         let panic = panic_of(|| {
             described.diff();
@@ -2914,7 +2990,7 @@ results
 
     #[test]
     fn missing_results() {
-        let ((), described) = record(|| List::new(["api"]).print());
+        let ((), described) = record(|_| List::new(["api"]).print());
         assert_eq!(described.list().items(), ["api"]);
 
         let expected = "in what was described:\n\nresults\n  list\n    item: api\n";
@@ -2929,16 +3005,16 @@ results
     #[test]
     fn results_are_compared() {
         let list =
-            |items: &'static [&'static str]| record(|| List::new(items.iter().copied()).print()).1;
+            |items: &'static [&'static str]| record(|_| List::new(items.iter().copied()).print()).1;
 
         assert_eq!(list(&["api"]), list(&["api"]));
         assert_ne!(list(&["api"]), list(&["web"]));
-        assert_ne!(list(&["api"]), record(|| {}).1);
+        assert_ne!(list(&["api"]), record(|_| {}).1);
     }
 
     #[test]
     fn results_of_tasks_are_in_order() {
-        let (_, described) = record(|| {
+        let (_, described) = record(|_| {
             crate::step("listing", || {
                 results();
                 io::Result::Ok(())
@@ -2963,7 +3039,7 @@ results
 
     #[test]
     fn same_name_is_ambiguous() {
-        let (_, described) = record(|| {
+        let (_, described) = record(|_| {
             let step = Step::start("fetching");
             step.step("try").fail();
             step.step("try").ok();
@@ -2989,13 +3065,13 @@ results
             step.ok();
         };
 
-        assert_eq!(record(|| took(1)).1, record(|| took(2)).1);
-        assert_ne!(record(|| took(1)).1, record(|| {}).1);
+        assert_eq!(record(|_| took(1)).1, record(|_| took(2)).1);
+        assert_ne!(record(|_| took(1)).1, record(|_| {}).1);
     }
 
     #[test]
     fn warnings_and_hints_are_from_everywhere() {
-        let (_, described) = record(upgrade);
+        let (_, described) = record(|_| upgrade());
         assert_eq!(described.warnings(), ["old\nindex", "no license file"]);
         assert_eq!(described.hints(), ["try again"]);
         assert!(described.task("repos/b").warnings().is_empty());
@@ -3006,7 +3082,7 @@ results
         let barrier = Barrier::new(2);
 
         let run = |name: &'static str| {
-            let (_, described) = record(|| {
+            let (_, described) = record(|_| {
                 let step = Step::start(name);
                 barrier.wait();
                 step.enter(|| info!("{name}"));
@@ -3033,7 +3109,7 @@ results
             trace!("shared");
         }
 
-        let (_, described) = record(|| {
+        let (_, described) = record(|_| {
             thread::spawn(log).join().unwrap();
             log();
         });
@@ -3043,7 +3119,7 @@ results
 
     #[test]
     fn threads_take_part() {
-        let (handle, described) = record(|| {
+        let (handle, described) = record(|_| {
             let step = Step::start("copying");
 
             step.enter(|| {
@@ -3089,7 +3165,7 @@ results
         let names = ["a", "b", "c"];
         let barrier = Barrier::new(names.len());
 
-        let (_, described) = record(|| {
+        let (_, described) = record(|_| {
             Parallel::new("upgrade").at_once(names.len()).run(
                 names.map(|name| (name, name)),
                 |name| {
@@ -3109,22 +3185,24 @@ results
     #[test]
     fn futures_are_apart() {
         async fn run(name: &str) -> (io::Result<()>, Described) {
-            record_async(crate::step_async(name, async {
-                let mut paused = false;
+            record_async(|_| {
+                crate::step_async(name, async {
+                    let mut paused = false;
 
-                future::poll_fn(|_| {
-                    if mem::replace(&mut paused, true) {
-                        Poll::Ready(())
-                    } else {
-                        Poll::Pending
-                    }
+                    future::poll_fn(|_| {
+                        if mem::replace(&mut paused, true) {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+
+                    info!("{name}");
+                    crate::result(name);
+                    Ok(())
                 })
-                .await;
-
-                info!("{name}");
-                crate::result(name);
-                Ok(())
-            }))
+            })
             .await
         }
 
@@ -3157,7 +3235,7 @@ results
     fn errors_give_hints() {
         let errors = || Errors::new().on(|_: &io::Error, report| report.hint("look"));
 
-        let (_, described) = Recorder::new().errors(errors()).record(|| {
+        let (_, described) = Recorder::new().errors(errors()).record(|_| {
             let step = Step::start("reading");
             step.hint("first");
             step.run(|_| Err::<(), _>(io::Error::other("gone")))
@@ -3173,7 +3251,7 @@ results
     fn an_error_which_is_passed_on_is_there_in_full() {
         let errors = Errors::new().on(|_: &io::Error, report| report.hint("look"));
 
-        let (_, described) = Recorder::new().errors(errors).record(|| {
+        let (_, described) = Recorder::new().errors(errors).record(|_| {
             crate::step("outer", || {
                 crate::step("inner", || Err::<(), _>(io::Error::other("gone")))
                     .map_err(|error| anyhow::Error::from(error).context("starting"))
@@ -3189,7 +3267,7 @@ results
 
     #[test]
     fn groups_in_steps() {
-        let (_, described) = record(|| {
+        let (_, described) = record(|_| {
             let deploy = Parallel::new("deploy").at_once(1);
 
             let deployed = deploy.run([("eu", 1), ("us", 2)], |n| {
@@ -3228,7 +3306,7 @@ results
         assert_eq!(described.groups().len(), 3);
         assert_eq!(described.tasks().len(), 6);
 
-        let (_, described) = record(|| {
+        let (_, described) = record(|_| {
             crate::step("building", || {
                 Group::start("images", 1).task("api").ok();
                 io::Result::Ok(())
@@ -3252,9 +3330,121 @@ group building (of 1)
     }
 
     #[test]
+    fn recorders_side_by_side() {
+        let one = Recorder::new().answer("go on?", "y");
+        let two = Recorder::new();
+
+        let first = one.step("first");
+        let second = two.step("second");
+        first.warning("from one");
+        second.warning("from two");
+        two.interrupt().set();
+        assert!(!one.interrupt().is_set());
+
+        let ask = |_: &Scope| crate::Confirm::new("go on?", "pass `--yes`").ask();
+        assert!(first.run(ask).unwrap());
+        assert!(second.run(ask).is_err());
+
+        let two = two.end();
+        one.step("third").ok();
+        let one = one.end();
+
+        assert_eq!(one.tasks().len(), 2);
+        assert_eq!(one.task("first").outcome(), Outcome::Ok);
+        assert_eq!(one.warnings(), ["from one"]);
+        assert_eq!(two.tasks().len(), 1);
+        assert_eq!(two.task("second").outcome(), Outcome::Cancelled);
+        assert_eq!(two.warnings(), ["from two"]);
+        assert!(Current::get().is_none());
+    }
+
+    #[test]
+    fn threads_report_to_a_recorder() {
+        let recorder = Recorder::new();
+        let task = recorder.step("copying");
+
+        thread::scope(|threads| {
+            for name in ["src", "tests"] {
+                let task = &task;
+
+                threads.spawn(move || {
+                    let step = task.step(name);
+                    step.result(name);
+                    step.ok();
+                });
+            }
+        });
+
+        let scope = recorder.clone();
+        thread::spawn(move || scope.step("signing").skip("no key"))
+            .join()
+            .unwrap();
+
+        // It can be ended by another thread too.
+        thread::spawn(move || task.ok()).join().unwrap();
+
+        let described = recorder.end();
+        assert_eq!(described.tasks().len(), 2);
+        let task = described.task("copying");
+        assert_eq!(task.outcome(), Outcome::Ok);
+
+        for name in ["src", "tests"] {
+            assert_eq!(task.step(name).outcome(), Outcome::Ok);
+            assert_eq!(task.step(name).result(), Some(name));
+        }
+
+        let task = described.task("signing");
+        assert_eq!(task.outcome(), Outcome::Skipped("no key"));
+    }
+
+    #[test]
+    fn ended_recorder_ignores_the_rest() {
+        let recorder = Recorder::new().answer("go on?", "y");
+        let scope = recorder.clone();
+        let step = recorder.step("copying");
+
+        let described = recorder.end();
+        assert_eq!(described.task("copying").outcome(), Outcome::Cancelled);
+
+        step.warning("too late");
+        step.ok();
+        scope.step("signing").ok();
+
+        let asked = scope.enter(|| crate::Confirm::new("go on?", "pass `--yes`").ask());
+        assert!(asked.is_err());
+    }
+
+    #[test]
+    fn set_up_after_something_was_reported() {
+        let recorder = Recorder::new();
+        recorder.warning("first");
+        let interrupt = recorder.interrupt();
+
+        let recorder = recorder
+            .errors(Errors::new().on(|_: &io::Error, report| report.hint("look")))
+            .answer("go on?", "y");
+
+        interrupt.set();
+        assert!(recorder.interrupt().is_set());
+
+        let read = recorder.step("reading");
+        _ = read.run(|_| Err::<(), _>(io::Error::other("gone")));
+        let ask = recorder.step("asking");
+        assert!(
+            ask.run(|_| crate::Confirm::new("go on?", "pass `--yes`").ask())
+                .unwrap()
+        );
+
+        let described = recorder.end();
+        assert_eq!(described.warnings(), ["first"]);
+        assert_eq!(described.task("reading").outcome(), Outcome::Cancelled);
+        assert_eq!(described.questions(), ["go on?"]);
+    }
+
+    #[test]
     fn recordings_nest() {
-        let (inner, outer) = record(|| {
-            let ((), inner) = record(|| crate::skip("inside", "a"));
+        let (inner, outer) = record(|_| {
+            let ((), inner) = record(|_| crate::skip("inside", "a"));
             crate::skip("outside", "b");
             inner
         });
@@ -3270,7 +3460,7 @@ group building (of 1)
 
         let error = || io::Error::other("interrupted");
 
-        let (stopped, described) = record(|| {
+        let (stopped, described) = record(|_| {
             let all = Step::start("all");
             let failed = Parallel::new("check").run([("api", ())], |()| Err::<(), _>(error()));
             let group = Group::start("deploy", 3);
@@ -3307,7 +3497,7 @@ group building (of 1)
 
     #[test]
     fn parallel_tells_what_failed_before_an_interrupt() {
-        let (outcome, described) = record(|| {
+        let (outcome, described) = record(|_| {
             let outcomes = crate::Parallel::new("deploy").run([("api", ())], |()| {
                 let built = crate::step("building", || Err::<(), _>(io::Error::other("no disk")));
                 crate::Interrupt::current().set();

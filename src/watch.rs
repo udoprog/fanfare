@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn is_a_task_of_its_own() {
-        let (_, described) = record(|| {
+        let (_, described) = record(|_| {
             crate::step("outer", || {
                 let watch = Watch::start("serve");
                 watch.build("build").ok();
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn dropping_cancels() {
-        let (_, described) = record(|| {
+        let (_, described) = record(|_| {
             let watch = Watch::start("serve");
             let _build = watch.build("build");
             drop(watch);
@@ -392,7 +392,7 @@ mod tests {
 
     #[test]
     fn futures_are_followed() {
-        let mut future = pin!(testing::record_async(async {
+        let mut future = pin!(testing::record_async(async |_| {
             Watch::start("serve")
                 .run_async(async |watch| {
                     crate::warning("inside");

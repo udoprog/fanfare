@@ -4,36 +4,42 @@ Test what your application describes, and not what it looks like. The
 [look](look.md) can change with any release, while a step that was skipped for a
 reason is something your application decided.
 
-`testing::record` runs a closure, and returns what that does along with what was
-described:
+A `Recorder` is a [`Scope`] which records what is reported to it. Give it to what
+you test, and end it to get what was described:
 
 ```rust
 use std::io;
 
-use fanfare::testing::{self, Outcome};
+use fanfare::Scope;
+use fanfare::testing::{Outcome, Recorder};
 
-fn publish(is_public: bool) -> io::Result<()> {
-    fanfare::step("publishing", || {
+fn publish(scope: &Scope, is_public: bool) -> io::Result<()> {
+    scope.step("publishing").run(|scope| {
+        let step = scope.step("uploading");
+
         if !is_public {
-            fanfare::skip("uploading", "not public");
+            step.skip("not public");
             return Ok(());
         }
 
-        fanfare::step("uploading", || {
-            fanfare::result("5 layers");
-            Ok(())
-        })
+        step.result("5 layers");
+        step.ok();
+        Ok(())
     })
 }
 
-let (result, described) = testing::record(|| publish(true));
-assert!(result.is_ok());
+let recorder = Recorder::new();
+assert!(publish(&recorder, true).is_ok());
+let described = recorder.end();
 
 let step = described.task("publishing").step("uploading");
 assert_eq!(step.outcome(), Outcome::Ok);
 assert_eq!(step.result(), Some("5 layers"));
 
-let (_, described) = testing::record(|| publish(false));
+let recorder = Recorder::new();
+assert!(publish(&recorder, false).is_ok());
+let described = recorder.end();
+
 let step = described.task("publishing").step("uploading");
 assert_eq!(step.outcome(), Outcome::Skipped("not public"));
 ```
@@ -43,12 +49,14 @@ assert_eq!(step.outcome(), Outcome::Skipped("not public"));
 * Call the functions of your application, and not the part with `App`. Nothing is
   installed for the process, and tests which run at the same time don't see each
   other.
-* Threads and spawned futures only take part if they are
-  [wrapped](tasks.md#threads-and-spawned-futures), as they have to be anyway.
+* Other threads and spawned futures can report to it through a clone of the scope.
 * How long things take is not recorded.
 
-`record_async` does the same for a future. Everything there is to ask for is in the
-docs of [`testing`].
+`testing::record` is a short form, which gives the scope to a closure and returns
+what that does along with what was described. It also records functions which aren't
+given a scope, such as `fanfare::step`. Threads and spawned futures only take part in
+that if they are [wrapped](tasks.md#threads-and-spawned-futures). `record_async` does
+the same for a future. Everything there is to ask for is in the docs of [`testing`].
 
 ## Results
 
@@ -57,7 +65,7 @@ Lists, tables and diffs are recorded as they were described:
 ```rust
 use fanfare::{List, testing};
 
-let (_, described) = testing::record(|| List::new(["api", "web"]).print());
+let (_, described) = testing::record(|_| List::new(["api", "web"]).print());
 assert_eq!(described.list().items(), ["api", "web"]);
 ```
 
@@ -76,12 +84,12 @@ fn may_clean() -> Result<bool, Error> {
 
 let (answer, described) = Recorder::new()
     .answer("delete 14 images?", "y")
-    .record(may_clean);
+    .record(|_| may_clean());
 
 assert!(matches!(answer, Ok(true)));
 assert_eq!(described.questions(), ["delete 14 images?"]);
 
-let (answer, _) = Recorder::new().record(may_clean);
+let (answer, _) = Recorder::new().record(|_| may_clean());
 assert!(answer.is_err());
 ```
 
@@ -100,9 +108,9 @@ fn errors() -> Errors {
     Errors::new().on(|_: &io::Error, report| report.hint("try again"))
 }
 
-let (_, described) = Recorder::new().errors(errors()).record(|| {
-    fanfare::step("fetching", || Err::<(), _>(io::Error::other("offline")))
-});
+let recorder = Recorder::new().errors(errors());
+recorder.step("fetching").fail_with(&io::Error::other("offline"));
+let described = recorder.end();
 
 let task = described.task("fetching");
 assert_eq!(task.outcome(), Outcome::Failed);
@@ -112,17 +120,17 @@ assert_eq!(task.hints(), ["try again"]);
 
 ## Ctrl-C
 
-Set the current interrupt to see what your code does after Ctrl-C:
+Set the interrupt of the recorder to see what your code does after Ctrl-C:
 
 ```rust
 use std::io;
 
-use fanfare::Interrupt;
-use fanfare::testing::{self, Outcome};
+use fanfare::Scope;
+use fanfare::testing::{Outcome, Recorder};
 
-fn upload() -> io::Result<()> {
-    fanfare::step("uploading", || {
-        if Interrupt::current().is_set() {
+fn upload(scope: &Scope) -> io::Result<()> {
+    scope.step("uploading").run(|scope| {
+        if scope.interrupt().is_set() {
             return Err(io::Error::other("interrupted"));
         }
 
@@ -130,19 +138,20 @@ fn upload() -> io::Result<()> {
     })
 }
 
-let (_, described) = testing::record(|| {
-    Interrupt::current().set();
-    upload()
-});
+let recorder = Recorder::new();
+recorder.interrupt().set();
+assert!(upload(&recorder).is_err());
 
+let described = recorder.end();
 assert_eq!(described.task("uploading").outcome(), Outcome::Cancelled);
 ```
 
 ## Logs
 
-What is logged with `tracing` is recorded at every level. The `log` crate only has one
+What is logged with `tracing` in `testing::record` is recorded at every level. The `log` crate only has one
 logger for the whole process, so its events aren't recorded unless you install one.
 The docs of [`testing`](https://docs.rs/fanfare/latest/fanfare/testing/index.html#log-events)
 show how.
 
 [`testing`]: https://docs.rs/fanfare/latest/fanfare/testing/index.html
+[`Scope`]: https://docs.rs/fanfare/latest/fanfare/struct.Scope.html

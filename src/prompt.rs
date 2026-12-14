@@ -88,7 +88,7 @@ const INTERVAL: Duration = Duration::from_millis(50);
 /// }
 ///
 /// let recorder = Recorder::new().answer("delete 14 images older than 90 days?", "y");
-/// let (cleaned, _) = recorder.record(|| clean(false));
+/// let (cleaned, _) = recorder.record(|_| clean(false));
 /// assert!(cleaned?);
 /// # Ok::<_, Error>(())
 /// ```
@@ -131,7 +131,7 @@ impl Confirm {
     ///
     /// let recorder = Recorder::new().answer("open the changelog?", "");
     ///
-    /// let (open, _) = recorder.record(|| {
+    /// let (open, _) = recorder.record(|_| {
     ///     Confirm::new("open the changelog?", "pass `--open` or `--no-open`")
     ///         .default_yes()
     ///         .ask()
@@ -210,7 +210,7 @@ impl Confirm {
 ///     .answer("which version?", "2.0.0")
 ///     .answer("which version?", "");
 ///
-/// let (versions, _) = recorder.record(|| [version("1.8.3"), version("1.8.3")]);
+/// let (versions, _) = recorder.record(|_| [version("1.8.3"), version("1.8.3")]);
 /// let [typed, default] = versions;
 /// assert_eq!(typed?, "2.0.0");
 /// assert_eq!(default?, "1.8.3");
@@ -327,7 +327,7 @@ impl Input {
 /// }
 ///
 /// let recorder = Recorder::new().answer("password for example.com?", "hunter2");
-/// let (length, described) = recorder.record(|| login("example.com"));
+/// let (length, described) = recorder.record(|_| login("example.com"));
 /// assert_eq!(length?, 7);
 /// assert!(!described.to_string().contains("hunter2"));
 /// # Ok::<_, Error>(())

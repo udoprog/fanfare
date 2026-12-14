@@ -140,7 +140,7 @@ pub fn skip(name: impl fmt::Display, reason: impl fmt::Display) {
 /// }
 ///
 /// let services = [("api", false), ("ledger", true)];
-/// let (_, described) = testing::record(|| Parallel::new("deploy").run(services, deploy));
+/// let (_, described) = testing::record(|_| Parallel::new("deploy").run(services, deploy));
 ///
 /// assert_eq!(described.task("api").outcome(), Outcome::Ok);
 /// assert_eq!(described.task("ledger").outcome(), Outcome::Skipped("frozen until Monday"));

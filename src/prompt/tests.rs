@@ -112,7 +112,7 @@ fn a_turn_is_waited_for() {
 
 #[test]
 fn asking_in_a_future_without_a_terminal_fails_at_once() {
-    let ((), described) = crate::testing::record(|| {
+    let ((), described) = crate::testing::record(|_| {
         let mut asking = std::pin::pin!(Confirm::new("go on?", INSTEAD).ask_async());
 
         let Poll::Ready(result) = asking

@@ -27,6 +27,9 @@ pub struct Args {
     /// Publish what is public without asking, as its next version.
     #[arg(long)]
     yes: bool,
+    /// What `SHIP_TOKEN` is set to.
+    #[arg(skip)]
+    token: Option<String>,
     #[command(flatten)]
     flags: Flags,
 }
@@ -51,21 +54,27 @@ const REGISTRY: &str = "registry.example.com";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    run(Args::parse()).await
+    let token = env::var("SHIP_TOKEN").ok();
+
+    run(Args {
+        token,
+        ..Args::parse()
+    })
+    .await
 }
 
 pub async fn run(args: Args) -> ExitCode {
     App::new("ship")
         .flags(args.flags)
-        .run_async(publish_all(args.yes))
+        .run_async(publish_all(args.yes, args.token.as_deref()))
         .await
 }
 
-async fn publish_all(yes: bool) -> Result<(), fanfare::Error> {
+async fn publish_all(yes: bool, token: Option<&str>) -> Result<(), fanfare::Error> {
     Parallel::new("publish")
         .at_once(SERVICES.len())
         .run_async(SERVICES.map(|s| (s.name, s)), async |service| {
-            publish(service, yes).await
+            publish(service, yes, token).await
         })
         .await
         .into_result()?;
@@ -73,7 +82,7 @@ async fn publish_all(yes: bool) -> Result<(), fanfare::Error> {
     Ok(())
 }
 
-async fn publish(service: Service, yes: bool) -> Result<()> {
+async fn publish(service: Service, yes: bool, token: Option<&str>) -> Result<()> {
     let mut version = service.version.to_owned();
 
     if service.is_public {
@@ -94,9 +103,9 @@ async fn publish(service: Service, yes: bool) -> Result<()> {
         }
 
         // Nothing is sent anywhere, so any token will do.
-        let _token = match env::var("SHIP_TOKEN") {
-            Ok(token) => token,
-            Err(..) => {
+        let _token = match token {
+            Some(token) => token.to_owned(),
+            None => {
                 Secret::new(format!("token for {REGISTRY}?"), "set `SHIP_TOKEN`")
                     .ask_async()
                     .await?

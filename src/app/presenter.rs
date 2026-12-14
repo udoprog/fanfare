@@ -5,6 +5,8 @@ use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
+
 use super::{App, Outside, SizeFn};
 use crate::error::Error;
 use crate::host::Host;
@@ -240,12 +242,25 @@ impl Sink for Presenter {
         self.lock().renderer.is_told(node, failure)
     }
 
-    fn ask(&self, asking: &Asking<'_>) -> Result<String, Error> {
-        let is_over = || self.interrupt.is_set() || (asking.is_dropped)() || self.lock().finished;
+    fn ask(&self, asking: Asking<'_>, is_dropped: &dyn Fn() -> bool) -> Result<String, Error> {
+        let is_over = || self.interrupt.is_set() || is_dropped() || self.lock().finished;
 
-        self.desk.ask(&self.terminal, asking, &is_over, &|| {
+        self.desk.ask(&self.terminal, &asking, &is_over, &|| {
             self.lock().renderer.question(asking.node)
         })
+    }
+
+    fn ask_async<'a>(&'a self, asking: Asking<'a>) -> Option<BoxFuture<'a, Result<String, Error>>> {
+        let host = self.host.as_deref().filter(|host| host.has_keyboard())?;
+
+        Some(Box::pin(async move {
+            let is_over = || self.lock().finished;
+            let start = || self.lock().renderer.question(asking.node);
+            let terminal = &self.terminal;
+            self.desk
+                .ask_async(terminal, &asking, host, is_over, start)
+                .await
+        }))
     }
 
     fn waits_for_answers(&self) -> bool {

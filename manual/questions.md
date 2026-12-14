@@ -26,7 +26,7 @@ fn clean(yes: bool) -> Result<()> {
 This is the `ask` example, which asks three things in one of its tasks while the
 others go on:
 
-```console
+```text
 ?    ask web    publish web for everyone to see? · yes
 ?    ask web    which version? · 1.9.0
          3 tasks go on in the meantime
@@ -45,7 +45,7 @@ others go on:
 * An answer which makes no sense is refused, and the question is asked again with
   what is wanted:
 
-```console
+```text
          answer `y` or `n`
 ?    ask web    publish web for everyone to see? [y/N]
 ```

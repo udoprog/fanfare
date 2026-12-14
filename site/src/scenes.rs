@@ -57,6 +57,8 @@ const DEPLOY_PLAIN: Recording = recording!(
     Some(Duration::from_secs(5))
 );
 
+const ASK: Recording = recording!("ask", "examples/ask.rs", Some(Duration::from_secs(3)));
+
 const SERVE: Recording = recording!("serve", "examples/serve.rs", Some(Duration::from_secs(7)));
 
 const DIFF: Recording = recording!("results_diff", "examples/results.rs", None);
@@ -97,6 +99,27 @@ fanfare::step("switching traffic", || {
     fanfare::result("revision 42");
     Ok(())
 })?;"#;
+
+const ASK_CODE: &str = r#"let confirm = Confirm::new(
+    format!(
+        "publish {} for everyone to see?",
+        service.name
+    ),
+    "pass `--yes` to publish it without asking",
+);
+
+if !confirm.ask_async().await? {
+    fanfare::skip_task("not to be published");
+    return Ok(());
+}
+
+version = Input::new(
+    "which version?",
+    "pass `--yes` for the next one",
+)
+.default(version)
+.ask_async()
+.await?;"#;
 
 const SERVE_CODE: &str = r#"fn serve(watch: &Watch, port: u16) -> Result<()> {
     watch.build("build").run(|| build(48, "plain"))?;
@@ -266,6 +289,19 @@ pub fn Scenes() -> Html {
                     <Player recording={DEPLOY_PLAIN} />
                 </div>
             </Stack>
+
+            <div class={lean.clone()}>
+                <Stack>
+                    <Words title="Questions which hold up nobody else">
+                        { "One task asks, and what is drawn makes way for it. The others go on \
+                           behind it, and are shown again once there is an answer. A secret is \
+                           not shown while it is typed. Where nobody can answer, such as in CI, \
+                           the error says what to do instead." }
+                    </Words>
+                    <Player recording={ASK} />
+                </Stack>
+                <Rust code={ASK_CODE} />
+            </div>
 
             <div class={lean.clone()}>
                 <Stack>

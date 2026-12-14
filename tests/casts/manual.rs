@@ -1,8 +1,8 @@
 //! Whether the manual shows what the example applications print.
 //!
 //! Every block of `text` in it is a part of what one of them does. A `console` is
-//! from a real terminal instead, for what the simulation can't do: it has no keyboard,
-//! so nobody can answer a question or press Ctrl-C.
+//! from a real terminal instead, for what the simulation can't do: nobody can press
+//! Ctrl-C in it.
 
 use crate::cast::{CASTS, MANUAL};
 

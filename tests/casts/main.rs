@@ -5,7 +5,7 @@ mod cast;
 mod manual;
 mod simulation;
 
-use self::cast::CASTS;
+use self::cast::{CASTS, SECRET};
 
 macro_rules! committed {
     ($($name:literal),* $(,)?) => {
@@ -14,6 +14,8 @@ macro_rules! committed {
 }
 
 const COMMITTED: [(&str, &str); CASTS.len()] = committed![
+    "ask",
+    "ask_narrow",
     "check",
     "deploy",
     "deploy_narrow",
@@ -47,4 +49,20 @@ fn are_up_to_date() {
         "out of date: {}\n\nMake them again with:\n    cargo run --all-features --example casts",
         outdated.join(", "),
     );
+}
+
+#[test]
+fn have_no_secret() {
+    for (name, cast) in COMMITTED {
+        assert!(!cast.contains(SECRET), "{name}");
+    }
+
+    // Each key would be written by itself, and can be on the next row.
+    let (start, _) = SECRET.split_once('-').unwrap();
+
+    for cast in CASTS {
+        let views = cast.make().views();
+        let mut views = views.iter().map(|view| view.replace('\n', ""));
+        assert!(!views.any(|v| v.contains(start)), "{}", cast.name);
+    }
 }

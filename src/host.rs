@@ -5,14 +5,17 @@
 //! and any release can change it.
 
 use std::cell::Cell;
+use std::future;
 use std::sync::Arc;
 use std::time::Duration;
+
+use futures_util::future::BoxFuture;
 
 use crate::model::Current;
 
 /// What an [`App`](crate::App) is run in.
 ///
-/// The methods after [`Host::start`] are for one where time is simulated and
+/// The methods after [`Host::read_line`] are for one where time is simulated and
 /// threads are used. It then has to know of each thread, and whether it waits.
 pub trait Host: Send + Sync {
     /// The columns and rows of the terminal, or `None` if it isn't one.
@@ -27,6 +30,23 @@ pub trait Host: Send + Sync {
     /// A run starts, where `redraw` is to be called every now and then. That is
     /// far more often if it `is_live`.
     fn start(&self, is_live: bool, redraw: Box<dyn Fn() + Send + Sync>);
+
+    /// Whether somebody can answer questions.
+    ///
+    /// Only futures can ask them. Anything else would have to block, and fails as
+    /// it does without a terminal.
+    fn has_keyboard(&self) -> bool {
+        false
+    }
+
+    /// Wait for a line to be typed, and give it without its ending. It is `None`
+    /// if there is nothing more to read.
+    ///
+    /// The host shows what is typed, with the end of the line, unless it
+    /// `is_secret`. It is given up on if the future is dropped.
+    fn read_line(&self, _is_secret: bool) -> BoxFuture<'_, Option<String>> {
+        Box::pin(future::ready(None))
+    }
 
     /// Block this thread for as long as `timeout`.
     fn wait(&self, _timeout: Duration) {}

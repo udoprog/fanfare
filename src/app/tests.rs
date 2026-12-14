@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
+use futures_util::future::BoxFuture;
 use tracing::{debug, info, warn};
 
 use super::*;
@@ -1233,6 +1234,169 @@ fn asking_in_a_future() {
     fake.assert_shown("?    ask sure? [y/N] \n?    ask sure? · yes\n");
 }
 
+/// A host where what is typed is there as soon as it is told so.
+#[derive(Default)]
+struct Page {
+    screen: Buf,
+    /// `None` is the end of what is typed.
+    lines: Mutex<VecDeque<Option<&'static str>>>,
+    secrets: AtomicU64,
+    reader: Mutex<Option<Waker>>,
+}
+
+impl Page {
+    fn type_lines(&self, lines: impl IntoIterator<Item = Option<&'static str>>) {
+        self.lines.lock().unwrap().extend(lines);
+        let reader = self.reader.lock().unwrap().take();
+        reader.into_iter().for_each(Waker::wake);
+    }
+
+    #[track_caller]
+    fn assert_shown(&self, expected: &str) {
+        assert_text(&self.screen.shown(usize::from(COLUMNS)), expected);
+    }
+}
+
+impl Host for Page {
+    fn size(&self) -> Option<(u16, u16)> {
+        Some((COLUMNS, 24))
+    }
+
+    fn now(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn write(&self, text: &[u8]) {
+        io::Write::write_all(&mut self.screen.clone(), text).unwrap();
+    }
+
+    fn start(&self, _: bool, _: Box<dyn Fn() + Send + Sync>) {}
+
+    fn has_keyboard(&self) -> bool {
+        true
+    }
+
+    fn read_line(&self, is_secret: bool) -> BoxFuture<'_, Option<String>> {
+        Box::pin(future::poll_fn(move |cx| {
+            let Some(line) = self.lines.lock().unwrap().pop_front() else {
+                *self.reader.lock().unwrap() = Some(cx.waker().clone());
+                return Poll::Pending;
+            };
+
+            if is_secret {
+                self.secrets.fetch_add(1, Ordering::Relaxed);
+            } else if let Some(line) = line {
+                self.write(format!("{line}\n").as_bytes());
+            }
+
+            Poll::Ready(line.map(String::from))
+        }))
+    }
+}
+
+/// Polls a run in `page`.
+fn poll_in<F>(page: &Arc<Page>, future: std::pin::Pin<&mut F>) -> Poll<F::Output>
+where
+    F: Future,
+{
+    host::run_in(page.clone(), || poll(future))
+}
+
+#[test]
+fn asking_in_a_host() {
+    let page = Arc::new(Page::default());
+
+    let mut future = pin!(app().run_async(async {
+        let deploy = Parallel::new("deploy").at_once(3);
+        let names = ["api", "web", "status"].map(|name| (name, name));
+
+        let outcomes = deploy.run_async(names, async |name| {
+            if name == "status" {
+                pause().await;
+            } else {
+                let version = Input::new("which version?", "pass `--version`");
+                crate::result(version.ask_async().await?);
+            }
+
+            Ok::<_, Error>(())
+        });
+
+        outcomes.await.into_result()?;
+        let secret = Secret::new("password?", "set `PASSWORD`").ask_async();
+        assert_eq!(secret.await?, "hunter2");
+        Ok::<_, Error>(())
+    }));
+
+    let asked = "
+         2 tasks go on in the meantime
+?    ask api    which version? ";
+
+    // The other question waits for its turn, and what is over for the answer.
+    for _ in 0..3 {
+        assert!(poll_in(&page, future.as_mut()).is_pending());
+        page.assert_shown(asked);
+    }
+
+    page.type_lines(["", "118"].map(Some));
+    assert!(poll_in(&page, future.as_mut()).is_pending());
+
+    page.assert_shown(
+        "
+?    ask api    which version? · 118
+✓   0.0s status deploy 1/3
+✓   0.0s api    deploy 2/3 · 118
+?    ask web    which version? ",
+    );
+
+    page.type_lines(["42", "", "hunter2"].map(Some));
+    let code = poll_in(&page, future.as_mut());
+    assert_eq!(code, Poll::Ready(ExitCode::SUCCESS));
+    assert_eq!(page.secrets.load(Ordering::Relaxed), 2);
+    assert!(!page.screen.text().contains("hunter2"));
+}
+
+#[test]
+fn giving_up_on_a_question_in_a_host() {
+    let page = Arc::new(Page::default());
+
+    let mut future = pin!(app().run_async(async {
+        let confirm = Confirm::new("sure?", "pass `--yes`");
+
+        // It is taken back once nobody waits for it.
+        let mut dropped = Box::pin(confirm.clone().ask_async());
+        assert!(poll(dropped.as_mut()).is_pending());
+        drop(dropped);
+
+        page.type_lines([None]);
+        let error = confirm.clone().ask_async().await.unwrap_err();
+        assert_eq!(error.to_string(), "there was no answer");
+
+        // Nothing could wait for it without a future.
+        let error = confirm.clone().ask().unwrap_err();
+        assert_eq!(error.to_string(), "cannot ask without a terminal");
+
+        let mut interrupted = pin!(confirm.clone().ask_async());
+        assert!(poll(interrupted.as_mut()).is_pending());
+        Interrupt::current().set();
+        let error = interrupted.await.unwrap_err();
+
+        // Nothing more is asked.
+        assert!(confirm.ask_async().await.is_err());
+        Err::<(), _>(error)
+    }));
+
+    let code = poll_in(&page, future.as_mut());
+    assert_eq!(code, Poll::Ready(ExitCode::from(130)));
+    page.assert_shown(&"?    ask sure? [y/N] \n".repeat(3));
+}
+
+#[test]
+fn a_future_which_asks_can_be_sent() {
+    fn is_send(_: impl Send) {}
+
+    is_send(Confirm::new("sure?", "pass `--yes`").ask_async());
+}
+
 fn poll<F>(future: std::pin::Pin<&mut F>) -> Poll<F::Output>
 where
     F: Future,
@@ -1244,10 +1408,11 @@ where
 async fn pause() {
     let mut paused = false;
 
-    future::poll_fn(move |_| {
+    future::poll_fn(move |cx| {
         if std::mem::replace(&mut paused, true) {
             Poll::Ready(())
         } else {
+            cx.waker().wake_by_ref();
             Poll::Pending
         }
     })

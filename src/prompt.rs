@@ -14,6 +14,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::future;
 use std::io;
+use std::pin::pin;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
 use std::thread;
@@ -21,14 +22,17 @@ use std::time::Duration;
 
 use because::Context;
 use futures_channel::oneshot;
+use futures_util::future::{Either, select};
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use self::keyboard::keyboard;
 use crate::app;
 use crate::describe::{inherit_async, text};
 use crate::error::{Error, Message};
+use crate::host::Host;
 use crate::line::{Line, Role};
 use crate::model::{Current, NodeId};
+use crate::parallel::Interrupt;
 use crate::render::{meanwhile_line, refused_line, separate};
 use crate::terminal::{Suspended, Terminal};
 
@@ -597,13 +601,22 @@ impl Question {
     async fn ask_async(self) -> Result<String, Error> {
         let current = Current::get().unwrap_or_else(app::alone);
 
+        if let Some(answer) = current.ask_async(&self) {
+            let interrupt = Interrupt::current();
+
+            return match select(pin!(interrupt.wait_async()), answer).await {
+                Either::Left(_) => Err(Error::from(Message::Interrupted)),
+                Either::Right((answer, _)) => answer,
+            };
+        }
+
         if !current.waits_for_answers() {
             return current.ask(&self, &|| false);
         }
 
         let (sender, answer) = oneshot::channel();
 
-        // NB: No runtime is known which could wait for what is typed.
+        // NB: No runtime is known which could wait for what is typed in a terminal.
         let asking = move || {
             let answer = current.ask(&self, &|| sender.is_canceled());
             _ = sender.send(answer);
@@ -627,8 +640,6 @@ pub(crate) struct Asking<'a> {
     pub(crate) node: Option<NodeId>,
     /// Whether the terminal was left to whoever asks already.
     pub(crate) has_terminal: bool,
-    /// Whether nobody waits for the answer anymore.
-    pub(crate) is_dropped: &'a dyn Fn() -> bool,
 }
 
 /// Where what is typed comes from, which is a terminal.
@@ -649,7 +660,10 @@ pub(crate) trait Keyboard: Send + Sync {
 
 /// What came of waiting for a line.
 // NB: This can hold a secret, so it must not implement `Debug`.
-#[cfg_attr(target_family = "wasm", expect(dead_code, reason = "nobody can type"))]
+#[cfg_attr(
+    target_family = "wasm",
+    expect(dead_code, reason = "there is no terminal")
+)]
 pub(crate) enum Typed {
     /// A line without its ending.
     Line(String),
@@ -717,54 +731,121 @@ impl Desk {
         }
 
         // NB: This is dropped before the turn is over.
-        let suspended = terminal.suspend();
-        let mut refused = None;
+        let mut dialogue = Dialogue::new(question, terminal);
 
         loop {
-            let (start, others) = start();
+            dialogue.ask(start());
+            let typed = keyboard.read_line(question.is_secret(), is_over);
 
-            // It could not be taken back otherwise.
-            if suspended.is_live() && others > 0 {
-                suspended.line(meanwhile_line(others));
-            }
-
-            if let Some(wanted) = refused {
-                suspended.line(refused_line(wanted));
-            }
-
-            suspended.ask(question.line(start.clone()));
-
-            let typed = match keyboard.read_line(question.is_secret(), is_over) {
-                Ok(Typed::Line(typed)) => typed,
-                Ok(Typed::Again) => {
-                    suspended.give_up();
-                    continue;
-                }
-                Ok(Typed::End) => {
-                    suspended.give_up();
-                    return Err(question.error(Message::NoAnswer));
-                }
-                Ok(Typed::Over) => {
-                    suspended.give_up();
-                    return Err(Error::from(Message::Interrupted));
-                }
-                Err(error) => {
-                    suspended.give_up();
-                    return Err(error).context(Message::ReadingAnswer);
-                }
-            };
-
-            let shown = (!question.is_secret()).then_some(typed.as_str());
-            let answer = question.accept(&typed);
-            let line = answer.as_deref().ok();
-            let line = line.map(|a| question.answered_line(start, a));
-            suspended.answered(shown, line);
-
-            match answer {
-                Ok(answer) => return Ok(answer),
-                Err(wanted) => refused = Some(wanted),
+            if let Some(answer) = dialogue.hear(typed) {
+                return answer;
             }
         }
+    }
+
+    /// The same as [`Desk::ask`] for a future, where `host` has the keyboard.
+    ///
+    /// It is given up on once this is dropped.
+    pub(crate) async fn ask_async(
+        &self,
+        terminal: &Terminal,
+        asking: &Asking<'_>,
+        host: &dyn Host,
+        is_over: impl Fn() -> bool,
+        start: impl Fn() -> (Line, usize),
+    ) -> Result<String, Error> {
+        let question = asking.question;
+        let turn = (!asking.has_terminal).then(|| self.turns.queue());
+
+        if let Some(turn) = &turn {
+            future::poll_fn(|cx| turn.poll(cx.waker())).await;
+        }
+
+        if is_over() {
+            return Err(Error::from(Message::Interrupted));
+        }
+
+        // NB: This is dropped before the turn is over.
+        let mut dialogue = Dialogue::new(question, terminal);
+
+        loop {
+            dialogue.ask(start());
+            let typed = host.read_line(question.is_secret()).await;
+
+            if let Some(answer) = dialogue.hear(Ok(typed.map_or(Typed::End, Typed::Line))) {
+                return answer;
+            }
+        }
+    }
+}
+
+/// A question which is asked until there is an answer. If this is dropped before
+/// that, it is given up on.
+struct Dialogue<'a> {
+    question: &'a Question,
+    suspended: Suspended<'a>,
+    /// The start of the line it was last asked in.
+    start: Line,
+    /// What is wanted, if the last answer was refused.
+    refused: Option<&'static str>,
+}
+
+impl<'a> Dialogue<'a> {
+    fn new(question: &'a Question, terminal: &'a Terminal) -> Self {
+        Self {
+            question,
+            suspended: terminal.suspend(),
+            start: Line::default(),
+            refused: None,
+        }
+    }
+
+    fn ask(&mut self, (start, others): (Line, usize)) {
+        // It could not be taken back otherwise.
+        if self.suspended.is_live() && others > 0 {
+            self.suspended.line(meanwhile_line(others));
+        }
+
+        if let Some(wanted) = self.refused {
+            self.suspended.line(refused_line(wanted));
+        }
+
+        self.suspended.ask(self.question.line(start.clone()));
+        self.start = start;
+    }
+
+    /// Returns `None` if it has to be asked again.
+    fn hear(&mut self, typed: io::Result<Typed>) -> Option<Result<String, Error>> {
+        let typed = match typed {
+            Ok(Typed::Line(typed)) => typed,
+            Ok(Typed::Again) => {
+                self.suspended.give_up();
+                return None;
+            }
+            Ok(Typed::End) => return Some(Err(self.question.error(Message::NoAnswer))),
+            Ok(Typed::Over) => return Some(Err(Error::from(Message::Interrupted))),
+            Err(error) => return Some(Err(error).context(Message::ReadingAnswer)),
+        };
+
+        let shown = (!self.question.is_secret()).then_some(typed.as_str());
+        let answer = self.question.accept(&typed);
+        let line = answer.as_deref().ok();
+        let line = line.map(|a| self.question.answered_line(self.start.clone(), a));
+        self.suspended.answered(shown, line);
+
+        match answer {
+            Ok(answer) => Some(Ok(answer)),
+            Err(wanted) => {
+                self.refused = Some(wanted);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for Dialogue<'_> {
+    fn drop(&mut self) {
+        self.suspended.give_up();
     }
 }
 

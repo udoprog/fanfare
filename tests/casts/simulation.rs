@@ -1,9 +1,9 @@
 //! Runs an application where time is simulated, and records what it writes.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 use std::future::poll_fn;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::process;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, ThreadId};
@@ -20,6 +20,11 @@ const LIVE_INTERVAL: Duration = Duration::from_millis(100);
 const PLAIN_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a thread really waits for its turn before something must be wrong.
 const STUCK: Duration = Duration::from_secs(60);
+/// How long it takes to press a key.
+const KEY: Duration = Duration::from_millis(120);
+
+const HIDE_CURSOR: &str = "\x1b[?25l";
+const SHOW_CURSOR: &str = "\x1b[?25h";
 
 #[derive(Clone, Copy)]
 pub struct Screen {
@@ -28,6 +33,14 @@ pub struct Screen {
     /// Whether what is written goes to a terminal, or somewhere it is only shown
     /// as it arrives, such as the log of a CI job.
     pub is_terminal: bool,
+}
+
+/// What is typed once something is asked.
+#[derive(Clone, Copy)]
+pub struct Answer {
+    /// How long it takes until the first key is pressed, in milliseconds.
+    pub after: u64,
+    pub typed: &'static str,
 }
 
 /// Run something which uses threads.
@@ -45,8 +58,13 @@ pub fn run<T>(screen: Screen, f: impl FnOnce() -> T) -> (T, Written) {
     (output, written)
 }
 
-/// Run a future which waits with `tokio`.
-pub fn run_async<T>(screen: Screen, future: impl Future<Output = T>) -> (T, Written) {
+/// Run a future which waits with `tokio`. There is nobody to ask without any
+/// `answers`.
+pub fn run_async<T>(
+    screen: Screen,
+    answers: &[Answer],
+    future: impl Future<Output = T>,
+) -> (T, Written) {
     // NB: The clock of a paused runtime goes on to what is waited for next once
     // there is nothing else to do.
     let runtime = runtime::Builder::new_current_thread()
@@ -59,6 +77,8 @@ pub fn run_async<T>(screen: Screen, future: impl Future<Output = T>) -> (T, Writ
         let paused = Arc::new(Paused {
             screen: Recording::new(screen),
             started: Instant::now(),
+            has_keyboard: !answers.is_empty(),
+            answers: Mutex::new(answers.iter().copied().collect()),
         });
 
         let mut future = pin!(future);
@@ -81,8 +101,8 @@ pub struct Written {
 
 impl Recording {
     fn new(screen: Screen) -> Self {
-        // Hides the cursor, which otherwise sits below what is drawn.
-        let hide = (Duration::ZERO, String::from("\x1b[?25l"));
+        // It otherwise sits below what is drawn.
+        let hide = (Duration::ZERO, String::from(HIDE_CURSOR));
 
         Self {
             screen,
@@ -115,13 +135,54 @@ impl Recording {
 }
 
 impl Written {
-    /// What somebody sees, without colours: all of it if nothing is redrawn, and
-    /// otherwise what there is each time that happens.
+    /// What somebody sees, without colours and the space at the end of a line: all
+    /// there is each time something was written, or is about to be erased.
     #[allow(dead_code)]
     pub fn views(&self) -> Vec<String> {
-        let text = self.events.iter().map(|(_, text)| text.as_str());
-        let text = text.collect::<String>().replace("\r\n", "\n");
-        text.split("\x1b[J").map(without_escapes).collect()
+        let mut views = Vec::new();
+        let mut rows = vec![String::new()];
+
+        for (_, text) in &self.events {
+            let mut parts = text.split("\x1b[");
+            self.show(&mut rows, parts.next().unwrap());
+
+            for part in parts {
+                // NB: What an escape does is said by the first letter in it.
+                let end = part.find(|c: char| c.is_ascii_alphabetic()).unwrap();
+                let (params, rest) = part.split_at(end);
+                let mut rest = rest.chars();
+
+                // All from there on is always erased next.
+                if rest.next() == Some('A') {
+                    views.push(view(&rows));
+                    let erased = params.parse::<usize>().unwrap();
+                    rows.truncate(rows.len().checked_sub(erased).unwrap());
+                    rows.last_mut().unwrap().clear();
+                }
+
+                self.show(&mut rows, rest.as_str());
+            }
+
+            views.push(view(&rows));
+        }
+
+        views
+    }
+
+    fn show(&self, rows: &mut Vec<String>, text: &str) {
+        let columns = usize::from(self.screen.columns);
+
+        for c in text.chars().filter(|c| *c != '\r') {
+            let row = rows.last_mut().unwrap();
+
+            if c == '\n' {
+                rows.push(String::new());
+            } else if self.screen.is_terminal && row.chars().count() == columns {
+                rows.push(String::from(c));
+            } else {
+                row.push(c);
+            }
+        }
     }
 
     /// The second version of <https://docs.asciinema.org/manual/asciicast/v2/>.
@@ -361,6 +422,8 @@ impl Host for Threads {
 struct Paused {
     screen: Recording,
     started: Instant,
+    has_keyboard: bool,
+    answers: Mutex<VecDeque<Answer>>,
 }
 
 impl Host for Paused {
@@ -384,19 +447,42 @@ impl Host for Paused {
             }
         });
     }
-}
 
-fn without_escapes(text: &str) -> String {
-    let mut parts = text.split("\x1b[");
-    let mut out = parts.next().unwrap_or_default().to_owned();
-
-    for part in parts {
-        // NB: What an escape does is said by the first letter in it.
-        let (_, rest) = part.split_once(|c: char| c.is_ascii_alphabetic()).unwrap();
-        out.push_str(rest);
+    fn has_keyboard(&self) -> bool {
+        self.has_keyboard
     }
 
-    out.replace('\r', "")
+    fn read_line(
+        &self,
+        is_secret: bool,
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+        // NB: Nothing is written for a secret, or it would be in the recording.
+        let show = move |text: &str| {
+            if !is_secret {
+                self.write(text.as_bytes());
+            }
+        };
+
+        Box::pin(async move {
+            let Answer { after, typed } = self.answers.lock().unwrap().pop_front()?;
+            self.write(SHOW_CURSOR.as_bytes());
+            sleep(Duration::from_millis(after)).await;
+
+            for c in typed.chars() {
+                show(c.encode_utf8(&mut [0; 4]));
+                sleep(KEY).await;
+            }
+
+            show("\n");
+            self.write(HIDE_CURSOR.as_bytes());
+            Some(typed.to_owned())
+        })
+    }
+}
+
+fn view(rows: &[String]) -> String {
+    let rows = rows.iter().map(|row| format!("{}\n", row.trim_end()));
+    rows.collect()
 }
 
 fn interval(is_live: bool) -> Duration {

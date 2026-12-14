@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
+
 use crate::app;
 use crate::diagnostic::Diagnostic;
 use crate::error::Error;
@@ -99,8 +101,19 @@ pub(crate) trait Sink: Send + Sync {
     }
 
     /// Ask the user something and block until there is an answer.
-    fn ask(&self, asking: &Asking<'_>) -> Result<String, Error> {
+    ///
+    /// It is given up on once `is_dropped`, since nobody waits for the answer.
+    fn ask(&self, asking: Asking<'_>, _is_dropped: &dyn Fn() -> bool) -> Result<String, Error> {
         Err(asking.question.without_terminal())
+    }
+
+    /// Ask the user something without blocking, until this is dropped. `None` if
+    /// only [`Sink::ask`] can be used.
+    fn ask_async<'a>(
+        &'a self,
+        _asking: Asking<'a>,
+    ) -> Option<BoxFuture<'a, Result<String, Error>>> {
+        None
     }
 
     /// Whether [`Sink::ask`] can take a while.
@@ -331,8 +344,8 @@ impl Sink for Nobody {
     fn send(&self, _: Change) {}
 
     // NB: The user is still there.
-    fn ask(&self, asking: &Asking<'_>) -> Result<String, Error> {
-        app::alone().sink.ask(asking)
+    fn ask(&self, asking: Asking<'_>, is_dropped: &dyn Fn() -> bool) -> Result<String, Error> {
+        app::alone().sink.ask(asking, is_dropped)
     }
 
     fn waits_for_answers(&self) -> bool {
@@ -454,12 +467,25 @@ impl Current {
         // NB: The sink only knows about its own interrupt.
         let is_interrupted = || self.interrupt.as_ref().is_some_and(Interrupt::is_set);
 
-        self.sink.ask(&Asking {
+        self.sink
+            .ask(self.asking(question), &|| is_dropped() || is_interrupted())
+    }
+
+    /// Ask the user something without blocking, until this is dropped. `None` if
+    /// only [`Current::ask`] can be used.
+    pub(crate) fn ask_async<'a>(
+        &'a self,
+        question: &'a Question,
+    ) -> Option<BoxFuture<'a, Result<String, Error>>> {
+        self.sink.ask_async(self.asking(question))
+    }
+
+    fn asking<'a>(&self, question: &'a Question) -> Asking<'a> {
+        Asking {
             question,
             node: self.node,
             has_terminal: self.has_terminal,
-            is_dropped: &|| is_dropped() || is_interrupted(),
-        })
+        }
     }
 
     pub(crate) fn waits_for_answers(&self) -> bool {

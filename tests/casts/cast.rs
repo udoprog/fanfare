@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use crate::simulation::{self, Screen, Written};
+use crate::simulation::{self, Answer, Screen, Written};
 
 // NB: `main` takes the arguments of the process, so `run` is used instead.
 #[allow(dead_code)]
@@ -68,6 +68,18 @@ impl Screen {
     }
 }
 
+/// What nobody may see in any cast, not even while it is typed.
+pub const SECRET: &str = "correct-horse";
+
+/// Takes long enough for other tasks to be over in the meantime.
+const ANSWERS: [Answer; 3] = [answer(1200, "y"), answer(700, "1.9.0"), answer(900, SECRET)];
+
+const REFUSED: [Answer; 2] = [answer(1200, "sure"), answer(900, "n")];
+
+const fn answer(after: u64, typed: &'static str) -> Answer {
+    Answer { after, typed }
+}
+
 pub struct Cast {
     pub name: &'static str,
     /// The exit code the example ends with.
@@ -97,8 +109,23 @@ macro_rules! cast {
     };
 }
 
+macro_rules! cast_async {
+    ($name:literal, $screen:expr, $example:ident, $answers:expr, $code:literal) => {
+        Cast {
+            name: $name,
+            code: $code,
+            run: || {
+                let args = $example::Args::parse_from(["ship"]);
+                simulation::run_async($screen, $answers, $example::run(args))
+            },
+        }
+    };
+}
+
 /// Those on the site.
-pub const CASTS: [Cast; 15] = [
+pub const CASTS: [Cast; 17] = [
+    cast_async!("ask", TERMINAL.rows(11), ask, &ANSWERS, 0),
+    cast_async!("ask_narrow", NARROW.rows(16), ask, &ANSWERS, 0),
     cast!("check", TERMINAL, check, 1),
     // Two of them fit next to each other.
     cast!("deploy", TERMINAL.columns(64).rows(14), deploy, 0),
@@ -108,14 +135,7 @@ pub const CASTS: [Cast; 15] = [
     cast!("deploy_all", TERMINAL, deploy_all, 1),
     cast!("deploy_all_narrow", NARROW, deploy_all, 1),
     cast!("deploy_all_plain", PLAIN, deploy_all, 1),
-    Cast {
-        name: "download",
-        code: 0,
-        run: || {
-            let args = download::Args::parse_from(["ship"]);
-            simulation::run_async(TERMINAL, download::run(args))
-        },
-    },
+    cast_async!("download", TERMINAL, download, &[], 0),
     cast!("logs", TERMINAL, logs, 0),
     cast!("results_diff", TERMINAL.rows(11), results "diff", 0),
     cast!("results_diff_narrow", NARROW.rows(11), results "diff", 0),
@@ -126,7 +146,7 @@ pub const CASTS: [Cast; 15] = [
 
 /// Those which only the manual has the output of.
 #[allow(dead_code)]
-pub const MANUAL: [Cast; 12] = [
+pub const MANUAL: [Cast; 13] = [
     Cast {
         name: "start",
         code: 0,
@@ -137,14 +157,8 @@ pub const MANUAL: [Cast; 12] = [
         code: 0,
         run: || simulation::run(PLAIN, start::run),
     },
-    Cast {
-        name: "ask",
-        code: 1,
-        run: || {
-            let args = ask::Args::parse_from(["ship"]);
-            simulation::run_async(PLAIN, ask::run(args))
-        },
-    },
+    cast_async!("ask_plain", PLAIN, ask, &[], 1),
+    cast_async!("ask_refused", TERMINAL, ask, &REFUSED, 0),
     cast!("check_plain", PLAIN, check, 1),
     cast!("deploy_verbose", PLAIN, deploy "--verbose", 0),
     cast!("deploy_all_quiet", PLAIN, deploy_all "--quiet", 1),

@@ -415,7 +415,7 @@ impl Sink for Recording {
         record.as_ref().is_some_and(|r| r.is_told(node, failure))
     }
 
-    fn ask(&self, asking: &Asking<'_>) -> Result<String, Error> {
+    fn ask(&self, asking: Asking<'_>, _: &dyn Fn() -> bool) -> Result<String, Error> {
         let question = asking.question;
         lock(&self.questions).push((asking.node, question.text().to_owned()));
 

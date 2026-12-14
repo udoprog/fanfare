@@ -1740,6 +1740,68 @@ Hint: run `quill themes` to list them
 }
 
 #[test]
+fn keeps_running_on_narrow_terminals() {
+    let (mut run, _, serve) = serve(true);
+
+    let size = |columns: u16| Size {
+        columns: columns - 1,
+        rows: 23,
+    };
+
+    // No line which stays has the address, so this one keeps it.
+    assert!(run.kept.iter().all(|line| !line.contains("http://")));
+
+    for (columns, expected) in [
+        (
+            100,
+            "●  3m20s quill serve · http://127.0.0.1:8080 · waiting for changes\n",
+        ),
+        (
+            60,
+            "●  3m20s quill serve · http://127.0.0.1:8080 · waiting\n",
+        ),
+        (48, "●  3m20s http://127.0.0.1:8080 · waiting\n"),
+        (40, "●  3m20s quill serve · waiting\n"),
+        (14, "●  3m20s wai…\n"),
+    ] {
+        run.assert_drawn(size(columns), expected);
+    }
+
+    let build = run.build(serve, Some("quill.toml changed"));
+    run.assert_drawn(
+        size(60),
+        "▸   0.0s build\n⠦  3m20s quill serve · http://127.0.0.1:8080 · quill.toml …\n",
+    );
+    run.fail(build, &no_theme());
+
+    for (columns, expected) in [
+        (
+            100,
+            "●  3m20s quill serve · http://127.0.0.1:8080 · serving the last good build\n",
+        ),
+        (
+            60,
+            "●  3m20s quill serve · http://127.0.0.1:8080 · old build\n",
+        ),
+        (48, "●  3m20s http://127.0.0.1:8080 · old build\n"),
+    ] {
+        run.assert_drawn(size(columns), expected);
+    }
+
+    run.up(serve, Some("http://192.168.1.4:8080"));
+    run.assert_drawn(
+        size(60),
+        "●  3m20s quill serve · http://127.0.0.1:8080 · old build\n",
+    );
+
+    run.renderer.stop();
+    run.assert_drawn(
+        size(60),
+        "⠦  3m20s quill serve · stopping, ^C again to stop now\n",
+    );
+}
+
+#[test]
 fn keeps_running_plain() {
     let (mut run, group, serve) = serve(false);
 

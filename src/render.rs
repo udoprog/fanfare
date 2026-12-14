@@ -64,6 +64,7 @@ const UP: Styled<'_> = (Role::Active, "●");
 
 const ERROR_WORD: Styled<'_> = (Role::Error, "error");
 const WARNING_WORD: Styled<'_> = (Role::Warning, "warn");
+const STOPPING: &str = "stopping, ^C again to stop now";
 const NO_TIME: Styled<'_> = (Role::Plain, "");
 
 /// What has to be known about the application and the run.
@@ -412,10 +413,9 @@ impl Renderer {
                     continue;
                 }
 
-                let mut line = columns(UP, NO_TIME, None);
-                line.append(self.title(group, Some(&node.task)));
-                line.append(addresses(watch));
-                line.append(waits_for(watch));
+                let start = columns(UP, NO_TIME, None);
+                let title = self.title(group, Some(&node.task));
+                let line = self.watch_line(watch, None, start, title, usize::MAX);
 
                 if self.up.get(&node.id) != Some(&line) {
                     self.up.insert(node.id, line.clone());
@@ -689,25 +689,21 @@ impl Renderer {
             (Role::Active, *frame)
         };
 
+        let start = columns(symbol, (Role::Dim, &time), None);
+        let title = self.title(group, name.map(|n| n.task.as_str()));
+
+        if let Some(watch) = watch {
+            // NB: This is empty if nothing in particular is the reason for a build.
+            let builds = self.state.nodes(group.id).filter_map(trigger);
+            let trigger = is_busy.then(|| builds.last().unwrap_or_default());
+            return self.watch_line(watch, trigger, start, title, width);
+        }
+
         let build = |bar: bool| {
-            let mut line = columns(symbol, (Role::Dim, &time), None);
-            line.append(self.title(group, name.map(|n| n.task.as_str())));
+            let mut line = start.clone();
+            line.append(title.clone());
 
-            if let Some(watch) = watch {
-                line.append(addresses(watch));
-
-                // NB: The line has no room for this and how to stop right away.
-                if !self.stopping {
-                    let builds = self.state.nodes(group.id).filter_map(trigger);
-
-                    if !is_busy {
-                        line.append(waits_for(watch));
-                    } else if let Some(trigger) = builds.last() {
-                        separate(&mut line);
-                        line.push(Role::Dim, trigger);
-                    }
-                }
-            } else if single {
+            if single {
                 if let Some(task) = task
                     && (task.steps.running() == 0 || self.counted(task).next().is_some())
                 {
@@ -728,7 +724,7 @@ impl Renderer {
 
             if self.stopping {
                 separate(&mut line);
-                line.push(Role::Plain, "stopping, ^C again to stop now");
+                line.push(Role::Plain, STOPPING);
             }
 
             line
@@ -740,6 +736,78 @@ impl Renderer {
             line = build(false);
         }
 
+        line.truncate(width);
+        line
+    }
+
+    /// The last line of a watch which is up.
+    ///
+    /// If it is too long, what it does is said in fewer words, and then the title
+    /// is left out. Addresses go last, since no other line has them, and as a
+    /// whole, since a part of one is of no use.
+    fn watch_line(
+        &self,
+        watch: &Watch,
+        trigger: Option<&str>,
+        start: Line,
+        title: Line,
+        width: usize,
+    ) -> Line {
+        let build = |count: usize, titled: bool, state: &Line| {
+            let mut parts = Vec::new();
+
+            if titled {
+                parts.push(title.clone());
+            }
+
+            for address in watch.addresses.iter().take(count) {
+                parts.push(styled((Role::Plain, address)));
+            }
+
+            parts.push(state.clone());
+            parts.retain(|part| part.width() > 0);
+
+            let mut line = start.clone();
+
+            for (n, part) in parts.into_iter().enumerate() {
+                if n > 0 {
+                    separate(&mut line);
+                }
+
+                line.append(part);
+            }
+
+            line
+        };
+
+        let all = watch.addresses.len();
+
+        let (long, short) = if self.stopping {
+            let line = styled((Role::Plain, STOPPING));
+            (line.clone(), line)
+        } else if let Some(trigger) = trigger {
+            let long = styled((Role::Dim, trigger));
+            let mut short = long.clone();
+            let mut before = build(all, true, &Line::default());
+            separate(&mut before);
+            short.truncate(width.saturating_sub(before.width()));
+            (long, short)
+        } else {
+            let (long, short) = waits_for(watch);
+            (styled(long), styled(short))
+        };
+
+        for count in (0..=all).rev() {
+            for (titled, state) in [(true, &long), (true, &short), (false, &short)] {
+                let line = build(count, titled, state);
+
+                if line.width() <= width && line.width() > start.width() {
+                    return line;
+                }
+            }
+        }
+
+        let mut line = build(0, short.width() == 0, &short);
         line.truncate(width);
         line
     }
@@ -1355,31 +1423,26 @@ fn trigger(node: &Node) -> Option<&str> {
     }
 }
 
-fn addresses(watch: &Watch) -> Line {
-    let mut line = Line::default();
-
-    for address in &watch.addresses {
-        separate(&mut line);
-        line.push(Role::Plain, address);
-    }
-
-    line
-}
-
-/// What a watch does while nothing is built. Is empty if it isn't known to build
-/// anything.
-fn waits_for(watch: &Watch) -> Line {
-    let mut line = Line::default();
+/// What a watch does while nothing is built, and the same in fewer words. Is empty
+/// if it isn't known to build anything.
+fn waits_for(watch: &Watch) -> (Styled<'static>, Styled<'static>) {
     let is_serving = !watch.addresses.is_empty();
 
     if watch.failed && watch.builds.ok > 0 && is_serving {
-        separate(&mut line);
-        line.push(Role::Plain, "serving the last good build");
+        (
+            (Role::Plain, "serving the last good build"),
+            (Role::Plain, "old build"),
+        )
     } else if watch.waiting || watch.builds.ended() > 0 {
-        separate(&mut line);
-        line.push(Role::Dim, "waiting for changes");
+        ((Role::Dim, "waiting for changes"), (Role::Dim, "waiting"))
+    } else {
+        ((Role::Dim, ""), (Role::Dim, ""))
     }
+}
 
+fn styled((role, text): Styled<'_>) -> Line {
+    let mut line = Line::default();
+    line.push(role, text);
     line
 }
 

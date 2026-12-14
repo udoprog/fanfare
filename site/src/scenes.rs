@@ -65,7 +65,7 @@ const DIFF: Recording = recording!("results_diff", "examples/results.rs", None);
 
 const DEPLOY_ALL_CODE: &str = r#"Parallel::new("deploy")
     .at_once(args.at_once)
-    .run(SERVICES.map(|s| (s.name, s)), deploy)
+    .run(SERVICES.map(|s| (s.name, s)), |_, service| deploy(service))
 
 fn deploy(service: Service) -> Result<(), Error> {
     if service.state == State::Frozen {

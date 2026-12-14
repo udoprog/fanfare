@@ -1667,7 +1667,7 @@ impl<'a> DescribedNode<'a> {
     /// let (_, described) = testing::record(|_| {
     ///     fanfare::step("building", || {
     ///         let images = Parallel::new("images");
-    ///         images.run([("api", 1), ("web", 2)], |_| io::Result::Ok(())).into_result()
+    ///         images.run([("api", 1), ("web", 2)], |_, _| io::Result::Ok(())).into_result()
     ///     })
     /// });
     ///
@@ -3172,7 +3172,7 @@ results
         let (_, described) = record(|_| {
             Parallel::new("upgrade").at_once(names.len()).run(
                 names.map(|name| (name, name)),
-                |name| {
+                |_, name| {
                     // Each is on a thread of its own.
                     barrier.wait();
                     info!("{name}");
@@ -3274,12 +3274,12 @@ results
         let (_, described) = record(|_| {
             let deploy = Parallel::new("deploy").at_once(1);
 
-            let deployed = deploy.run([("eu", 1), ("us", 2)], |n| {
+            let deployed = deploy.run([("eu", 1), ("us", 2)], |_, n| {
                 crate::step("building", || {
                     // Each item is run by a thread of its own.
                     Parallel::new("images")
                         .at_once(2)
-                        .run([("api", 1), ("web", 2)], |image| {
+                        .run([("api", 1), ("web", 2)], |_, image| {
                             crate::step("pulling", || {
                                 tracing::info!("pulled");
                                 crate::result(format_args!("{n}/{image}"));
@@ -3466,11 +3466,11 @@ group building (of 1)
 
         let (stopped, described) = record(|_| {
             let all = Step::start("all");
-            let failed = Parallel::new("check").run([("api", ())], |()| Err::<(), _>(error()));
+            let failed = Parallel::new("check").run([("api", ())], |_, ()| Err::<(), _>(error()));
             let group = Group::start("deploy", 3);
             let [run, with, by_hand] = ["run", "with", "by hand"].map(|name| group.task(name));
 
-            let stopped = Parallel::new("stop").run([("web", ())], |()| {
+            let stopped = Parallel::new("stop").run([("web", ())], |_, ()| {
                 Interrupt::current().set();
                 step("uploading", || Err::<(), _>(error()))
             });
@@ -3502,7 +3502,7 @@ group building (of 1)
     #[test]
     fn parallel_tells_what_failed_before_an_interrupt() {
         let (outcome, described) = record(|_| {
-            let outcomes = crate::Parallel::new("deploy").run([("api", ())], |()| {
+            let outcomes = crate::Parallel::new("deploy").run([("api", ())], |_, ()| {
                 let built = crate::step("building", || Err::<(), _>(io::Error::other("no disk")));
                 crate::Interrupt::current().set();
                 built

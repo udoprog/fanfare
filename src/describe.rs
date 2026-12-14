@@ -21,7 +21,7 @@ use crate::model::{
     self, Change, Current, Entered, Feedback, GroupId, NodeId, Outcome, Progress, Unit,
 };
 use crate::output::Printable;
-use crate::parallel::Interrupt;
+use crate::parallel::{Interrupt, Parallel};
 use crate::report::{AnyError, Errors};
 use crate::watch::Watch;
 
@@ -140,7 +140,7 @@ pub fn skip(name: impl fmt::Display, reason: impl fmt::Display) {
 /// }
 ///
 /// let services = [("api", false), ("ledger", true)];
-/// let (_, described) = testing::record(|_| Parallel::new("deploy").run(services, deploy));
+/// let (_, described) = testing::record(|_| Parallel::new("deploy").run(services, |_, is_frozen| deploy(is_frozen)));
 ///
 /// assert_eq!(described.task("api").outcome(), Outcome::Ok);
 /// assert_eq!(described.task("ledger").outcome(), Outcome::Skipped("frozen until Monday"));
@@ -395,8 +395,16 @@ pub fn output(output: impl AsRef<[u8]>) {
 /// # io::Result::Ok(())
 /// ```
 pub fn inherit<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
-    let surroundings = Surroundings::get();
-    let thread = Thread::spawn();
+    inherit_in(&Scope::current(), f)
+}
+
+/// Make a closure part of `scope`, on a thread which is about to be spawned.
+pub(crate) fn inherit_in<T, F>(scope: &Scope, f: F) -> impl FnOnce() -> T + use<T, F>
+where
+    F: FnOnce() -> T,
+{
+    let surroundings = Surroundings::of(scope);
+    let thread = Thread::spawn(scope.0.as_ref().and_then(Current::host));
 
     move || {
         // Dropped after everything else.
@@ -531,6 +539,33 @@ impl Scope {
     /// ```
     pub fn group(&self, name: impl fmt::Display, total: impl Into<Option<usize>>) -> Group {
         Group::start_in(self.0.clone(), self.node(), name, total.into())
+    }
+
+    /// Run the same thing for many items, each as a task of one group, which is
+    /// named by what is done.
+    ///
+    /// The group is a part of this, wherever it is run.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use fanfare::Scope;
+    ///
+    /// fn upgrade(scope: &Scope, repos: &[&str]) -> Result<(), fanfare::Error> {
+    ///     let upgrade = scope.parallel("upgrade").at_once(8);
+    ///
+    ///     let outcomes = upgrade.run(repos.iter().map(|repo| (repo, repo)), |scope, repo| {
+    ///         scope.activity(repo);
+    ///         io::Result::Ok(())
+    ///     });
+    ///
+    ///     outcomes.into_result().map(drop)
+    /// }
+    /// ```
+    pub fn parallel(&self, name: impl fmt::Display) -> Parallel {
+        Parallel::new_in(self, name)
     }
 
     /// Start a command which keeps running, named by what it does.
@@ -814,8 +849,12 @@ impl Scope {
     /// }
     /// ```
     pub fn interrupt(&self) -> Interrupt {
-        let interrupt = self.0.as_ref().and_then(Current::interrupt);
-        interrupt.cloned().unwrap_or_default()
+        let Some(current) = &self.0 else {
+            return Interrupt::new();
+        };
+
+        let interrupt = current.interrupt().cloned().unwrap_or_default();
+        interrupt.in_host(current.host().cloned())
     }
 
     /// Make this the current one while `f` runs.
@@ -1481,8 +1520,12 @@ struct Surroundings {
 
 impl Surroundings {
     fn get() -> Self {
+        Self::of(&Scope::current())
+    }
+
+    fn of(scope: &Scope) -> Self {
         Self {
-            current: Current::get(),
+            current: scope.0.clone(),
             dispatch: scoped_dispatch(),
         }
     }

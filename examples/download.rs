@@ -53,7 +53,7 @@ async fn pull() -> Result<(), fanfare::Error> {
 
     Parallel::new("pull")
         .at_once(4)
-        .run_async(images, async |image| {
+        .run_async(images, async |_, image| {
             let interrupt = Interrupt::current();
 
             tokio::select! {

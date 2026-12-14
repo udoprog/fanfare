@@ -92,7 +92,7 @@ pub async fn run(flags: Flags, started: impl FnOnce(Interrupt)) -> ExitCode {
 
         Parallel::new("deploy")
             .at_once(2)
-            .run_async(SERVICES.map(|s| (s.name, s)), deploy)
+            .run_async(SERVICES.map(|s| (s.name, s)), |_, service| deploy(service))
             .await
             .into_result()
             .map(drop)

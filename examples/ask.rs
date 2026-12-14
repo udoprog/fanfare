@@ -74,7 +74,7 @@ pub async fn run(args: Args) -> ExitCode {
 async fn publish_all(yes: bool, token: Option<&str>) -> Result<(), fanfare::Error> {
     Parallel::new("publish")
         .at_once(SERVICES.len())
-        .run_async(SERVICES.map(|s| (s.name, s)), async |service| {
+        .run_async(SERVICES.map(|s| (s.name, s)), async |_, service| {
             publish(service, yes, token).await
         })
         .await

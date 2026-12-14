@@ -62,7 +62,7 @@ fn main() -> ExitCode {
         let services = ["api", "docs"];
 
         Parallel::new("deploy")
-            .run(services.map(|name| (name, name)), deploy)
+            .run(services.map(|name| (name, name)), |_, service| deploy(service))
             .into_result()?;
 
         List::new(services.map(|name| format!("https://{name}.example.com"))).print();

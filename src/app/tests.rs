@@ -264,7 +264,7 @@ fn deploy(fake: &Fake, presenter: &Presenter, look: impl Fn() + Sync) -> Result<
 
     Parallel::new("deploy")
         .at_once(1)
-        .run([("api", 118), ("web", 42)], |revision| {
+        .run([("api", 118), ("web", 42)], |_, revision| {
             crate::step("building", || {
                 crate::progress(1, 3);
                 fake.pass(1500);
@@ -470,7 +470,7 @@ fn failed_tasks_are_not_told_again() {
     let fake = Fake::piped();
 
     let code = fake.run(app(), |_| {
-        let outcomes = Parallel::new("check").run([("api", ())], |()| Err::<(), _>(error("no")));
+        let outcomes = Parallel::new("check").run([("api", ())], |_, ()| Err::<(), _>(error("no")));
 
         outcomes
             .into_result()
@@ -530,7 +530,7 @@ fn interrupted() {
 
         Parallel::new("deploy")
             .at_once(1)
-            .run([("api", ()), ("web", ())], |()| {
+            .run([("api", ()), ("web", ())], |_, ()| {
                 crate::step("building", || {
                     Interrupt::current().set();
                     fake.pass(1000);
@@ -567,7 +567,7 @@ fn ctrl_c_stops_a_group_with_an_interrupt_of_its_own() {
         Parallel::new("deploy")
             .at_once(1)
             .interrupt(&own)
-            .run([("api", ()), ("web", ())], |()| {
+            .run([("api", ()), ("web", ())], |_, ()| {
                 crate::step("building", || {
                     presenter.interrupt().set();
                     assert!(Interrupt::current().is_set());
@@ -687,7 +687,7 @@ fn interrupted_once_everything_was_started() {
     let code = fake.run(app(), |presenter| {
         Parallel::new("deploy")
             .at_once(1)
-            .run([("api", false), ("web", true)], |is_last| {
+            .run([("api", false), ("web", true)], |_, is_last| {
                 if is_last {
                     presenter.interrupt().set();
                 }
@@ -855,7 +855,7 @@ fn asking_in_a_nested_task() {
         crate::step("building", || {
             Parallel::new("images")
                 .at_once(1)
-                .run([("api", false), ("web", true)], |asks| {
+                .run([("api", false), ("web", true)], |_, asks| {
                     if asks {
                         delete_images()?;
                     }
@@ -1036,7 +1036,7 @@ fn asking_without_a_terminal() {
 
     let code = fake.run(app(), |_| {
         Parallel::new("deploy")
-            .run([("web", ())], |()| delete_images())
+            .run([("web", ())], |_, ()| delete_images())
             .into_result()
             .map(drop)
     });
@@ -1094,7 +1094,7 @@ fn the_interrupt_of_a_group_ends_its_question() {
         user.act([Act::Wait]);
 
         let group = Parallel::new("deploy").interrupt(&own);
-        let outcomes = group.run([("web", ())], |()| delete_images());
+        let outcomes = group.run([("web", ())], |_, ()| delete_images());
         let outcomes = outcomes.into_iter().collect::<Vec<_>>();
         assert!(matches!(outcomes[..], [crate::Outcome::Cancelled(..)]));
         assert!(!presenter.interrupt().is_set());
@@ -1490,7 +1490,7 @@ fn asking_in_a_host() {
         let deploy = Parallel::new("deploy").at_once(3);
         let names = ["api", "web", "status"].map(|name| (name, name));
 
-        let outcomes = deploy.run_async(names, async |name| {
+        let outcomes = deploy.run_async(names, async |_, name| {
             if name == "status" {
                 pause().await;
             } else {
@@ -1974,7 +1974,7 @@ fn many_threads() {
         thread::scope(|scope| {
             scope.spawn(|| (0..100).for_each(|_| presenter.tick()));
 
-            let outcomes = Parallel::new("deploy").at_once(8).run(names, |n| {
+            let outcomes = Parallel::new("deploy").at_once(8).run(names, |_, n| {
                 for done in 0..50 {
                     crate::progress(done, 50);
                     crate::warning(format_args!("{n}:{done}"));

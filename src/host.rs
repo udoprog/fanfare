@@ -11,8 +11,6 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 
-use crate::model::Current;
-
 /// What an [`App`](crate::App) is run in.
 ///
 /// The methods after [`Host::read_line`] are for one where time is simulated and
@@ -96,20 +94,12 @@ pub(crate) fn for_run() -> Option<Arc<dyn Host>> {
     host.ok().flatten()
 }
 
-/// What the current task or step runs in.
-pub(crate) fn current() -> Option<Arc<dyn Host>> {
-    Current::get()?.host().cloned()
-}
-
 /// A thread which is about to be spawned, until this is dropped.
 pub(crate) struct Thread(Option<(Arc<dyn Host>, u64)>);
 
 impl Thread {
-    pub(crate) fn spawn() -> Self {
-        Self(current().map(|host| {
-            let id = host.spawn();
-            (host, id)
-        }))
+    pub(crate) fn spawn(host: Option<&Arc<dyn Host>>) -> Self {
+        Self(host.map(|host| (host.clone(), host.spawn())))
     }
 
     pub(crate) fn enter(&self) {

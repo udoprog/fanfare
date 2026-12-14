@@ -95,7 +95,7 @@ pub fn run(args: Args) -> ExitCode {
     app.start().run(|_| {
         Parallel::new("deploy")
             .at_once(args.at_once)
-            .run(SERVICES.map(|s| (s.name, s)), deploy)
+            .run(SERVICES.map(|s| (s.name, s)), |_, service| deploy(service))
             .into_result()
             .map(drop)
     })

@@ -1,7 +1,8 @@
 # Many tasks at once
 
 `Parallel` runs the same thing for many items, each as a [task](tasks.md) of one
-group. Every item comes with the name of its task:
+group. Every item comes with the name of its task, and the closure is given the
+`Scope` of that task along with the item:
 
 ```rust
 use std::{fs, io};
@@ -11,7 +12,7 @@ use fanfare::{Error, Parallel};
 fn check_all(services: &[&str]) -> Result<usize, Error> {
     let sizes = Parallel::new("check")
         .at_once(4)
-        .run(services.iter().map(|name| (name, name)), |name| check(name))
+        .run(services.iter().map(|name| (name, name)), |_, name| check(name))
         .into_result()?;
 
     Ok(sizes.iter().sum())
@@ -64,7 +65,8 @@ use fanfare::{Outcome, Parallel};
 
 /// Returns which of the files are to be tried again.
 fn remove_all<'a>(paths: &[&'a str]) -> Vec<&'a str> {
-    let outcomes = Parallel::new("remove").run(paths.iter().map(|p| (p, p)), fs::remove_file);
+    let remove = Parallel::new("remove");
+    let outcomes = remove.run(paths.iter().map(|p| (p, p)), |_, path| fs::remove_file(path));
     let mut again = Vec::new();
 
     for (path, outcome) in paths.iter().zip(outcomes) {
@@ -94,7 +96,7 @@ use fanfare::{Error, Parallel};
 async fn fetch_all(urls: Vec<String>) -> Result<Vec<usize>, Error> {
     Parallel::new("fetch")
         .at_once(32)
-        .run_async(urls.into_iter().map(|url| (url.clone(), url)), fetch)
+        .run_async(urls.into_iter().map(|url| (url.clone(), url)), |_, url| fetch(url))
         .await
         .into_result()
 }

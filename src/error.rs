@@ -23,7 +23,7 @@ use tracing_log::log_tracer::SetLoggerError;
 ///
 /// fn read(paths: &[&str]) -> Result<Vec<String>, fanfare::Error> {
 ///     Parallel::new("read")
-///         .run(paths.iter().map(|path| (path, path)), fs::read_to_string)
+///         .run(paths.iter().map(|path| (path, path)), |_, path| fs::read_to_string(path))
 ///         .into_result()
 /// }
 ///

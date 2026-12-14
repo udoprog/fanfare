@@ -31,7 +31,7 @@ pub struct Screen {
 }
 
 /// Run something which uses threads.
-pub fn run<T>(screen: Screen, f: impl FnOnce() -> T) -> (T, String) {
+pub fn run<T>(screen: Screen, f: impl FnOnce() -> T) -> (T, Written) {
     let threads = Arc::new(Threads {
         screen: Recording::new(screen),
         state: Mutex::new(State::default()),
@@ -41,12 +41,12 @@ pub fn run<T>(screen: Screen, f: impl FnOnce() -> T) -> (T, String) {
 
     threads.lock().members.insert(thread::current().id());
     let output = host::run_in(threads.clone(), f);
-    let cast = threads.screen.cast();
-    (output, cast)
+    let written = threads.screen.written();
+    (output, written)
 }
 
 /// Run a future which waits with `tokio`.
-pub fn run_async<T>(screen: Screen, future: impl Future<Output = T>) -> (T, String) {
+pub fn run_async<T>(screen: Screen, future: impl Future<Output = T>) -> (T, Written) {
     // NB: The clock of a paused runtime goes on to what is waited for next once
     // there is nothing else to do.
     let runtime = runtime::Builder::new_current_thread()
@@ -64,14 +64,19 @@ pub fn run_async<T>(screen: Screen, future: impl Future<Output = T>) -> (T, Stri
         let mut future = pin!(future);
         let output = poll_fn(|cx| host::run_in(paused.clone(), || future.as_mut().poll(cx))).await;
 
-        (output, paused.screen.cast())
+        (output, paused.screen.written())
     })
 }
 
-/// What was written, and when.
 struct Recording {
     screen: Screen,
     events: Mutex<Vec<(Duration, String)>>,
+}
+
+/// What was written, and when.
+pub struct Written {
+    screen: Screen,
+    events: Vec<(Duration, String)>,
 }
 
 impl Recording {
@@ -101,12 +106,30 @@ impl Recording {
         }
     }
 
+    fn written(&self) -> Written {
+        Written {
+            screen: self.screen,
+            events: self.events.lock().unwrap().clone(),
+        }
+    }
+}
+
+impl Written {
+    /// What somebody sees, without colours: all of it if nothing is redrawn, and
+    /// otherwise what there is each time that happens.
+    #[allow(dead_code)]
+    pub fn views(&self) -> Vec<String> {
+        let text = self.events.iter().map(|(_, text)| text.as_str());
+        let text = text.collect::<String>().replace("\r\n", "\n");
+        text.split("\x1b[J").map(without_escapes).collect()
+    }
+
     /// The second version of <https://docs.asciinema.org/manual/asciicast/v2/>.
-    fn cast(&self) -> String {
+    pub fn cast(&self) -> String {
         let Screen { columns, rows, .. } = self.screen;
         let mut out = format!("{{\"version\": 2, \"width\": {columns}, \"height\": {rows}}}\n");
 
-        for (at, text) in &*self.events.lock().unwrap() {
+        for (at, text) in &self.events {
             let (secs, millis) = (at.as_secs(), at.subsec_millis());
             write!(out, "[{secs}.{millis:03}, \"o\", \"").unwrap();
 
@@ -361,6 +384,19 @@ impl Host for Paused {
             }
         });
     }
+}
+
+fn without_escapes(text: &str) -> String {
+    let mut parts = text.split("\x1b[");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+
+    for part in parts {
+        // NB: What an escape does is said by the first letter in it.
+        let (_, rest) = part.split_once(|c: char| c.is_ascii_alphabetic()).unwrap();
+        out.push_str(rest);
+    }
+
+    out.replace('\r', "")
 }
 
 fn interval(is_live: bool) -> Duration {

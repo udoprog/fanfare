@@ -23,7 +23,7 @@ use tokio::time::sleep;
 
 /// Publish the image of every service.
 #[derive(Parser)]
-struct Args {
+pub struct Args {
     /// Publish what is public without asking, as its next version.
     #[arg(long)]
     yes: bool,
@@ -51,8 +51,10 @@ const REGISTRY: &str = "registry.example.com";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let args = Args::parse();
+    run(Args::parse()).await
+}
 
+pub async fn run(args: Args) -> ExitCode {
     App::new("ship")
         .flags(args.flags)
         .run_async(publish_all(args.yes))

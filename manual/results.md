@@ -1,0 +1,130 @@
+# Results
+
+A result is what the command was run for: the files it found, what is deployed, or
+how something would change. It goes to stdout, and everything else to stderr, so it
+can be piped to another program or written to a file.
+
+There are three kinds: a list, a table and a diff. All of them are described first
+and then printed:
+
+```rust
+use fanfare::List;
+
+fn show(services: &[&str]) {
+    List::new(services.iter().map(|name| format!("services/{name}.toml"))).print();
+}
+```
+
+```text
+services/api.toml
+services/billing.toml
+services/search.toml
+services/web.toml
+services/worker.toml
+```
+
+* Results are written once the run is over, in the order they were printed. They are
+  never in the middle of something else.
+* A command with a single group or outermost step ends with its result if it went
+  well. There is then no last line which says that it is done.
+* If they can't be written, the exit code is 1. Being cut short by the likes of
+  `head` is fine.
+
+This is different from [`fanfare::result`](feedback.md#a-short-result), which says
+what came out of a step in a few words.
+
+## Tables
+
+Describe the columns, and then add a row at a time:
+
+```rust
+use fanfare::{Cell, Table};
+
+fn show(services: &[(&str, u32, u64, &str)]) {
+    let mut table = Table::new()
+        .column("service")
+        .number("revision")
+        .number("image")
+        .column("note");
+
+    for (name, revision, size, note) in services {
+        table.row([
+            Cell::from(*name),
+            Cell::from(*revision),
+            Cell::bytes(*size),
+            Cell::from(*note),
+        ]);
+    }
+
+    table.print();
+}
+```
+
+The `results` example has one more:
+
+```text
+SERVICE  REVISION    IMAGE  DEPLOYED    NOTE
+api           118  31.0 MB  2026-12-09
+billing         7  22.4 MB  2026-11-30  frozen until the audit is done
+search         64  64.7 MB  2026-12-02
+web            42  48.2 MB  2026-12-11  new landing page
+worker         23  18.3 MB  2026-12-11
+```
+
+In a terminal which is too narrow the widest columns of text are cut short. Numbers
+never are, since part of a number looks like another one. `Cell::bytes` picks a unit
+that fits.
+
+## Diffs
+
+A diff is about one file, with the text before and after:
+
+```rust
+use fanfare::Diff;
+
+fn show(old: &str, new: &str) {
+    Diff::changed("services/web.toml", old, new).print();
+    Diff::created("services/cache.toml", "replicas = 1\n").print();
+}
+```
+
+In a terminal it is made to be read:
+
+```text
+services/web.toml
+   1   image = "web"
+   2   port = 8080
+   3 - replicas = 2
+   3 + replicas = 3
+   4   timeout = "30s"
+services/cache.toml · new file
+   1 + image = "cache"
+   2 + replicas = 1
+```
+
+Anywhere else it is a patch which `git apply` takes:
+
+```text
+diff --git a/services/web.toml b/services/web.toml
+--- a/services/web.toml
++++ b/services/web.toml
+@@ -1,4 +1,4 @@
+ image = "web"
+ port = 8080
+-replicas = 2
++replicas = 3
+ timeout = "30s"
+```
+
+Nothing is printed for a file which didn't change, so there is no need to check. Use
+a path which is relative to where the patch is to be applied.
+
+## For other programs
+
+When stdout isn't a terminal nothing is cut short, and there is no colour unless it
+was [asked for](settings.md#colour). A list is then one item on each line, and a
+diff a patch. Both are fine to read from a script.
+
+A table is for people, no matter where it goes. If programs need what is in it, give
+your application an output for them, such as a flag for JSON. Print that as a `List`
+with a single item, so that it goes to stdout like any other result.

@@ -241,3 +241,36 @@ pub use self::prompt::{Confirm, Input, Secret, interactive, interactive_async};
 pub use self::report::{AnyError, Errors, Report};
 pub use self::settings::{Accent, ColorChoice, Flags};
 pub use self::watch::Watch;
+
+/// Runs the examples in the manual.
+#[cfg(all(doctest, feature = "anyhow", feature = "clap"))]
+mod manual {
+    #[doc = include_str!("../manual/README.md")]
+    mod readme {}
+    #[doc = include_str!("../manual/getting-started.md")]
+    mod getting_started {}
+    #[doc = include_str!("../manual/tasks.md")]
+    mod tasks {}
+    #[doc = include_str!("../manual/feedback.md")]
+    mod feedback {}
+    #[doc = include_str!("../manual/parallel.md")]
+    mod parallel {}
+    #[doc = include_str!("../manual/errors.md")]
+    mod errors {}
+    #[doc = include_str!("../manual/logs.md")]
+    mod logs {}
+    #[doc = include_str!("../manual/results.md")]
+    mod results {}
+    #[doc = include_str!("../manual/diagnostics.md")]
+    mod diagnostics {}
+    #[doc = include_str!("../manual/questions.md")]
+    mod questions {}
+    #[doc = include_str!("../manual/watching.md")]
+    mod watching {}
+    #[doc = include_str!("../manual/testing.md")]
+    mod testing {}
+    #[doc = include_str!("../manual/settings.md")]
+    mod settings {}
+    #[doc = include_str!("../manual/look.md")]
+    mod look {}
+}

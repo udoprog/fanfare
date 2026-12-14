@@ -1,6 +1,8 @@
-//! Whether the casts on the site are what the example applications show.
+//! Whether the casts on the site and the output in the manual are what the example
+//! applications show.
 
 mod cast;
+mod manual;
 mod simulation;
 
 use self::cast::CASTS;
@@ -31,7 +33,7 @@ fn are_up_to_date() {
 
     let outdated = pairs.filter_map(|(cast, (name, committed))| {
         assert_eq!(cast.name, name, "they are in the same order");
-        (cast.make() != committed).then_some(name)
+        (cast.make().cast() != committed).then_some(name)
     });
 
     let outdated = outdated.collect::<Vec<_>>();

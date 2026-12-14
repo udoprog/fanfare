@@ -18,7 +18,7 @@ fn main() -> io::Result<()> {
 
     for cast in CASTS {
         let path = dir.join(cast.name).with_extension("cast");
-        let text = cast.make();
+        let text = cast.make().cast();
         fs::write(&path, &text)?;
         println!("{} ({} bytes)", path.display(), text.len());
     }

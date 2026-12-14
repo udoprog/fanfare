@@ -1,12 +1,15 @@
-//! Which casts there are of the example applications.
+//! The runs of the example applications which are shown somewhere.
 
 use std::process::ExitCode;
 
 use clap::Parser;
 
-use crate::simulation::{self, Screen};
+use crate::simulation::{self, Screen, Written};
 
 // NB: `main` takes the arguments of the process, so `run` is used instead.
+#[allow(dead_code)]
+#[path = "../../examples/ask.rs"]
+mod ask;
 #[allow(dead_code)]
 #[path = "../../examples/check.rs"]
 mod check;
@@ -28,6 +31,14 @@ mod results;
 #[allow(dead_code)]
 #[path = "../../examples/serve.rs"]
 mod serve;
+#[allow(dead_code)]
+mod start {
+    include!("../../examples/start.rs");
+
+    pub fn run() -> ExitCode {
+        main()
+    }
+}
 
 const TERMINAL: Screen = Screen {
     columns: 80,
@@ -51,15 +62,15 @@ pub struct Cast {
     pub name: &'static str,
     /// The exit code the example ends with.
     code: u8,
-    run: fn() -> (ExitCode, String),
+    run: fn() -> (ExitCode, Written),
 }
 
 impl Cast {
-    /// Run the example, and give what is in the file of the cast.
-    pub fn make(&self) -> String {
-        let (code, cast) = (self.run)();
+    /// Run the example, and give what it wrote.
+    pub fn make(&self) -> Written {
+        let (code, written) = (self.run)();
         assert_eq!(code, ExitCode::from(self.code), "{}", self.name);
-        cast
+        written
     }
 }
 
@@ -76,6 +87,7 @@ macro_rules! cast {
     };
 }
 
+/// Those on the site.
 pub const CASTS: [Cast; 11] = [
     cast!("check", TERMINAL, check, 1),
     cast!("deploy", TERMINAL, deploy, 0),
@@ -95,4 +107,36 @@ pub const CASTS: [Cast; 11] = [
     cast!("results_diff", TERMINAL, results "diff", 0),
     cast!("results_table", TERMINAL, results "table", 0),
     cast!("serve", TERMINAL, serve, 0),
+];
+
+/// Those which only the manual has the output of.
+#[allow(dead_code)]
+pub const MANUAL: [Cast; 12] = [
+    Cast {
+        name: "start",
+        code: 0,
+        run: || simulation::run(TERMINAL, start::run),
+    },
+    Cast {
+        name: "start_plain",
+        code: 0,
+        run: || simulation::run(PLAIN, start::run),
+    },
+    Cast {
+        name: "ask",
+        code: 1,
+        run: || {
+            let args = ask::Args::parse_from(["ship"]);
+            simulation::run_async(PLAIN, ask::run(args))
+        },
+    },
+    cast!("check_plain", PLAIN, check, 1),
+    cast!("deploy_verbose", PLAIN, deploy "--verbose", 0),
+    cast!("deploy_all_quiet", PLAIN, deploy_all "--quiet", 1),
+    cast!("logs_plain", PLAIN, logs, 0),
+    cast!("logs_debug", PLAIN, logs "--debug", 0),
+    cast!("results_list", PLAIN, results "list", 0),
+    cast!("results_table", PLAIN, results "table", 0),
+    cast!("results_diff", PLAIN, results "diff", 0),
+    cast!("serve_plain", PLAIN, serve, 0),
 ];

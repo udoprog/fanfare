@@ -1,0 +1,83 @@
+# Long-running commands
+
+Some commands run until they are told to stop, such as a server which builds a site
+again whenever a file changes. Such a command is a `Watch`, and what it does each
+time is a build:
+
+```rust
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+use std::{fs, io};
+
+use fanfare::{Interrupt, Watch};
+
+fn serve(changes: &Receiver<String>) -> io::Result<()> {
+    Watch::start("serve").run(|watch| {
+        watch.build("build").run(build)?;
+        watch.serving("http://127.0.0.1:8080");
+
+        while !Interrupt::current().is_set() {
+            if let Ok(path) = changes.recv_timeout(Duration::from_millis(100)) {
+                // The build says why it failed, and there is another one to come.
+                _ = watch
+                    .rebuild("build", format_args!("{path} changed"))
+                    .run(build);
+            }
+        }
+
+        Ok(())
+    })
+}
+
+fn build() -> io::Result<()> {
+    fanfare::step("rendering", || fs::write("dist/index.html", "<h1>Docs</h1>"))
+}
+```
+
+This only describes it. Watching files, serving them and waiting are up to you.
+
+In a terminal there is a last line which stays, and says where it can be reached and
+what it is doing:
+
+```text
+●   2.5s quill serve · http://127.0.0.1:8080 · waiting for changes
+```
+
+This is the `serve` example as plain output:
+
+```text
+✓   1.4s build · 48 pages
+●        quill serve · http://127.0.0.1:8080 · waiting for changes
+✓   0.2s build · 1 page · docs/install.md changed
+✗   0.3s build › rendering · cannot render `docs/tasks.md`
+   cause there is no theme named `slate`
+Hint: run `quill themes` to list them
+✗   0.5s build · failed · quill.toml changed
+●        quill serve · http://127.0.0.1:8080 · serving the last good build
+✓   1.4s build · 48 pages · quill.toml changed
+```
+
+## Builds
+
+* `build` is for the first one, and `rebuild` for any other, with what it is because
+  of. Both give a [step](tasks.md#by-hand) to `run`.
+* A build which fails doesn't fail the command. Leave its error at that, as above,
+  unless it makes no sense to go on. The first build is one where it often doesn't.
+* If it turns out that there is nothing to build, `skip` it with the reason.
+* The steps in a build are only shown while it runs, or if they fail. With
+  `--verbose` all of them are.
+
+Call `serving` once for each address, as soon as it can be reached. A command which
+builds but doesn't serve calls `waiting` instead.
+
+## The end
+
+Ctrl-C is how such a command is meant to end. Return `Ok` after it, and the exit code
+is 0. Ending with an error after Ctrl-C is shown in the same way, but the exit code is
+then 130:
+
+```console
+✓   5.0s quill serve · 2 builds
+```
+
+A `Watch` is always a task of its own, even if it is started in another one.

@@ -5,17 +5,17 @@ application describes what it is doing, and how that is shown is left to the
 library:
 
 ```rust
-use std::io;
+use std::{fs, io};
 
-fn deploy(services: &[&str]) -> io::Result<()> {
-    fanfare::step("deploying", || {
-        for (n, name) in services.iter().enumerate() {
-            fanfare::progress(n, services.len());
+fn install(files: &[&str]) -> io::Result<()> {
+    fanfare::step("installing", || {
+        for (n, name) in files.iter().enumerate() {
+            fanfare::progress(n, files.len());
             fanfare::activity(name);
-            restart(name)?;
+            fs::copy(format!("dist/{name}"), format!("/srv/shop/{name}"))?;
         }
 
-        fanfare::result("all services restarted");
+        fanfare::result(format_args!("{} files", files.len()));
         Ok(())
     })
 }
@@ -26,45 +26,42 @@ or symbol to pick, which is what makes applications built with fanfare alike.
 
 It is early days, and there is no release.
 
-## An application
-
-`App` takes care of a run from setup to exit code, and goes in `main`:
-
-```rust
-use std::process::ExitCode;
-
-use fanfare::App;
-
-fn main() -> ExitCode {
-    App::new("ship").run(|| deploy(&["api", "web"]))
-}
-```
-
-What is described is shown on stderr, live in a terminal and as plain lines
-anywhere else, together with what is logged through `tracing` and `log`. Results
-go to stdout once everything else is over.
-
-The error the body returns is shown, unless a task already failed with it. The
-exit code is then 1, or one the application has picked for that type of error.
-
-The first Ctrl-C asks the application to stop, and the second one ends it right
-away. An error after the first one gives the exit code 130. However a run ends, a
-panic included, nothing which was being drawn is left on the terminal.
-
-There is no async runtime in fanfare. One can be started in the body, and
-`run_async` is for a `main` which is run by one already.
-
-## Concepts
+What an application is made of has a few names, which are used throughout:
 
 | Concept | What it is | Example |
 |---|---|---|
-| **Group** | A command, and the tasks it is made of. One which is started in a task or step is a part of that. | `upgrade` over 12 repositories |
+| **Group** | A command, and the tasks it is made of. | `upgrade` over 12 repositories |
 | **Task** | A unit which succeeds or fails by itself. | one of the repositories |
 | **Step** | A part of a task. Steps can have steps of their own. | `fetching`, `cargo build` |
-| **Watch** | A command which keeps running, and its builds. Each has a reason to start, other than the first. | `serve`, which builds a site again when a file changes |
-| **Feedback** | What a task or step is on, how far it has come, what a program it runs printed, warnings and hints. | 3 of 10 files |
-| **Outcome** | How a task or step ended: ok, failed, skipped with a reason, or cancelled. A short result can go with it. | skipped, since there is no key |
-| **Result** | What the command was run for, which goes to stdout: a list, a table or a diff. | a table of what was deployed |
+| **Watch** | A command which keeps running, and its builds. | `serve`, which builds a site again when a file changes |
+| **Feedback** | What a task or step has to say while it runs. | 3 of 10 files |
+| **Outcome** | How a task or step ended. | skipped, since there is no key |
+| **Result** | What the command was run for, which goes to stdout. | a table of what was deployed |
+| **Diagnostic** | A finding about something the user can fix. | an unknown key in a manifest |
 
-A small application only needs steps. One which isn't run in a task is a task of
-its own, so there is no group or task to set up first.
+## Getting started
+
+1. [Your first application](getting-started.md): a few lines which go all the
+   way from setup to exit code.
+2. [Groups, tasks and steps](tasks.md): what an application is made of, and the
+   ways each part can end.
+3. [Feedback](feedback.md): progress, warnings, hints, and what programs print.
+
+## Building applications
+
+4. [Many tasks at once](parallel.md): on threads or async, with Ctrl-C, and with
+   a scheduler of your own.
+5. [Errors](errors.md): what is shown of them, and hints for your own types.
+6. [Logs](logs.md): what you and your dependencies log with `tracing` and `log`.
+7. [Results](results.md): the lists, tables and diffs a command is run for.
+8. [Diagnostics](diagnostics.md): findings about something the user can fix.
+9. [Questions](questions.md): asking the user, and leaving the terminal to
+   another program.
+10. [Long-running commands](watching.md): servers, and builds which are made again
+    when something changes.
+11. [Testing](testing.md): checking what your application describes.
+
+## Running applications
+
+12. [Settings](settings.md): the flags and variables every application has.
+13. [Reading the output](look.md): what each symbol, column and colour means.

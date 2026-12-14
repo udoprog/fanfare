@@ -1,0 +1,124 @@
+# Logs
+
+`App` takes in what is logged through [`tracing`] and [`log`], by your application
+and by its dependencies. It is shown together with everything else, as a part of
+the task it happened in. There is nothing to set up:
+
+```rust
+use std::io;
+
+fn pull(layers: usize) -> io::Result<()> {
+    fanfare::step("pulling", || {
+        tracing::info!(count = layers, "using cached layers");
+        Ok(())
+    })
+}
+```
+
+This is the output of the `logs` example, where `registry` and `pool` are
+dependencies:
+
+```text
+    info using the settings in `ship.toml`
+    info using cached layers  count=12
+!   warn registry::client: the registry answered slowly  took=4.1s
+✓   3.0s pulling
+!   warn pool: connection refused, trying again
+!   warn pool: connection refused, trying again · 2 times
+    info healthy  status=200
+✓   2.4s checking health
+```
+
+* Fields follow the message.
+* What a dependency logs has its target in front.
+* A warning which is repeated right away is counted rather than shown again.
+
+Logging an error doesn't make anything fail. Return one for that.
+
+## Log or describe?
+
+Logs are for somebody who looks into a problem. What everybody should see is better
+[described](feedback.md), as it then has a place in the output: use a step rather
+than `info!("uploading")`, and `fanfare::warning` for what the user should do
+something about.
+
+## What is shown
+
+Your application is heard from `info`, and everything else from `warn`. The person
+running it can change that:
+
+| | Your application | Dependencies |
+|---|---|---|
+| `--quiet` | `warn` | `warn` |
+| | `info` | `warn` |
+| `--debug` | `debug` | `warn` |
+| `--trace` | `trace` | `warn` |
+
+`--debug` and `--trace` also show the target of every event and the spans it
+happened in:
+
+```text
+   debug logs: found settings  path=/srv/shop/ship.toml
+    info logs: using the settings in `ship.toml`
+    info logs: pull{image=web}: using cached layers  count=12
+```
+
+Your application is the crate with the name which was given to `App`. If it is made
+up of several, or its crate is called something else, name those too:
+
+```rust
+use fanfare::App;
+
+fn app() -> App {
+    App::new("ship").crates(["ship-image", "ship-config"])
+}
+```
+
+## RUST_LOG
+
+`RUST_LOG` is the way to hear more from a dependency. It holds directives, separated
+by commas:
+
+| Directive | Shows |
+|---|---|
+| `debug` | everything from `debug` |
+| `hyper=off` | nothing from `hyper` |
+| `registry::client=trace` | everything from that module |
+| `registry` | the same, for all of `registry` |
+
+```sh
+RUST_LOG=info,registry=trace ship deploy
+```
+
+A directive wins over the flags for what it is about, and one without a target is
+about everything, your application included. Filters by span or by pattern, which
+`EnvFilter` has, are not supported. One which makes no sense is ignored with a
+warning.
+
+## A subscriber of your own
+
+If a `tracing` subscriber or a logger was installed before the `App` is run, it
+stays. The flags and `RUST_LOG` then have no say in what is logged. Add [`LogLayer`]
+to your subscriber to still have events shown with the rest, along with a filter,
+as the layer has none:
+
+```rust
+use fanfare::LogLayer;
+use tracing::Level;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::prelude::*;
+
+fn install() {
+    let filter = Targets::new()
+        .with_default(Level::WARN)
+        .with_target("ship", Level::INFO);
+
+    tracing_subscriber::registry()
+        .with(LogLayer::new().with_filter(filter))
+        .init();
+}
+```
+
+[`log`]: https://docs.rs/log
+[`tracing`]: https://docs.rs/tracing
+[`LogLayer`]: https://docs.rs/fanfare/latest/fanfare/struct.LogLayer.html

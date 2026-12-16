@@ -146,9 +146,231 @@ impl Data {
     }
 }
 
+/// What a part of a [`Text`] means, which is what its colour is picked by.
+///
+/// Without colour it looks like any other text.
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::{Meaning, Text};
+///
+/// fn changed(path: &str, is_new: bool) -> Text {
+///     let meaning = if is_new { Meaning::Added } else { Meaning::Removed };
+///     Text::new().path(path).plain(" ").mark(meaning, if is_new { "new" } else { "gone" })
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Meaning {
+    /// Stands out from what is around it.
+    Emphasis,
+    /// Was added, or is new.
+    Added,
+    /// Was removed, or is gone.
+    Removed,
+    /// The path of a file or directory.
+    Path,
+    /// Less important than what is around it.
+    Muted,
+}
+
+impl Meaning {
+    fn role(self) -> Role {
+        match self {
+            Meaning::Emphasis => Role::Strong,
+            Meaning::Added => Role::Added,
+            Meaning::Removed => Role::Removed,
+            Meaning::Path => Role::Path,
+            Meaning::Muted => Role::Dim,
+        }
+    }
+}
+
+/// A line of a result, where parts of it can have a [`Meaning`]: an item of a
+/// [`List`] or a cell of a [`Table`].
+///
+/// Parts without a meaning are plain, as is a string which is turned into one.
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::{List, Scope, Text};
+///
+/// fn show(scope: &Scope) {
+///     let mut list = List::default();
+///     list.push(Text::new().path("services/api.toml").plain(": ").added("replicas = 3"));
+///     list.push("services/web.toml: unchanged");
+///     scope.print(list);
+/// }
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Text {
+    text: String,
+    /// The parts of `text` which have a meaning, in order.
+    marks: Vec<(Meaning, Range<usize>)>,
+}
+
+impl Text {
+    /// Text without anything in it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let text = fanfare::Text::new().plain("api ").emphasis("118");
+    /// ```
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add text which means nothing in particular.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let text = fanfare::Text::new().plain("up to date");
+    /// ```
+    pub fn plain(self, text: impl AsRef<str>) -> Self {
+        self.with(None, text.as_ref())
+    }
+
+    /// Add text which means `meaning`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Meaning, Text};
+    ///
+    /// let text = Text::new().mark(Meaning::Added, "+3").plain(" lines");
+    /// ```
+    pub fn mark(self, meaning: Meaning, text: impl AsRef<str>) -> Self {
+        self.with(Some(meaning), text.as_ref())
+    }
+
+    /// Add text which stands out, see [`Meaning::Emphasis`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let text = fanfare::Text::new().plain("version ").emphasis("1.8.3");
+    /// ```
+    pub fn emphasis(self, text: impl AsRef<str>) -> Self {
+        self.mark(Meaning::Emphasis, text)
+    }
+
+    /// Add text which was added, see [`Meaning::Added`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let text = fanfare::Text::new().plain("serde ").added("1.0.228");
+    /// ```
+    pub fn added(self, text: impl AsRef<str>) -> Self {
+        self.mark(Meaning::Added, text)
+    }
+
+    /// Add text which was removed, see [`Meaning::Removed`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let text = fanfare::Text::new().plain("serde ").removed("1.0.219");
+    /// ```
+    pub fn removed(self, text: impl AsRef<str>) -> Self {
+        self.mark(Meaning::Removed, text)
+    }
+
+    /// Add the path of a file or directory, see [`Meaning::Path`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let text = fanfare::Text::new().path("Cargo.toml").plain(": no license");
+    /// ```
+    pub fn path(self, text: impl AsRef<str>) -> Self {
+        self.mark(Meaning::Path, text)
+    }
+
+    /// Add text which is less important, see [`Meaning::Muted`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let text = fanfare::Text::new().plain("api ").muted("(cached)");
+    /// ```
+    pub fn muted(self, text: impl AsRef<str>) -> Self {
+        self.mark(Meaning::Muted, text)
+    }
+
+    fn with(mut self, meaning: Option<Meaning>, text: &str) -> Self {
+        let start = self.text.len();
+        self.text.push_str(text);
+
+        if let Some(meaning) = meaning
+            && !text.is_empty()
+        {
+            self.marks.push((meaning, start..self.text.len()));
+        }
+
+        self
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// The parts which mean `meaning`, in order.
+    pub(crate) fn marked(&self, meaning: Meaning) -> impl Iterator<Item = &str> {
+        let marks = self.marks.iter().filter(move |(m, _)| *m == meaning);
+        marks.filter_map(|(_, range)| self.text.get(range.clone()))
+    }
+
+    fn line(&self) -> Line {
+        let mut out = Line::default();
+        let mut at = 0;
+
+        for (meaning, range) in &self.marks {
+            out.push(
+                Role::Plain,
+                self.text.get(at..range.start).unwrap_or_default(),
+            );
+            out.push(
+                meaning.role(),
+                self.text.get(range.clone()).unwrap_or_default(),
+            );
+            at = range.end;
+        }
+
+        out.push(Role::Plain, self.text.get(at..).unwrap_or_default());
+        out
+    }
+}
+
+impl From<String> for Text {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            marks: Vec::new(),
+        }
+    }
+}
+
+impl From<&str> for Text {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_owned())
+    }
+}
+
+impl From<&String> for Text {
+    fn from(text: &String) -> Self {
+        Self::from(text.clone())
+    }
+}
+
 /// A list which is what the command was run for, such as the files it found.
 ///
-/// Each item is a line on stdout, with nothing in front of it.
+/// Each item is a line on stdout, with nothing in front of it. Parts of an item
+/// can have a [`Meaning`], see [`List::push`].
 ///
 /// # Examples
 ///
@@ -162,7 +384,7 @@ impl Data {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use = "a list is only shown once it is printed"]
 pub struct List {
-    items: Vec<String>,
+    items: Vec<Text>,
 }
 
 impl List {
@@ -177,17 +399,33 @@ impl List {
     /// let list = List::new(versions.map(|(name, version)| format!("{name} {version}")));
     /// ```
     pub fn new(items: impl IntoIterator<Item: Into<String>>) -> Self {
+        let items = items.into_iter().map(|item| Text::from(item.into()));
+
         Self {
-            items: items.into_iter().map(Into::into).collect(),
+            items: items.collect(),
         }
     }
 
-    pub(crate) fn items(&self) -> &[String] {
+    /// Add an item, which can be a [`Text`] with parts that have a meaning.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{List, Text};
+    ///
+    /// let mut list = List::new(["api"]);
+    /// list.push(Text::new().plain("web ").muted("(frozen)"));
+    /// ```
+    pub fn push(&mut self, item: impl Into<Text>) {
+        self.items.push(item.into());
+    }
+
+    pub(crate) fn items(&self) -> &[Text] {
         &self.items
     }
 
     fn layout(&self) -> Vec<Line> {
-        self.items.iter().map(|i| line(Role::Plain, i)).collect()
+        self.items.iter().map(Text::line).collect()
     }
 }
 
@@ -295,7 +533,7 @@ impl Table {
         let mut rows = vec![headings.collect::<Vec<_>>()];
 
         for row in &self.rows {
-            rows.push(row.iter().map(|c| line(Role::Plain, c.text())).collect());
+            rows.push(row.iter().map(Cell::line).collect());
         }
 
         let count = rows.iter().map(Vec::len).max().unwrap_or(0);
@@ -374,21 +612,27 @@ fn fit(widths: &mut [usize], columns: &[Column], max: usize) {
 
 /// What is in a row of a [`Table`], for one of its columns.
 ///
-/// Text and integers are turned into one.
+/// Text and integers are turned into one, as is a [`Text`] with parts that have a
+/// meaning.
 ///
 /// # Examples
 ///
 /// ```
-/// use fanfare::Cell;
+/// use fanfare::{Cell, Text};
 ///
-/// let row = [Cell::from("api"), Cell::from(118), Cell::bytes(31_000_000)];
+/// let row = [
+///     Cell::from("api"),
+///     Cell::from(118),
+///     Cell::bytes(31_000_000),
+///     Cell::from(Text::new().added("new")),
+/// ];
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cell(Value);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Value {
-    Text(String),
+    Text(Text),
     Bytes(u64),
 }
 
@@ -407,22 +651,36 @@ impl Cell {
     /// What it holds, without a unit.
     pub(crate) fn value(&self) -> String {
         match &self.0 {
-            Value::Text(text) => text.clone(),
+            Value::Text(text) => text.as_str().to_owned(),
             Value::Bytes(bytes) => bytes.to_string(),
         }
     }
 
-    fn text(&self) -> String {
+    /// What it holds, if that is text.
+    pub(crate) fn text(&self) -> Option<&Text> {
         match &self.0 {
-            Value::Text(text) => text.clone(),
-            Value::Bytes(bytes) => format_bytes(*bytes),
+            Value::Text(text) => Some(text),
+            Value::Bytes(..) => None,
         }
+    }
+
+    fn line(&self) -> Line {
+        match &self.0 {
+            Value::Text(text) => text.line(),
+            Value::Bytes(bytes) => line(Role::Plain, format_bytes(*bytes)),
+        }
+    }
+}
+
+impl From<Text> for Cell {
+    fn from(text: Text) -> Self {
+        Self(Value::Text(text))
     }
 }
 
 impl From<String> for Cell {
     fn from(text: String) -> Self {
-        Self(Value::Text(text))
+        Self::from(Text::from(text))
     }
 }
 
@@ -867,6 +1125,56 @@ mod tests {
         let expected = "services/api.toml\nservices/web.toml\n";
         assert_eq!(render(&list, None, None), expected);
         assert_eq!(render(&list, Some(5), Some(Accent::Cyan)), expected);
+    }
+
+    #[test]
+    fn meanings_are_coloured() {
+        let text = Text::new()
+            .path("api.toml")
+            .plain(": ")
+            .removed("2")
+            .plain(" → ")
+            .added("3")
+            .muted(" (scaled)")
+            .emphasis("!");
+
+        let mut list = List::default();
+        list.push(text.clone());
+        let list = Printed::List(list);
+
+        let plain = "api.toml: 2 → 3 (scaled)!\n";
+        assert_eq!(render(&list, None, None), plain);
+        assert_eq!(render(&list, Some(5), None), plain);
+
+        let coloured = "\x1b[35mapi.toml\x1b[0m: \x1b[31m2\x1b[0m → \x1b[32m3\x1b[0m\
+            \x1b[90m (scaled)\x1b[0m\x1b[1m!\x1b[0m\n";
+
+        assert_eq!(render(&list, None, Some(Accent::Cyan)), coloured);
+
+        let mut table = Table::new().column("change").column("note");
+        table.row([Cell::from(text), Cell::from("frozen")]);
+        let table = Printed::Table(table);
+
+        assert_eq!(
+            render(&table, None, None),
+            "CHANGE                     NOTE\napi.toml: 2 → 3 (scaled)!  frozen\n"
+        );
+
+        // What is cut off keeps the meaning of what is left.
+        assert_eq!(
+            render(&table, Some(16), Some(Accent::Cyan)),
+            "\x1b[1mCHANGE\x1b[0m    \x1b[1mNOTE\x1b[0m\n\
+            \x1b[35mapi.tom\x1b[0m\x1b[90m…\x1b[0m  frozen\n"
+        );
+    }
+
+    #[test]
+    fn meanings_are_found_in_order() {
+        let text = Text::new().path("a").plain("b").added("").path("c");
+        assert_eq!(text.as_str(), "abc");
+        assert_eq!(text.marked(Meaning::Path).collect::<Vec<_>>(), ["a", "c"]);
+        assert_eq!(text.marked(Meaning::Added).count(), 0);
+        assert_eq!(Text::from("a"), Text::new().plain("a"));
     }
 
     #[test]

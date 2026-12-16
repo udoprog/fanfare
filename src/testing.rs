@@ -116,7 +116,7 @@ use crate::log::LogLayer;
 use crate::model::record::{self, Record};
 use crate::model::state::Kind;
 use crate::model::{self, Change, Failure, Feedback, Ids, LogEvent, NodeId, Progress, Sink};
-use crate::output::{Cell, Data, Diff, List, Printed, Table};
+use crate::output::{Cell, Data, Diff, List, Meaning, Printed, Table, Text};
 use crate::parallel::Interrupt;
 use crate::prompt::Asking;
 use crate::report::Errors;
@@ -2366,7 +2366,29 @@ impl<'a> DescribedList<'a> {
     /// assert_eq!(described.list().items(), ["api", "web"]);
     /// ```
     pub fn items(&self) -> Vec<&'a str> {
-        self.list.items().iter().map(String::as_str).collect()
+        self.list.items().iter().map(Text::as_str).collect()
+    }
+
+    /// The parts of its items which mean `meaning`, in order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{List, Meaning, Text, testing};
+    ///
+    /// let (_, described) = testing::record(|scope| {
+    ///     let mut list = List::default();
+    ///     list.push(Text::new().path("api.toml").plain(": ").added("replicas = 3"));
+    ///     scope.print(list);
+    /// });
+    ///
+    /// let list = described.list();
+    /// assert_eq!(list.items(), ["api.toml: replicas = 3"]);
+    /// assert_eq!(list.marked(Meaning::Path), ["api.toml"]);
+    /// ```
+    pub fn marked(&self, meaning: Meaning) -> Vec<&'a str> {
+        let items = self.list.items().iter();
+        items.flat_map(|item| item.marked(meaning)).collect()
     }
 
     fn write(&self, f: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {
@@ -2480,6 +2502,27 @@ impl<'a> DescribedTable<'a> {
         let rows = self.table.rows().iter();
         rows.map(|row| row.iter().map(Cell::value).collect())
             .collect()
+    }
+
+    /// The parts of its cells which mean `meaning`, row by row.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Cell, Meaning, Table, Text, testing};
+    ///
+    /// let (_, described) = testing::record(|scope| {
+    ///     let mut table = Table::new().column("crate").column("version");
+    ///     table.row([Cell::from("serde"), Cell::from(Text::new().added("1.0.228"))]);
+    ///     scope.print(table);
+    /// });
+    ///
+    /// assert_eq!(described.table().marked(Meaning::Added), ["1.0.228"]);
+    /// ```
+    pub fn marked(&self, meaning: Meaning) -> Vec<&'a str> {
+        let cells = self.table.rows().iter().flatten();
+        let texts = cells.filter_map(Cell::text);
+        texts.flat_map(|text| text.marked(meaning)).collect()
     }
 
     fn write(&self, f: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {

@@ -28,6 +28,8 @@ pub(crate) enum Role {
     /// A line of a diff.
     Added,
     Removed,
+    /// The path of a file or directory, in a result.
+    Path,
 }
 
 impl Role {
@@ -49,6 +51,7 @@ impl Role {
             Role::Cancelled => "\x1b[33m",
             Role::Added => "\x1b[32m",
             Role::Removed => "\x1b[31m",
+            Role::Path => "\x1b[35m",
         }
     }
 }

@@ -114,3 +114,19 @@ how its tasks ended. With many tasks, those which failed are repeated right abov
 
 A command which prints a [result](results.md), such as a table, ends with that instead
 if it went well.
+
+## Results
+
+The parts of a result which [mean something](results.md#what-parts-mean) are only set
+apart by colour:
+
+| Meaning | Colour |
+|---|---|
+| emphasis | bold |
+| added | green |
+| removed | red |
+| path | magenta |
+| muted | grey |
+
+The headings of a table are bold and in capitals. A diff in a terminal has the lines
+which were added in green and those which were removed in red.

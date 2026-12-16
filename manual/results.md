@@ -81,6 +81,46 @@ In a terminal which is too narrow the widest columns of text are cut short. Numb
 never are, since part of a number looks like another one. `Cell::bytes` picks a unit
 that fits.
 
+## What parts mean
+
+An item of a list or a cell of a table can be a `Text`, whose parts can say what they
+mean. Fanfare picks how that looks, so it looks the same in every application:
+
+```rust
+use fanfare::{Cell, List, Scope, Table, Text};
+
+fn show(scope: &Scope) {
+    let mut list = List::default();
+    list.push(Text::new().path("Cargo.toml").plain(": ").emphasis("no license"));
+    list.push("README.md: up to date");
+    scope.print(list);
+
+    let mut table = Table::new().column("crate").column("from").column("to");
+
+    table.row([
+        Cell::from("serde"),
+        Cell::from(Text::new().removed("1.0.219")),
+        Cell::from(Text::new().added("1.0.228")),
+    ]);
+
+    scope.print(table);
+}
+```
+
+| Meaning | For |
+|---|---|
+| `emphasis` | What stands out from what is around it. |
+| `added` | What was added, or is new. |
+| `removed` | What was removed, or is gone. |
+| `path` | The path of a file or directory. |
+| `muted` | What is less important than what is around it. |
+
+`Text::mark` takes a `Meaning`, for when which one it is depends on something. The
+meanings are only shown by colour, so the text has to make sense without it, which is
+how it is written when there is no colour. Text which is already coloured, such as
+with escape sequences, can't be passed on: the escape sequences would be shown as
+text.
+
 ## Diffs
 
 A diff is about one file, with the text before and after:

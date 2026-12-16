@@ -277,7 +277,7 @@ pub use self::diagnostic::{Diagnostic, Severity};
 pub use self::error::Error;
 #[cfg(feature = "tracing01")]
 pub use self::log::LogLayer;
-pub use self::output::{Cell, Data, Diff, List, Printable, Table};
+pub use self::output::{Cell, Data, Diff, List, Meaning, Printable, Table, Text};
 pub use self::parallel::{Interrupt, Outcome, Outcomes, Parallel};
 pub use self::prompt::{Confirm, Input, Interactive, Secret};
 pub use self::report::{AnyError, Errors, Report};

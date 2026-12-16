@@ -1,9 +1,10 @@
-//! What a command was run for: lists, tables and diffs, which go to stdout.
+//! What a command was run for: lists, tables, diffs and data, which go to
+//! stdout.
 //!
 //! An application says what they hold. [`Printed::layout`] decides what that
 //! looks like, which depends on whether stdout is a terminal: there a table is
 //! made to fit and a diff is made to be read. Anywhere else nothing is cut off,
-//! and a diff is a patch which `git apply` takes.
+//! and a diff is a patch which `git apply` takes. Data is never changed.
 
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -11,6 +12,7 @@ use std::ops::Range;
 use similar::{Algorithm, DiffTag};
 
 use crate::line::{Line, Role, format_bytes};
+use crate::terminal::Stdout;
 
 /// How many lines around a change are part of a diff.
 const CONTEXT: usize = 3;
@@ -30,18 +32,22 @@ pub(crate) enum Printed {
     List(List),
     Table(Table),
     Diff(Diff),
+    Data(Data),
 }
 
 impl Printed {
-    /// The lines to write to stdout, where `columns` is how wide they can be if
-    /// it is a terminal, and `None` if it isn't.
-    pub(crate) fn layout(&self, columns: Option<usize>) -> Vec<Line> {
-        match (self, columns) {
+    /// What to write to stdout, where `columns` is how wide lines can be if it
+    /// is a terminal, and `None` if it isn't.
+    pub(crate) fn layout(self, columns: Option<usize>) -> Stdout {
+        let lines = match (self, columns) {
             (Printed::List(list), _) => list.layout(),
             (Printed::Table(table), columns) => table.layout(columns),
             (Printed::Diff(diff), Some(_)) => diff.layout(),
             (Printed::Diff(diff), None) => diff.patch(),
-        }
+            (Printed::Data(data), _) => return Stdout::Bytes(data.bytes),
+        };
+
+        Stdout::Lines(lines)
     }
 }
 
@@ -56,8 +62,8 @@ pub(crate) mod sealed {
     }
 }
 
-/// What can be printed with [`Scope::print`]: a [`List`], a [`Table`] or a
-/// [`Diff`].
+/// What can be printed with [`Scope::print`]: a [`List`], a [`Table`], a
+/// [`Diff`] or [`Data`].
 ///
 /// It can't be implemented outside of fanfare.
 ///
@@ -90,7 +96,55 @@ macro_rules! printable {
     };
 }
 
-printable!(List, Table, Diff);
+printable!(List, Table, Diff, Data);
+
+/// Data which is what the command was run for, such as a file it generated for
+/// another program to read.
+///
+/// It is written to stdout byte for byte: nothing in it is replaced, cut off,
+/// padded or coloured, and no line ending is added. That is also so in a
+/// terminal, which obeys any escape sequences in it, so prefer a [`List`] for
+/// text from elsewhere which is meant to be read.
+///
+/// A Windows console only takes UTF-8. Anything else can only be piped or
+/// written to a file there.
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::{Data, Scope};
+///
+/// fn css(scope: &Scope, compiled: String) {
+///     scope.print(Data::new(compiled));
+/// }
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[must_use = "data is only written once it is printed"]
+pub struct Data {
+    bytes: Vec<u8>,
+}
+
+impl Data {
+    /// The given bytes, which can also be a string.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Data;
+    ///
+    /// let css = Data::new("a {\n\tcolor: red;\n}\n");
+    /// let magic = Data::new([0x89, b'P', b'N', b'G']);
+    /// ```
+    pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
+        Self {
+            bytes: bytes.into(),
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
 
 /// A list which is what the command was run for, such as the files it found.
 ///
@@ -768,7 +822,10 @@ mod tests {
     use crate::settings::Accent;
 
     fn render(printed: &Printed, columns: Option<usize>, accent: Option<Accent>) -> String {
-        let lines = printed.layout(columns);
+        let Stdout::Lines(lines) = printed.clone().layout(columns) else {
+            panic!("expected lines");
+        };
+
         let lines = lines.iter().map(|line| line.render(accent) + "\n");
         lines.collect()
     }

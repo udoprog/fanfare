@@ -480,8 +480,8 @@ impl Scope {
         }
     }
 
-    /// Print what the command was run for to stdout: a [`List`], a [`Table`] or a
-    /// [`Diff`].
+    /// Print what the command was run for to stdout: a [`List`], a [`Table`], a
+    /// [`Diff`] or [`Data`].
     ///
     /// # Examples
     ///
@@ -496,6 +496,7 @@ impl Scope {
     /// [`List`]: crate::List
     /// [`Table`]: crate::Table
     /// [`Diff`]: crate::Diff
+    /// [`Data`]: crate::Data
     pub fn print(&self, result: impl Printable) {
         // NB: This isn't about the task or step, so the sink doesn't ignore it.
         if !self.is_over() {

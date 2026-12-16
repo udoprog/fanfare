@@ -4,8 +4,8 @@ A result is what the command was run for: the files it found, what is deployed, 
 how something would change. It goes to stdout, and everything else to stderr, so it
 can be piped to another program or written to a file.
 
-There are three kinds: a list, a table and a diff. All of them are described first
-and then printed through a [scope](getting-started.md#handles):
+There are four kinds: a list, a table, a diff and [data](#data). All of them are
+described first and then printed through a [scope](getting-started.md#handles):
 
 ```rust
 use fanfare::{List, Scope};
@@ -120,6 +120,28 @@ diff --git a/services/web.toml b/services/web.toml
 Nothing is printed for a file which didn't change, so there is no need to check. Use
 a path which is relative to where the patch is to be applied.
 
+## Data
+
+Some of what a command is run for is read as it is, such as a stylesheet it compiled
+or a file it generated. Print it as `Data`, which takes a string or bytes:
+
+```rust
+use fanfare::{Data, Scope};
+
+fn show(scope: &Scope, css: String) {
+    scope.print(Data::new(css));
+}
+```
+
+It is written to stdout byte for byte. Tabs, line endings and escape sequences stay,
+nothing is cut short or coloured, and no newline is added, so end it with one if it
+needs one. That is so in a terminal too, which obeys what it is sent. Text from
+elsewhere which is meant to be read is safer as a list. A Windows console only takes
+UTF-8, so anything else can only be piped or written to a file there.
+
+Like the other results it is written once the run is over, in the order it was
+printed.
+
 ## For other programs
 
 When stdout isn't a terminal nothing is cut short, and there is no colour unless it
@@ -127,5 +149,5 @@ was [asked for](settings.md#colour). A list is then one item on each line, and a
 diff a patch. Both are fine to read from a script.
 
 A table is for people, no matter where it goes. If programs need what is in it, give
-your application an output for them, such as a flag for JSON. Print that as a `List`
-with a single item, so that it goes to stdout like any other result.
+your application an output for them, such as a flag for JSON. Print that as
+[data](#data), so that it goes to stdout like any other result.

@@ -57,7 +57,7 @@ What an application is made of has a few names, which are used throughout:
    a scheduler of your own.
 5. [Errors](errors.md): what is shown of them, and hints for your own types.
 6. [Logs](logs.md): what you and your dependencies log with `tracing` and `log`.
-7. [Results](results.md): the lists, tables and diffs a command is run for.
+7. [Results](results.md): the lists, tables, diffs and data a command is run for.
 8. [Diagnostics](diagnostics.md): findings about something the user can fix.
 9. [Questions](questions.md): asking the user, and leaving the terminal to
    another program.

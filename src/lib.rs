@@ -120,7 +120,8 @@
 //!   (see [`Step::skip`] and [`Scope::skip_task`]), or cancelled. [`Scope::result`]
 //!   adds what came out of it in a few words.
 //! * A **result** is what the command was run for, and goes to stdout through
-//!   [`Scope::print`]: a [`List`], a [`Table`] or a [`Diff`].
+//!   [`Scope::print`]: a [`List`], a [`Table`], a [`Diff`], or [`Data`] which is
+//!   written as it is.
 //! * A **diagnostic** is a finding about something the user can fix, such as that
 //!   of a linter. See [`Diagnostic`].
 //! * A **question** is for the user to answer: [`Scope::confirm`], [`Scope::input`] or
@@ -234,6 +235,7 @@
 //! isn't a terminal a [`List`] is one item on each line, a [`Diff`] is a patch which
 //! `git apply` takes, and nothing is cut off to make it fit. A [`Table`] is still
 //! laid out for people. There is no colour in any of it, unless that was asked for.
+//! [`Data`] is written byte for byte, so its format is up to you.
 //!
 //! [anyhow]: https://docs.rs/anyhow/latest/anyhow/struct.Error.html
 //! [clap]: https://docs.rs/clap
@@ -274,7 +276,7 @@ pub use self::diagnostic::{Diagnostic, Severity};
 pub use self::error::Error;
 #[cfg(feature = "tracing01")]
 pub use self::log::LogLayer;
-pub use self::output::{Cell, Diff, List, Printable, Table};
+pub use self::output::{Cell, Data, Diff, List, Printable, Table};
 pub use self::parallel::{Interrupt, Outcome, Outcomes, Parallel};
 pub use self::prompt::{Confirm, Input, Interactive, Secret};
 pub use self::report::{AnyError, Errors, Report};

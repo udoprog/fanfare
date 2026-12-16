@@ -122,7 +122,8 @@ Everything goes through handles, which you pass around like any other value.
   (see [`Step::skip`] and [`Scope::skip_task`]), or cancelled. [`Scope::result`]
   adds what came out of it in a few words.
 * A **result** is what the command was run for, and goes to stdout through
-  [`Scope::print`]: a [`List`], a [`Table`] or a [`Diff`].
+  [`Scope::print`]: a [`List`], a [`Table`], a [`Diff`], or [`Data`] which is
+  written as it is.
 * A **diagnostic** is a finding about something the user can fix, such as that
   of a linter. See [`Diagnostic`].
 * A **question** is for the user to answer: [`Scope::confirm`], [`Scope::input`] or
@@ -236,10 +237,12 @@ A program which reads the output of another should read its stdout. When that
 isn't a terminal a [`List`] is one item on each line, a [`Diff`] is a patch which
 `git apply` takes, and nothing is cut off to make it fit. A [`Table`] is still
 laid out for people. There is no colour in any of it, unless that was asked for.
+[`Data`] is written byte for byte, so its format is up to you.
 
 [`Accent`]: https://docs.rs/fanfare/latest/fanfare/enum.Accent.html
 [`App`]: https://docs.rs/fanfare/latest/fanfare/struct.App.html
 [`AppBuilder::start`]: https://docs.rs/fanfare/latest/fanfare/struct.AppBuilder.html#method.start
+[`Data`]: https://docs.rs/fanfare/latest/fanfare/struct.Data.html
 [`Diagnostic`]: https://docs.rs/fanfare/latest/fanfare/struct.Diagnostic.html
 [`Diff`]: https://docs.rs/fanfare/latest/fanfare/struct.Diff.html
 [`Errors`]: https://docs.rs/fanfare/latest/fanfare/struct.Errors.html

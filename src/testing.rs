@@ -116,7 +116,7 @@ use crate::log::LogLayer;
 use crate::model::record::{self, Record};
 use crate::model::state::Kind;
 use crate::model::{self, Change, Failure, Feedback, Ids, LogEvent, NodeId, Progress, Sink};
-use crate::output::{Cell, Diff, List, Printed, Table};
+use crate::output::{Cell, Data, Diff, List, Printed, Table};
 use crate::parallel::Interrupt;
 use crate::prompt::Asking;
 use crate::report::Errors;
@@ -835,7 +835,8 @@ impl Described {
         self.questions_where(|_| true)
     }
 
-    /// The lists, tables and diffs which were printed, no matter where, in order.
+    /// The lists, tables, diffs and data which were printed, no matter where, in
+    /// order.
     ///
     /// A diff of a file which didn't change is not one of them, since nothing is
     /// printed for it.
@@ -867,6 +868,7 @@ impl Described {
                 Printed::List(list) => DescribedResult::List(DescribedList { list }),
                 Printed::Table(table) => DescribedResult::Table(DescribedTable { table }),
                 Printed::Diff(diff) => DescribedResult::Diff(DescribedDiff { diff }),
+                Printed::Data(data) => DescribedResult::Data(DescribedData { data }),
             })
             .collect()
     }
@@ -961,6 +963,34 @@ impl Described {
             });
 
         self.only(found.collect(), format_args!("diff"))
+    }
+
+    /// The only [`Data`] which was printed.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless there is exactly one. Use [`Described::results`] if there
+    /// are several.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Data, testing};
+    ///
+    /// let (_, described) = testing::record(|scope| scope.print(Data::new("a {}\n")));
+    /// assert_eq!(described.data().bytes(), b"a {}\n");
+    /// ```
+    #[track_caller]
+    pub fn data(&self) -> DescribedData<'_> {
+        let found = self
+            .results()
+            .into_iter()
+            .filter_map(|result| match result {
+                DescribedResult::Data(data) => Some(data),
+                _ => None,
+            });
+
+        self.only(found.collect(), format_args!("data"))
     }
 
     fn nodes_where(&self, f: impl Fn(&NodeData) -> bool) -> Vec<DescribedNode<'_>> {
@@ -2138,6 +2168,8 @@ pub enum DescribedResult<'a> {
     Table(DescribedTable<'a>),
     /// A [`Diff`].
     Diff(DescribedDiff<'a>),
+    /// [`Data`].
+    Data(DescribedData<'a>),
 }
 
 impl DescribedResult<'_> {
@@ -2146,6 +2178,7 @@ impl DescribedResult<'_> {
             DescribedResult::List(list) => list.write(f, indent),
             DescribedResult::Table(table) => table.write(f, indent),
             DescribedResult::Diff(diff) => diff.write(f, indent),
+            DescribedResult::Data(data) => data.write(f, indent),
         }
     }
 }
@@ -2190,6 +2223,42 @@ impl<'a> DescribedList<'a> {
         }
 
         Ok(())
+    }
+}
+
+/// [`Data`] which was printed, see [`Described::data`].
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::{Data, testing};
+///
+/// let (_, described) = testing::record(|scope| scope.print(Data::new("a {}\n")));
+/// assert_eq!(described.data().bytes().len(), 5);
+/// ```
+#[derive(Clone, Copy)]
+pub struct DescribedData<'a> {
+    data: &'a Data,
+}
+
+impl<'a> DescribedData<'a> {
+    /// Its bytes, as they are written.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Data, testing};
+    ///
+    /// let (_, described) = testing::record(|scope| scope.print(Data::new("a\tb")));
+    /// assert_eq!(described.data().bytes(), b"a\tb");
+    /// ```
+    pub fn bytes(&self) -> &'a [u8] {
+        self.data.bytes()
+    }
+
+    fn write(&self, f: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {
+        let value = String::from_utf8_lossy(self.bytes());
+        text_block(f, format_args!("{indent}"), "data", &value)
     }
 }
 
@@ -2349,20 +2418,7 @@ impl<'a> DescribedDiff<'a> {
                 continue;
             };
 
-            let is_ended = value.is_empty() || value.ends_with('\n');
-            let note = if is_ended {
-                ""
-            } else {
-                " (no newline at the end)"
-            };
-            writeln!(f, "{indent}  {label}{note}:")?;
-
-            // NB: Not `str::lines`, since how a line ends can be what changed.
-            for value in value.split_terminator('\n') {
-                write!(f, "{indent}    ")?;
-                line(f, value)?;
-                f.write_char('\n')?;
-            }
+            text_block(f, format_args!("{indent}  "), label, value)?;
         }
 
         Ok(())
@@ -2412,6 +2468,31 @@ debug_as_display!(
     DescribedTable<'_>,
     DescribedDiff<'_>,
 );
+
+/// Text where how it ends matters.
+fn text_block(
+    f: &mut fmt::Formatter<'_>,
+    indent: fmt::Arguments<'_>,
+    label: &str,
+    value: &str,
+) -> fmt::Result {
+    let is_ended = value.is_empty() || value.ends_with('\n');
+    let note = if is_ended {
+        ""
+    } else {
+        " (no newline at the end)"
+    };
+    writeln!(f, "{indent}{label}{note}:")?;
+
+    // NB: Not `str::lines`, since how a line ends can be what changed.
+    for value in value.split_terminator('\n') {
+        write!(f, "{indent}  ")?;
+        line(f, value)?;
+        f.write_char('\n')?;
+    }
+
+    Ok(())
+}
 
 /// Write `value` with its label, below it if it has several lines.
 fn entry(f: &mut fmt::Formatter<'_>, indent: &str, label: &str, value: &str) -> fmt::Result {
@@ -2755,6 +2836,23 @@ results
         });
 
         assert_eq!(panic, format!("there is no table {expected}"));
+    }
+
+    #[test]
+    fn data_is_recorded_byte_for_byte() {
+        let data = |bytes: &'static [u8]| record(|scope| scope.print(Data::new(bytes))).1;
+        let described = data(b"a\t\r\nb\xff");
+
+        assert_eq!(described.data().bytes(), b"a\t\r\nb\xff");
+        assert!(matches!(
+            described.results()[..],
+            [DescribedResult::Data(_)]
+        ));
+        assert_ne!(described, data(b"a\t\r\nb\xfe"));
+        assert_eq!(
+            described.to_string(),
+            "results\n  data (no newline at the end):\n    a\t\\r\n    b\u{fffd}\n"
+        );
     }
 
     #[test]

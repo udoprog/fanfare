@@ -125,9 +125,31 @@ struct State {
     error: Option<io::Error>,
 }
 
+/// What is written to stdout.
+pub(crate) enum Stdout {
+    Lines(Vec<Line>),
+    /// Written as it is.
+    Bytes(Vec<u8>),
+}
+
+impl Stdout {
+    fn is_empty(&self) -> bool {
+        match self {
+            Stdout::Lines(lines) => lines.is_empty(),
+            Stdout::Bytes(bytes) => bytes.is_empty(),
+        }
+    }
+}
+
+impl From<Vec<Line>> for Stdout {
+    fn from(lines: Vec<Line>) -> Self {
+        Stdout::Lines(lines)
+    }
+}
+
 enum Item {
     Kept(Kept),
-    Results(Vec<Line>),
+    Results(Stdout),
     /// Ends the line the cursor was left on.
     Break,
 }
@@ -283,13 +305,15 @@ impl Terminal {
         });
     }
 
-    /// Write lines of a result to stdout, as wide as they are.
+    /// Write a result to stdout: lines as wide as they are, or bytes as they are.
     ///
     /// If that fails it is returned by [`Terminal::finish`], and no more results
     /// are written.
-    pub(crate) fn print(&self, lines: Vec<Line>) {
-        if !lines.is_empty() {
-            self.change(|state| state.items.push(Item::Results(lines)));
+    pub(crate) fn print(&self, result: impl Into<Stdout>) {
+        let result = result.into();
+
+        if !result.is_empty() {
+            self.change(|state| state.items.push(Item::Results(result)));
         }
     }
 
@@ -585,9 +609,9 @@ impl Screen {
                     buf.push_str(&kept.render(self.stderr_accent));
                     buf.push('\n');
                 }
-                Item::Results(lines) => {
+                Item::Results(printed) => {
                     self.write_stderr(&mem::take(&mut buf));
-                    result = result.and(self.write_stdout(&lines));
+                    result = result.and(self.write_stdout(printed));
                 }
                 Item::Break => buf.push('\n'),
             }
@@ -673,21 +697,26 @@ impl Screen {
         }
     }
 
-    fn write_stdout(&mut self, lines: &[Line]) -> io::Result<()> {
+    fn write_stdout(&mut self, printed: Stdout) -> io::Result<()> {
         let Some(stdout) = &mut self.stdout else {
             return Ok(());
         };
 
-        let mut text = String::new();
+        let bytes = match printed {
+            Stdout::Lines(lines) => {
+                let mut text = String::new();
 
-        for line in lines {
-            text.push_str(&line.render(self.stdout_accent));
-            text.push('\n');
-        }
+                for line in lines {
+                    text.push_str(&line.render(self.stdout_accent));
+                    text.push('\n');
+                }
 
-        let result = stdout
-            .write_all(text.as_bytes())
-            .and_then(|()| stdout.flush());
+                text.into_bytes()
+            }
+            Stdout::Bytes(bytes) => bytes,
+        };
+
+        let result = stdout.write_all(&bytes).and_then(|()| stdout.flush());
 
         match result {
             Ok(()) => Ok(()),
@@ -841,6 +870,10 @@ pub(crate) mod tests {
     pub(crate) struct Buf(Arc<Mutex<Vec<u8>>>);
 
     impl Buf {
+        pub(crate) fn bytes(&self) -> Vec<u8> {
+            self.0.lock().unwrap().clone()
+        }
+
         pub(crate) fn text(&self) -> String {
             String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
         }
@@ -1137,6 +1170,25 @@ pub(crate) mod tests {
         assert_eq!(stdout.text(), "task\nwider than the terminal\n");
         assert_eq!(stderr.shown(10), "kept\n");
         assert!(stderr.text().contains("\x1b[36mtask\x1b[0m\n"));
+    }
+
+    #[test]
+    fn bytes_go_to_stdout_as_they_are() {
+        let (stderr, stdout) = (Buf::default(), Buf::default());
+        let options = Options {
+            stdout_accent: Some(Accent::Cyan),
+            ..LIVE
+        };
+        let terminal = Terminal::new(options, size(4, 10), stderr.clone(), stdout.clone());
+
+        terminal.print(lines(["a"]));
+        terminal.print(Stdout::Bytes(b"\0\t\r\n\x1b[1mwider\xff".to_vec()));
+        terminal.print(Stdout::Bytes(Vec::new()));
+        terminal.print(Stdout::Bytes(b"b".to_vec()));
+        terminal.finish().unwrap();
+
+        assert_eq!(stdout.bytes(), b"a\n\0\t\r\n\x1b[1mwider\xffb");
+        assert_eq!(stderr.text(), "");
     }
 
     #[test]

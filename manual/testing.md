@@ -60,7 +60,7 @@ future. Everything there is to ask for is in the docs of [`testing`].
 
 ## Results
 
-Lists, tables and diffs are recorded as they were described:
+Lists, tables, diffs and data are recorded as they were described:
 
 ```rust
 use fanfare::{List, testing};

@@ -18,7 +18,7 @@ use futures_util::future::BoxFuture;
 use super::*;
 use crate::terminal::tests::Buf;
 use crate::testing::Recorder;
-use crate::{Diagnostic, Interrupt, List, Report, Scope, prompt};
+use crate::{Data, Diagnostic, Interrupt, List, Report, Scope, prompt};
 
 const COLUMNS: u16 = 60;
 
@@ -1804,6 +1804,30 @@ fn many_threads() {
 
     assert_eq!(shown.lines().count(), 8 * 50 + 8 + 1, "{shown}");
     assert!(shown.ends_with("✓   0.0s ship deploy · 8 ok\n"), "{shown}");
+}
+
+#[test]
+fn data_is_written_as_it_is_once_the_run_is_over() {
+    const BYTES: &[u8] = b"a {\n\tb\0\r\x1b[2J\xff}";
+
+    for fake in [Fake::piped(), Fake::terminal()] {
+        let stdout = fake.stdout.clone();
+        let (app, _) = App::new(app(), fake.outside());
+
+        app.print(List::new(["before"]));
+        app.print(Data::new(BYTES));
+        app.print(List::new(["after"]));
+        assert!(!stdout.bytes().windows(BYTES.len()).any(|w| w == BYTES));
+        assert_eq!(app.end(ok()), ExitCode::SUCCESS);
+
+        let written = stdout.bytes();
+        let expected = [b"before\n", BYTES, b"after\n"].concat();
+        assert!(written.ends_with(&expected), "{written:?}");
+
+        if !fake.is_terminal {
+            assert_eq!(written, expected);
+        }
+    }
 }
 
 struct Full;

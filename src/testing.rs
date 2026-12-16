@@ -1042,7 +1042,7 @@ impl fmt::Display for Described {
                 Feedback::Warning(warning) => DescribedWarning::new(warning).write(f, "  ")?,
                 Feedback::Hint(hint) => entry(f, "  ", "hint", hint)?,
                 Feedback::Result(result) => entry(f, "  ", "result", result)?,
-                Feedback::Interrupted(..) => {}
+                Feedback::ClearActivity | Feedback::ClearProgress | Feedback::Interrupted(..) => {}
             }
         }
 
@@ -1447,7 +1447,7 @@ impl<'a> DescribedNode<'a> {
         self.all.questions_where(|node| node == index)
     }
 
-    /// What it was on the last time it was said.
+    /// What it was on the last time it was said, unless that was cleared.
     ///
     /// # Examples
     ///
@@ -1468,7 +1468,7 @@ impl<'a> DescribedNode<'a> {
     }
 
     /// How many items or bytes were done and out of how many, the last time it
-    /// was said.
+    /// was said, unless that was cleared.
     ///
     /// # Examples
     ///
@@ -2527,6 +2527,23 @@ mod tests {
             panic,
             "there is no group `upgrade` in what was described:\n\nnothing\n"
         );
+    }
+
+    #[test]
+    fn what_is_cleared_is_not_recorded() {
+        let (_, described) = record(|scope| {
+            let step = scope.step("installing");
+            step.activity("tools.tar.gz");
+            step.progress(1, 2);
+            step.progress_bytes(5, None);
+            step.clear_activity();
+            step.clear_progress();
+            step.ok();
+        });
+
+        let step = described.task("installing");
+        assert_eq!(step.activity(), None);
+        assert_eq!(step.progress(), None);
     }
 
     #[test]

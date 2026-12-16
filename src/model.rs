@@ -232,6 +232,10 @@ pub(crate) enum Feedback {
     Activity(String),
     /// How far it has come. Replaces the one before it.
     Progress(Progress),
+    /// It is no longer on what was said last.
+    ClearActivity,
+    /// How far it has come no longer applies, be it items or bytes.
+    ClearProgress,
     /// What a program printed, as it was printed: it can hold anything, escape
     /// sequences and parts of lines included.
     Output(Vec<u8>),

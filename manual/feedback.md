@@ -28,6 +28,7 @@ fn pack(scope: &Scope, files: &[&str]) -> io::Result<()> {
 |---|---|---|
 | `activity` | what it is on right now | no |
 | `progress`, `progress_bytes` | how far it has come | no |
+| `clear_activity`, `clear_progress` | that either no longer applies | no |
 | `result` | what came out of it | yes |
 | `warning` | that something isn't right, though it goes on | yes |
 | `hint` | what the user can do about how it ends | yes |
@@ -46,6 +47,23 @@ What isn't kept is only seen in a terminal while it runs:
 Progress is how much is *done*, so start from zero. The total can be left out with
 `None` if it isn't known. Call it as often as you like, such as for every chunk of
 a download, since the screen is only redrawn now and then.
+
+What was said stays until it is replaced or the step is over. If a part which can't
+be counted follows one which can, such as unpacking after a download, take the
+progress back with `clear_progress`, which covers both items and bytes.
+`clear_activity` does the same for what it is on:
+
+```rust
+use fanfare::Scope;
+
+fn install(scope: &Scope, size: u64) {
+    scope.activity("tools.tar.gz");
+    scope.progress_bytes(size, size);
+
+    scope.clear_activity();
+    scope.clear_progress();
+}
+```
 
 A task which runs other tasks needs no progress. They are counted for you.
 

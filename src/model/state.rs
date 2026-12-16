@@ -325,6 +325,8 @@ impl Node {
         match feedback {
             Feedback::Activity(activity) => self.activity = Some(activity),
             Feedback::Progress(progress) => self.progress = Some(progress),
+            Feedback::ClearActivity => self.activity = None,
+            Feedback::ClearProgress => self.progress = None,
             Feedback::Output(output) => self.output.extend(output),
             Feedback::Warning(warning) => self.warnings.push(warning),
             Feedback::Hint(hint) => self.hints.push(hint),
@@ -962,6 +964,34 @@ mod tests {
         let ended = run.end_one(outer, Outcome::Ok);
         assert_eq!(ended.node.steps.ok, 1);
         assert_eq!(run.active(group), ["task"]);
+    }
+
+    #[test]
+    fn activity_and_progress_are_cleared_by_themselves() {
+        let mut run = Run::new();
+        let group = run.group("group", None);
+        let task = run.task(group, "task");
+
+        let progress = Progress {
+            unit: Unit::Items,
+            done: 1,
+            total: Some(2),
+        };
+
+        run.tell(task, Feedback::Activity(String::from("file")));
+        run.tell(task, Feedback::Progress(progress));
+        run.tell(task, Feedback::ClearActivity);
+
+        let node = run.state.node(task).unwrap();
+        assert_eq!(node.activity, None);
+        assert_eq!(node.progress, Some(progress));
+
+        run.tell(task, Feedback::Activity(String::from("other")));
+        run.tell(task, Feedback::ClearProgress);
+
+        let node = run.state.node(task).unwrap();
+        assert_eq!(node.activity.as_deref(), Some("other"));
+        assert_eq!(node.progress, None);
     }
 
     #[test]

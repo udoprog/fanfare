@@ -1248,6 +1248,8 @@ impl Renderer {
             Feedback::Output(..)
             | Feedback::Activity(..)
             | Feedback::Progress(..)
+            | Feedback::ClearActivity
+            | Feedback::ClearProgress
             | Feedback::Result(..)
             | Feedback::Interrupted(..) => {}
         }

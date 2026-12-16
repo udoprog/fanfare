@@ -275,6 +275,26 @@ impl Scope {
         self.tell(Feedback::Activity(text(activity)));
     }
 
+    /// Take back what was said with [`Scope::activity`], once it is no longer on
+    /// that.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Scope;
+    ///
+    /// fn format(scope: &Scope) {
+    ///     for name in ["Cargo.toml", "README.md"] {
+    ///         scope.activity(name);
+    ///     }
+    ///
+    ///     scope.clear_activity();
+    /// }
+    /// ```
+    pub fn clear_activity(&self) {
+        self.tell(Feedback::ClearActivity);
+    }
+
     /// Say how many items are done, and out of how many if that is known.
     ///
     /// See [`Scope::progress_bytes`] for an amount of data.
@@ -323,6 +343,26 @@ impl Scope {
             done,
             total: total.into(),
         }));
+    }
+
+    /// Take back how far this has come, be it items or bytes, once a part which
+    /// can't be counted follows.
+    ///
+    /// The tasks of a group are still counted.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Scope;
+    ///
+    /// fn install(scope: &Scope, total: u64) {
+    ///     scope.progress_bytes(total, total);
+    ///     scope.clear_progress();
+    ///     scope.activity("unpacking");
+    /// }
+    /// ```
+    pub fn clear_progress(&self) {
+        self.tell(Feedback::ClearProgress);
     }
 
     /// Say what came out of this in a few words, such as `3 files changed`.

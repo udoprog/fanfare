@@ -296,6 +296,49 @@ fn one_task_with_steps_next_to_each_other() {
     );
 }
 
+#[test]
+fn what_is_cleared_leaves_the_live_line() {
+    let mut run = Run::live();
+    let group = run.group("deploy", 1);
+    let web = run.task(group, "web");
+    let installing = run.step(web, "installing");
+    run.bytes(installing, 500, 1000);
+    run.activity(installing, "tools.tar.gz");
+
+    run.tell(installing, Feedback::ClearProgress);
+
+    run.assert_drawn(
+        ROOM,
+        "
+▸   0.0s installing · tools.tar.gz
+⠋   0.0s ship deploy web
+",
+    );
+
+    run.items(installing, 1, 2);
+    run.tell(installing, Feedback::ClearActivity);
+
+    run.assert_drawn(
+        ROOM,
+        "
+▸   0.0s installing 1/2
+⠋   0.0s ship deploy web
+",
+    );
+}
+
+#[test]
+fn clearing_prints_nothing_when_plain() {
+    let mut run = Run::plain();
+    let group = run.group("deploy", 1);
+    let web = run.task(group, "web");
+    run.activity(web, "tools.tar.gz");
+    run.items(web, 1, 2);
+    run.tell(web, Feedback::ClearActivity);
+    run.tell(web, Feedback::ClearProgress);
+    run.assert_kept("");
+}
+
 /// The whole first scene, which is the same live except for the reminder.
 fn deploy_web(mut run: Run) -> Run {
     let group = run.group("deploy", 1);

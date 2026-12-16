@@ -114,8 +114,8 @@
 //!   [`Watch`].
 //! * **Feedback** is about the task or step of the scope it is given to:
 //!   [`activity`][Scope::activity], [`progress`][Scope::progress],
-//!   [`output`][Scope::output], [`warning`][Scope::warning], [`hint`][Scope::hint] and
-//!   more.
+//!   [`output`][Scope::output], [`note`][Scope::note], [`warning`][Scope::warning],
+//!   [`hint`][Scope::hint] and more.
 //! * An **outcome** is how a step or task ended: ok, failed, skipped with a reason
 //!   (see [`Step::skip`] and [`Scope::skip_task`]), or cancelled. [`Scope::result`]
 //!   adds what came out of it in a few words.

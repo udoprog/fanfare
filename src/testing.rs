@@ -531,6 +531,7 @@ struct NodeData {
     progress: Option<Progress>,
     output: Vec<u8>,
     warnings: Vec<model::Warning>,
+    notes: Vec<String>,
     hints: Vec<String>,
     result: Option<String>,
 }
@@ -610,6 +611,7 @@ impl Described {
                         progress: node.progress,
                         output: node.output,
                         warnings: node.warnings,
+                        notes: node.notes,
                         hints: node.hints,
                         result: node.result,
                     }
@@ -770,6 +772,28 @@ impl Described {
         });
 
         nodes.chain(outside).map(DescribedWarning::new).collect()
+    }
+
+    /// Every note given with [`Scope::note`], no matter where, in the same order
+    /// as [`Described::warnings`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|scope| scope.note("logging into moore"));
+    /// assert_eq!(described.notes(), ["logging into moore"]);
+    /// ```
+    pub fn notes(&self) -> Vec<&str> {
+        let nodes = self.nodes.iter().flat_map(|n| &n.notes);
+
+        let outside = self.outside.iter().filter_map(|feedback| match feedback {
+            Feedback::Note(note) => Some(note),
+            _ => None,
+        });
+
+        nodes.chain(outside).map(String::as_str).collect()
     }
 
     /// Every hint, no matter where, in the same order as
@@ -1070,6 +1094,7 @@ impl fmt::Display for Described {
                     entry(f, "  ", "output", &String::from_utf8_lossy(output))?;
                 }
                 Feedback::Warning(warning) => DescribedWarning::new(warning).write(f, "  ")?,
+                Feedback::Note(note) => entry(f, "  ", "note", note)?,
                 Feedback::Hint(hint) => entry(f, "  ", "hint", hint)?,
                 Feedback::Result(result) => entry(f, "  ", "result", result)?,
                 Feedback::ClearActivity | Feedback::ClearProgress | Feedback::Interrupted(..) => {}
@@ -1409,6 +1434,28 @@ impl<'a> DescribedNode<'a> {
     pub fn warnings(&self) -> Vec<DescribedWarning<'a>> {
         let warnings = self.data.warnings.iter();
         warnings.map(DescribedWarning::new).collect()
+    }
+
+    /// The notes given in it, in order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.step("deploying").run(|scope| {
+    ///         scope.note("logging into moore");
+    ///         io::Result::Ok(())
+    ///     })
+    /// });
+    ///
+    /// assert_eq!(described.task("deploying").notes(), ["logging into moore"]);
+    /// ```
+    pub fn notes(&self) -> Vec<&'a str> {
+        self.data.notes.iter().map(String::as_str).collect()
     }
 
     /// The hints given in it, followed by those about the error it failed with.
@@ -1792,6 +1839,10 @@ impl<'a> DescribedNode<'a> {
 
         if let Some(result) = self.result() {
             entry(f, indent, "result", result)?;
+        }
+
+        for note in self.notes() {
+            entry(f, indent, "note", note)?;
         }
 
         for warning in self.warnings() {
@@ -2962,6 +3013,39 @@ results
         assert_eq!(described.warnings(), ["old\nindex", "no license file"]);
         assert_eq!(described.hints(), ["try again"]);
         assert!(described.task("repos/b").warnings().is_empty());
+    }
+
+    #[test]
+    fn notes_are_from_everywhere() {
+        let (_, described) = record(|scope| {
+            scope.note("outside");
+
+            let step = scope.step("deploying");
+            step.note("logging into moore");
+            step.note("linked\nbinary");
+            step.ok();
+        });
+
+        assert_eq!(
+            described.notes(),
+            ["logging into moore", "linked\nbinary", "outside"]
+        );
+
+        let task = described.task("deploying");
+        assert_eq!(task.notes(), ["logging into moore", "linked\nbinary"]);
+
+        let expected = "\
+group deploying (of 1)
+  task deploying: ok
+    note: logging into moore
+    note:
+      linked
+      binary
+outside of any task
+  note: outside
+";
+
+        assert_eq!(described.to_string(), expected);
     }
 
     #[test]

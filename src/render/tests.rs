@@ -1341,6 +1341,56 @@ Hint: run `ship pin api`
     );
 }
 
+/// Notes outside of any task, in a step of one of many and with several lines.
+fn take_notes(mut run: Run) -> Run {
+    run.note(None, "using the settings in `ship.toml`");
+    let group = run.group("deploy", 2);
+    let api = run.task(group, "api");
+    let step = run.step(api, "linking");
+    run.note(step, "logging into moore");
+    run.note(step, "target/api -> /usr/bin/api\n  (replaced)\n\n");
+    run.ok(step, "");
+    run.ok(api, "");
+    run
+}
+
+#[test]
+fn notes_stay() {
+    for mut run in [take_notes(Run::live()), take_notes(Run::plain())] {
+        run.assert_kept(
+            "
+    note using the settings in `ship.toml`
+    note api logging into moore
+    note api target/api -> /usr/bin/api
+               (replaced)
+✓   0.0s api deploy 1/2
+",
+        );
+    }
+}
+
+#[test]
+fn notes_are_left_out_when_quiet() {
+    take_notes(Run::new(false, Verbosity::Quiet)).assert_kept("");
+}
+
+#[test]
+fn a_note_ends_a_row_of_warnings() {
+    let mut run = Run::plain();
+    run.warn(None, "slow");
+    run.warn(None, "slow");
+    run.note(None, "trying again");
+    run.warn(None, "slow");
+    run.assert_kept(
+        "
+!   warn slow
+!   warn slow · 2 times
+    note trying again
+!   warn slow
+",
+    );
+}
+
 #[test]
 fn hints_of_a_warning_are_below_it() {
     let mut run = Run::live();
@@ -1692,6 +1742,10 @@ impl Run {
     fn remind(&mut self) {
         let lines = self.renderer.remind(self.now);
         self.keep(lines);
+    }
+
+    fn note(&mut self, node: impl Into<Option<NodeId>>, note: &str) {
+        self.tell(node, Feedback::Note(note.to_owned()));
     }
 
     fn warn(&mut self, node: impl Into<Option<NodeId>>, warning: &str) {

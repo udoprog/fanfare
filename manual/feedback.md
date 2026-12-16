@@ -30,6 +30,7 @@ fn pack(scope: &Scope, files: &[&str]) -> io::Result<()> {
 | `progress`, `progress_bytes` | how far it has come | no |
 | `clear_activity`, `clear_progress` | that either no longer applies | no |
 | `result` | what came out of it | yes |
+| `note` | what is worth knowing, though nothing is wrong | yes |
 | `warning` | that something isn't right, though it goes on | yes |
 | `hint` | what the user can do about how it ends | yes |
 | `output` | what a program printed | if it fails |
@@ -77,6 +78,38 @@ progress:
 ```text
 ✓   0.6s building › packing · 48.2 MB
 ```
+
+## Notes
+
+Some things are worth seeing even when everything goes well, such as where it logged
+in, each file which was linked, or the command which would fix what was found. Say
+those with a note, as many as there are:
+
+```rust
+use fanfare::Scope;
+
+fn link(scope: &Scope, host: &str, files: &[&str]) {
+    scope.note(format_args!("logging into {host}"));
+
+    for file in files {
+        scope.note(format_args!("target/{file} -> /usr/bin/{file}"));
+    }
+}
+```
+
+A note is shown right away with the word `note`, and stays, also in [plain
+output](settings.md#live-and-plain). It is left out with `-q`. One which runs over
+several lines keeps them.
+
+A note is for what nothing else fits:
+
+* What came out of the task or step, in a few words, is its
+  [result](#a-short-result). There is only one of those.
+* If something isn't right, it is a [warning](#warnings-and-hints).
+* What a program printed is [output](#what-programs-print), which is only shown if
+  the step fails.
+* What is mostly of interest when looking into a problem, or what a dependency has
+  to say, is a [log](logs.md).
 
 ## Warnings and hints
 

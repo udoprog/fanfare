@@ -181,6 +181,7 @@ pub(crate) struct Node {
     /// Everything printed so far.
     pub(crate) output: Vec<u8>,
     pub(crate) warnings: Vec<Warning>,
+    pub(crate) notes: Vec<String>,
     pub(crate) hints: Vec<String>,
     pub(crate) result: Option<String>,
     pub(crate) steps: Tally,
@@ -226,6 +227,7 @@ impl Node {
             progress: None,
             output: Vec::new(),
             warnings: Vec::new(),
+            notes: Vec::new(),
             hints: Vec::new(),
             result: None,
             steps: Tally::default(),
@@ -337,6 +339,7 @@ impl Node {
             Feedback::ClearProgress => self.progress = None,
             Feedback::Output(output) => self.output.extend(output),
             Feedback::Warning(warning) => self.warnings.push(warning),
+            Feedback::Note(note) => self.notes.push(note),
             Feedback::Hint(hint) => self.hints.push(hint),
             Feedback::Result(result) => self.result = Some(result),
             Feedback::Interrupted(failure) => self.cancelled_by = Some(failure),
@@ -1024,6 +1027,8 @@ mod tests {
             Feedback::Output(b"line\n".to_vec()),
             Feedback::Warning(Warning::new("w1")),
             Feedback::Warning(Warning::new("w2")),
+            Feedback::Note(String::from("n1")),
+            Feedback::Note(String::from("n2")),
             Feedback::Hint(String::from("h1")),
             Feedback::Hint(String::from("h2")),
             Feedback::Result(String::from("1 file")),
@@ -1037,6 +1042,7 @@ mod tests {
         assert_eq!(node.progress, Some(progress(12)));
         assert_eq!(node.output, b"half a line\n");
         assert_eq!(node.warnings, ["w1", "w2"].map(Warning::new));
+        assert_eq!(node.notes, ["n1", "n2"]);
         assert_eq!(node.hints, ["h1", "h2"]);
         assert_eq!(node.result.as_deref(), Some("2 files"));
 

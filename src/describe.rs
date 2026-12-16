@@ -406,6 +406,25 @@ impl Scope {
         self.tell(Feedback::Output(output.as_ref().to_vec()));
     }
 
+    /// Say something worth keeping, where nothing is wrong.
+    ///
+    /// It is shown right away and stays, also in plain output, but not with `-q`.
+    /// Use [`Scope::result`] for what came out of this in a few words, and
+    /// [`Scope::warning`] if something isn't right.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Scope;
+    ///
+    /// fn deploy(scope: &Scope, host: &str) {
+    ///     scope.note(format_args!("logging into {host}"));
+    /// }
+    /// ```
+    pub fn note(&self, note: impl fmt::Display) {
+        self.tell(Feedback::Note(text(note)));
+    }
+
     /// Warn about something, where the work goes on regardless.
     ///
     /// Use [`Warning::hint`] to say what the user can do about it.
@@ -1773,6 +1792,7 @@ mod tests {
         scope.result("result");
         scope.output("output");
         scope.warning("warning").hint("hint");
+        scope.note("note");
         scope.hint("hint");
         scope.skip_task("not needed");
         scope.print(List::new(["list"]));
@@ -1826,6 +1846,7 @@ mod tests {
             assert_eq!(node.result.as_deref(), Some("result"));
             assert_eq!(node.output, b"output");
             assert_eq!(node.warnings[0].hints, ["hint"]);
+            assert_eq!(node.notes, ["note"]);
             assert_eq!(node.hints, ["hint"]);
 
             let outcomes = outcomes(&described);
@@ -1947,6 +1968,7 @@ mod tests {
             assert_eq!(node.result, None);
             assert_eq!(node.output, b"");
             assert_eq!(node.warnings, []);
+            assert!(node.notes.is_empty());
             assert!(node.hints.is_empty());
         }
     }

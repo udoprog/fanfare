@@ -19,7 +19,7 @@ code](getting-started.md#the-exit-code).
 From left to right:
 
 1. A symbol for how it went. A line without one adds to the line above it, or is a
-   log which nothing is wrong with.
+   note or a log, which nothing is wrong with.
 2. How long it took, or a word for what kind of line it is.
 3. The task it is about, if there are several.
 4. What it is about. `building › compiling` is the step `compiling` in the step
@@ -28,9 +28,10 @@ From left to right:
 Two things have no columns. What a program printed is shown exactly as it printed it,
 and a hint starts with `Hint:`, right below what it is about.
 
-An error, a cause or a warning whose text runs over several lines, such as one which
-shows the source it is about, has its first line where it would be. The lines after
-it follow right below, indented as far as the message and otherwise as they are.
+An error, a cause, a warning or a note on a task or step whose text runs over several
+lines, such as one which shows the source it is about, has its first line where it
+would be. The lines after it follow right below, indented as far as the message and
+otherwise as they are.
 
 ## Symbols
 
@@ -59,7 +60,7 @@ Nothing is said by colour alone. Without it the symbols and words are the same.
 | `warn` | A warning, or one which was found or logged. |
 | `cause` | Why the line above it happened. |
 | `at` | Where a finding is: the file, line and column. |
-| `note` | More about a finding. |
+| `note` | More about a task, step or finding. |
 | `info`, `debug`, `trace` | A [log](logs.md). |
 | `ask` | A [question](questions.md). |
 

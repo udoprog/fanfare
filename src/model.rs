@@ -241,6 +241,9 @@ pub(crate) enum Feedback {
     /// sequences and parts of lines included.
     Output(Vec<u8>),
     Warning(Warning),
+    /// Something worth keeping, which is neither a warning nor what came out of
+    /// it.
+    Note(String),
     /// What the user can do about how it ends.
     Hint(String),
     /// What came out of it, such as `3 files changed`. Replaces the one before

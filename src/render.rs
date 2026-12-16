@@ -67,6 +67,7 @@ const QUESTION: Styled<'_> = (Role::Active, "?");
 
 const ERROR_WORD: Styled<'_> = (Role::Error, "error");
 const WARNING_WORD: Styled<'_> = (Role::Warning, "warn");
+const NOTE_WORD: Styled<'_> = (Role::Dim, "note");
 const STOPPING: &str = "stopping, ^C again to stop now";
 const NO_TIME: Styled<'_> = (Role::Plain, "");
 
@@ -364,6 +365,20 @@ impl Renderer {
                     let name = self.task_column(node);
                     let path = self.nested_path(Some(node));
                     warning_lines(&warning, name, path, &mut out);
+                }
+
+                return out;
+            }
+            Change::Feedback {
+                node: Some(id),
+                feedback: Feedback::Note(note),
+            } => {
+                if self.options.verbosity != Verbosity::Quiet
+                    && let Some(node) = self.state.node(id)
+                {
+                    let name = self.task_column(node);
+                    let path = self.nested_path(Some(node));
+                    note_lines(&note, name, path, &mut out);
                 }
 
                 return out;
@@ -1329,12 +1344,16 @@ impl Renderer {
     fn outside(&mut self, feedback: Feedback, out: &mut Vec<Kept>) {
         match feedback {
             Feedback::Warning(warning) => warning_lines(&warning, None, Line::default(), out),
+            Feedback::Note(note) if self.options.verbosity != Verbosity::Quiet => {
+                note_lines(&note, None, Line::default(), out);
+            }
             Feedback::Hint(hint) => out.push(hint_line(&hint).into()),
             // NB: It is not known whether what printed this fails.
             Feedback::Output(output) if self.options.verbosity >= Verbosity::Verbose => {
                 output_lines(&output, out);
             }
             Feedback::Output(..)
+            | Feedback::Note(..)
             | Feedback::Activity(..)
             | Feedback::Progress(..)
             | Feedback::ClearActivity
@@ -1626,6 +1645,14 @@ fn warning_lines(warning: &Warning, task: Option<(&str, usize)>, path: Line, out
     out.push(line.into());
     further(&warning.message, task, out);
     out.extend(warning.hints.iter().map(|h| hint_line(h).into()));
+}
+
+fn note_lines(note: &str, task: Option<(&str, usize)>, path: Line, out: &mut Vec<Kept>) {
+    let mut line = columns(NOTHING, NOTE_WORD, task);
+    line.append(path);
+    line.push(Role::Plain, first_line(note));
+    out.push(line.into());
+    further(note, task, out);
 }
 
 fn diagnostic_lines(

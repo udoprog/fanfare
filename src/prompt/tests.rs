@@ -244,3 +244,110 @@ fn a_recorder_answers_what_is_asked_in_it() {
     let error = outside.confirm("go on?", INSTEAD).ask().unwrap_err();
     assert!(error.is_interrupted());
 }
+
+#[test]
+fn whether_a_recorder_can_ask() {
+    assert!(!Recorder::new().can_ask());
+    assert!(Recorder::new().attended().can_ask());
+
+    let recorder = Recorder::new().answer("go on?", "y");
+    assert!(recorder.can_ask());
+
+    let step = recorder.step("publishing");
+    let inside = Scope::clone(&step);
+    assert!(inside.can_ask());
+    step.ok();
+    assert!(!inside.can_ask());
+
+    let outside = Scope::clone(&recorder);
+    drop(recorder.end());
+    assert!(!outside.can_ask());
+}
+
+#[test]
+fn nobody_answering_is_told_apart_from_the_end_of_the_input() {
+    let error = Recorder::new()
+        .confirm("go on?", INSTEAD)
+        .ask()
+        .unwrap_err();
+    assert_eq!(error.to_string(), "cannot ask without a terminal");
+    assert!(error.is_unanswered());
+
+    let recorder = Recorder::new().answer("go on?", "y");
+    assert!(recorder.confirm("go on?", INSTEAD).ask().unwrap());
+    let error = recorder.confirm("go on?", INSTEAD).ask().unwrap_err();
+    assert_eq!(error.to_string(), "there was no answer");
+    assert!(error.is_unanswered());
+}
+
+#[test]
+fn asking_with_a_fallback() {
+    for recorder in [Recorder::new(), Recorder::new().attended()] {
+        let step = recorder.step("publishing");
+        assert!(step.confirm("go on?", INSTEAD).ask_or(true).unwrap());
+
+        let version = step.input("which version?", "pass `--version`");
+        assert_eq!(version.ask_or("1.8.3").unwrap(), "1.8.3");
+        step.ok();
+
+        let described = recorder.end();
+        let task = described.task("publishing");
+        assert_eq!(task.hints(), [INSTEAD, "pass `--version`"]);
+    }
+
+    let recorder = Recorder::new()
+        .answer("go on?", "n")
+        .answer("which version?", "2.0.0");
+
+    assert!(!recorder.confirm("go on?", INSTEAD).ask_or(true).unwrap());
+    let version = recorder.input("which version?", INSTEAD);
+    assert_eq!(version.ask_or("1.8.3").unwrap(), "2.0.0");
+    assert!(recorder.end().hints().is_empty());
+}
+
+#[test]
+fn asking_with_a_fallback_still_fails_where_it_has_to() {
+    let recorder = Recorder::new();
+    let step = recorder.step("publishing");
+    let late = step.confirm("go on?", INSTEAD);
+    step.ok();
+    let error = late.ask_or(true).unwrap_err();
+    assert_eq!(error.to_string(), "cannot ask in something which is over");
+
+    let outside = Scope::clone(&recorder);
+    recorder.interrupt().set();
+    let error = outside
+        .input("which version?", INSTEAD)
+        .ask_or("1.8.3")
+        .unwrap_err();
+    assert!(error.is_interrupted());
+}
+
+#[test]
+fn asking_with_a_fallback_in_a_future() {
+    let ((), described) = record(|scope| {
+        let mut asking = pin!(scope.confirm("go on?", INSTEAD).ask_or_async(true));
+
+        let Poll::Ready(answer) = asking
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("it waits for an answer");
+        };
+
+        assert!(answer.unwrap());
+
+        let mut asking = pin!(scope.input("which version?", INSTEAD).ask_or_async("1.8.3"));
+
+        let Poll::Ready(answer) = asking
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("it waits for an answer");
+        };
+
+        assert_eq!(answer.unwrap(), "1.8.3");
+    });
+
+    assert_eq!(described.hints(), [INSTEAD, INSTEAD]);
+}

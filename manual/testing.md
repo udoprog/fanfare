@@ -91,6 +91,10 @@ let recorder = Recorder::new();
 assert!(may_clean(&recorder).is_err());
 ```
 
+A recorder which is given an answer has someone there, so `can_ask` is true and a
+question it has no answer for fails as it does once the input ends. `attended` says
+someone is there without giving any answer.
+
 ## Errors
 
 Hints which come from `Errors` are only there if the recorder is given it. Use the

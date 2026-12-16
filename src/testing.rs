@@ -54,7 +54,8 @@
 //! # Questions
 //!
 //! Nobody is there to answer a question, so it fails as it does without a
-//! terminal. [`Recorder::answer`] answers it instead. What was asked is in
+//! terminal. [`Recorder::answer`] answers it instead, and
+//! [`Recorder::attended`] has someone there who gives no answer. What was asked is in
 //! [`Described::questions`], and a program the terminal is left to with
 //! [`Scope::interactive`] is run.
 //!
@@ -106,6 +107,7 @@ use std::collections::HashMap;
 use std::fmt::{self, Write};
 use std::mem;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -265,7 +267,9 @@ impl Recorder {
     ///
     /// This answers it once. If it is asked more often, or again since the answer
     /// made no sense, the answers are used in the order they were added. Once
-    /// there is none left it fails as it does without a terminal.
+    /// there is none left it fails as it does once the input ends.
+    ///
+    /// This also makes it [attended](Recorder::attended).
     ///
     /// # Examples
     ///
@@ -291,6 +295,30 @@ impl Recorder {
     /// ```
     pub fn answer(self, question: impl fmt::Display, answer: impl fmt::Display) -> Self {
         lock(&self.state.answers).push((text(question), text(answer)));
+        self.attended()
+    }
+
+    /// Have someone be there to answer, so that [`Scope::can_ask`] is `true`.
+    ///
+    /// A question which isn't [answered](Recorder::answer) then fails as it does
+    /// once the input ends, and not as it does without a terminal.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::Recorder;
+    ///
+    /// let recorder = Recorder::new();
+    /// assert!(!recorder.can_ask());
+    ///
+    /// let recorder = recorder.attended();
+    /// assert!(recorder.can_ask());
+    ///
+    /// let error = recorder.confirm("go on?", "pass `--yes`").ask().unwrap_err();
+    /// assert_eq!(error.to_string(), "there was no answer");
+    /// ```
+    pub fn attended(self) -> Self {
+        self.state.attended.store(true, Ordering::Relaxed);
         self
     }
 
@@ -385,6 +413,8 @@ struct State {
     interrupt: Interrupt,
     /// What is typed for each question, in order.
     answers: Mutex<Vec<(String, String)>>,
+    /// Whether someone is there to answer.
+    attended: AtomicBool,
     /// What was asked, and the task or step which did.
     questions: Mutex<Vec<(Option<NodeId>, String)>>,
 }
@@ -396,6 +426,7 @@ impl Default for State {
             ids: Ids::default(),
             interrupt: Interrupt::new(),
             answers: Mutex::default(),
+            attended: AtomicBool::new(false),
             questions: Mutex::default(),
         }
     }
@@ -466,7 +497,15 @@ impl Sink for Recording {
             }
         }
 
+        if self.can_ask() {
+            return Err(question.input_ended());
+        }
+
         Err(question.without_terminal())
+    }
+
+    fn can_ask(&self) -> bool {
+        self.state.attended.load(Ordering::Relaxed)
     }
 }
 

@@ -51,6 +51,10 @@ const INTERVAL: Duration = Duration::from_millis(50);
 /// question then fails at once, with a hint which says what to do instead. That
 /// is asked for along with the question, and usually names a flag.
 ///
+/// A question which can do without an answer is asked with [`Confirm::ask_or`],
+/// which goes on with a default instead. [`Scope::can_ask`] says up front
+/// whether anyone would be asked.
+///
 /// # Ctrl-C
 ///
 /// Ctrl-C ends the question with an error. It is to be passed on, and the [`App`]
@@ -60,7 +64,8 @@ const INTERVAL: Duration = Duration::from_millis(50);
 /// # Tests
 ///
 /// A test answers with [`Recorder::answer`]. Anything else it is asked fails as
-/// it does without a terminal.
+/// it does without a terminal, or once the input ends if it is
+/// [attended](crate::testing::Recorder::attended).
 ///
 /// # Examples
 ///
@@ -160,6 +165,64 @@ impl Confirm {
     pub async fn ask_async(self) -> Result<bool, Error> {
         Ok(self.0.ask_async().await? == YES)
     }
+
+    /// Ask, or go on with `fallback` where nobody answers.
+    ///
+    /// That is without a terminal, and once the input ends. What to do instead
+    /// is then given as a hint, so that the user still learns how to choose.
+    ///
+    /// In a future use [`Confirm::ask_or_async`].
+    ///
+    /// # Errors
+    ///
+    /// Fails after Ctrl-C, and once the task or step this belongs to is over.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::Recorder;
+    /// use fanfare::{Error, Scope};
+    ///
+    /// fn add_to_menu(scope: &Scope) -> Result<bool, Error> {
+    ///     let question = scope.confirm("add ship to the menu?", "pass `--menu` to add it");
+    ///     question.ask_or(false)
+    /// }
+    ///
+    /// let recorder = Recorder::new();
+    /// assert!(!add_to_menu(&recorder)?);
+    /// assert_eq!(recorder.end().hints(), ["pass `--menu` to add it"]);
+    /// # Ok::<_, Error>(())
+    /// ```
+    pub fn ask_or(self, fallback: bool) -> Result<bool, Error> {
+        let answer = self.0.ask();
+        Ok(self.0.or(answer)?.map_or(fallback, |answer| answer == YES))
+    }
+
+    /// Ask, or go on with `fallback` where nobody answers, and let others go on
+    /// until there is an answer.
+    ///
+    /// This is [`Confirm::ask_or`] for a future. Any async runtime will do.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Confirm::ask_or`] does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Error, Scope};
+    ///
+    /// async fn add_to_menu(scope: Scope) -> Result<bool, Error> {
+    ///     scope
+    ///         .confirm("add ship to the menu?", "pass `--menu` to add it")
+    ///         .ask_or_async(false)
+    ///         .await
+    /// }
+    /// ```
+    pub async fn ask_or_async(self, fallback: bool) -> Result<bool, Error> {
+        let answer = self.0.clone().ask_async().await;
+        Ok(self.0.or(answer)?.map_or(fallback, |answer| answer == YES))
+    }
 }
 
 /// A question which is answered by typing something, such as a name, see
@@ -254,6 +317,62 @@ impl Input {
     pub async fn ask_async(self) -> Result<String, Error> {
         self.0.ask_async().await
     }
+
+    /// Ask, or go on with `fallback` where nobody answers.
+    ///
+    /// That is without a terminal, and once the input ends. What to do instead
+    /// is then given as a hint, as with [`Confirm::ask_or`].
+    ///
+    /// In a future use [`Input::ask_or_async`].
+    ///
+    /// # Errors
+    ///
+    /// Fails after Ctrl-C, and once the task or step this belongs to is over.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::Recorder;
+    /// use fanfare::{Error, Scope};
+    ///
+    /// fn package(scope: &Scope, guess: &str) -> Result<String, Error> {
+    ///     scope.input("which package?", "pass `--package`").ask_or(guess)
+    /// }
+    ///
+    /// let recorder = Recorder::new();
+    /// assert_eq!(package(&recorder, "ship")?, "ship");
+    /// # Ok::<_, Error>(())
+    /// ```
+    pub fn ask_or(self, fallback: impl fmt::Display) -> Result<String, Error> {
+        let answer = self.0.ask();
+        Ok(self.0.or(answer)?.unwrap_or_else(|| text(fallback)))
+    }
+
+    /// Ask, or go on with `fallback` where nobody answers, and let others go on
+    /// until there is an answer.
+    ///
+    /// This is [`Input::ask_or`] for a future. Any async runtime will do.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Input::ask_or`] does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Error, Scope};
+    ///
+    /// async fn package(scope: Scope) -> Result<String, Error> {
+    ///     scope
+    ///         .input("which package?", "pass `--package`")
+    ///         .ask_or_async("ship")
+    ///         .await
+    /// }
+    /// ```
+    pub async fn ask_or_async(self, fallback: impl fmt::Display) -> Result<String, Error> {
+        let answer = self.0.clone().ask_async().await;
+        Ok(self.0.or(answer)?.unwrap_or_else(|| text(fallback)))
+    }
 }
 
 /// A question which is answered with something nobody should see, such as a
@@ -336,6 +455,43 @@ impl Secret {
 
 /// Questions, and programs which need the terminal.
 impl Scope {
+    /// Whether a question asked here would be put to someone.
+    ///
+    /// That is where stdin and stderr are a terminal, and not once the task or
+    /// step this is has ended. In a [`Host`](crate::host::Host) it is where it has a
+    /// keyboard, and there only futures can ask. A
+    /// [`Recorder`](crate::testing::Recorder) can once it is given an answer or
+    /// [attended](crate::testing::Recorder::attended).
+    ///
+    /// Use it to pick another way up front, such as listing what could be chosen
+    /// in an error. To go on with a default where nobody answers, use
+    /// [`Confirm::ask_or`] or [`Input::ask_or`] instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::Recorder;
+    /// use fanfare::{Error, Scope};
+    ///
+    /// fn entrypoint(scope: &Scope, candidates: &[&str]) -> Result<String, String> {
+    ///     if !scope.can_ask() {
+    ///         return Err(format!("pass `--entry`, one of: {}", candidates.join(", ")));
+    ///     }
+    ///
+    ///     let question = scope.input("which program?", "pass `--entry`");
+    ///     question.ask().map_err(|error| error.to_string())
+    /// }
+    ///
+    /// let error = entrypoint(&Recorder::new(), &["ship", "shipd"]).unwrap_err();
+    /// assert_eq!(error, "pass `--entry`, one of: ship, shipd");
+    ///
+    /// let recorder = Recorder::new().answer("which program?", "shipd");
+    /// assert_eq!(entrypoint(&recorder, &["ship", "shipd"]).as_deref(), Ok("shipd"));
+    /// ```
+    pub fn can_ask(&self) -> bool {
+        !self.is_over() && self.sink().can_ask()
+    }
+
     /// Make a question which is answered with yes or no, where `instead` says what
     /// to do where nobody can answer.
     ///
@@ -647,6 +803,31 @@ impl Question {
     /// The error for where nobody can answer.
     pub(crate) fn without_terminal(&self) -> Error {
         self.error(Message::NoTerminal)
+    }
+
+    /// The error for where the input ended before there was an answer.
+    pub(crate) fn input_ended(&self) -> Error {
+        self.error(Message::NoAnswer)
+    }
+
+    /// The answer, or `None` where nobody gave one, which is then hinted at.
+    fn or(&self, answer: Result<String, Error>) -> Result<Option<String>, Error> {
+        match answer {
+            Ok(answer) => Ok(Some(answer)),
+            Err(error) if error.is_unanswered() => {
+                // NB: Where nobody could answer, Ctrl-C doesn't end a question.
+                if self.scope.is_stopped() {
+                    return Err(Error::from(Message::Interrupted));
+                }
+
+                if !self.instead.is_empty() {
+                    self.scope.hint(&self.instead);
+                }
+
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn error(&self, message: Message) -> Error {
@@ -980,7 +1161,7 @@ impl<'a> Dialogue<'a> {
                 self.suspended.give_up();
                 return None;
             }
-            Ok(Typed::End) => return Some(Err(self.question.error(Message::NoAnswer))),
+            Ok(Typed::End) => return Some(Err(self.question.input_ended())),
             Ok(Typed::Over) => return Some(Err(Error::from(Message::Interrupted))),
             Err(error) => return Some(Err(error).context(Message::ReadingAnswer)),
         };

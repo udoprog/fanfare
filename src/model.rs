@@ -148,6 +148,11 @@ pub(crate) trait Sink: Send + Sync {
         None
     }
 
+    /// Whether a question would be put to someone.
+    fn can_ask(&self) -> bool {
+        false
+    }
+
     /// Whether [`Sink::ask`] can take a while.
     fn waits_for_answers(&self) -> bool {
         false

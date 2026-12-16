@@ -73,6 +73,41 @@ It is stdin and stderr which have to be a terminal. Questions are still asked wh
 the output is [plain](settings.md#live-and-plain) because of `--plain`, or when stdout
 goes to a file.
 
+## Going on without an answer
+
+Some questions can do without an answer. `ask_or` asks where someone can answer, and
+otherwise goes on with what it is given. That is without a terminal, and once the
+input ends. What to do instead is then shown as a hint, so the user still learns how
+to choose:
+
+```rust
+use fanfare::{Error, Scope};
+
+fn add_to_menu(scope: &Scope) -> Result<bool, Error> {
+    let question = scope.confirm("add ship to the menu?", "pass `--menu` to add it");
+    question.ask_or(false)
+}
+```
+
+`input` has it too, with the text to go on with. Ctrl-C still ends the question with
+an error, as does asking in a task or step which is over. A `secret` has no fallback.
+
+Where a command would do something else entirely when nobody can be asked, such as
+listing what could be chosen in its error, `can_ask` says so up front:
+
+```rust
+use anyhow::{Result, bail};
+use fanfare::Scope;
+
+fn entrypoint(scope: &Scope, candidates: &[&str]) -> Result<String> {
+    if !scope.can_ask() {
+        bail!("pass `--entry`, one of: {}", candidates.join(", "));
+    }
+
+    Ok(scope.input("which program?", "pass `--entry`").ask()?)
+}
+```
+
 ## Ctrl-C
 
 At Ctrl-C a question ends with an error. Pass it on, as with any other. It also fails

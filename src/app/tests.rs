@@ -2090,3 +2090,42 @@ fn a_recorder_is_neither_live_nor_coloured() {
     assert!(!recorder.is_colored(Stream::Stdout));
     assert!(!recorder.is_colored(Stream::Stderr));
 }
+
+#[test]
+fn whether_a_question_can_be_asked() {
+    let (fake, user) = Fake::attended();
+    user.act([Act::End]);
+
+    let code = fake.run(app(), |scope, _| {
+        assert!(scope.can_ask());
+
+        // Nobody answers once the input ends, so it goes on without.
+        let step = scope.step("removing old images");
+        let inside = Scope::clone(&step);
+        let yes = step.run(|scope| {
+            scope
+                .confirm(IMAGES, "pass `--yes` to agree to it")
+                .ask_or(false)
+        })?;
+
+        assert!(!yes);
+        assert!(!inside.can_ask());
+        Ok::<_, Error>(())
+    });
+
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(
+        fake.stderr
+            .text()
+            .contains("Hint: pass `--yes` to agree to it")
+    );
+
+    let fake = Fake::piped();
+
+    let code = fake.run(app(), |scope, _| {
+        assert!(!scope.can_ask());
+        ok()
+    });
+
+    assert_eq!(code, ExitCode::SUCCESS);
+}

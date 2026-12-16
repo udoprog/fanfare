@@ -53,6 +53,11 @@ impl Error {
         matches!(self.message, Message::Interrupted)
     }
 
+    /// Whether a question failed since nobody answered it.
+    pub(crate) fn is_unanswered(&self) -> bool {
+        matches!(self.message, Message::NoTerminal | Message::NoAnswer)
+    }
+
     /// What the user can do about it, other than what its causes say.
     pub(crate) fn hint(&self) -> Option<&str> {
         match &self.message {

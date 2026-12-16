@@ -339,6 +339,11 @@ impl Sink for Presenter {
         }))
     }
 
+    fn can_ask(&self) -> bool {
+        let has_keyboard = self.host.as_deref().is_some_and(|host| host.has_keyboard());
+        self.desk.has_terminal() || has_keyboard
+    }
+
     fn waits_for_answers(&self) -> bool {
         self.desk.has_terminal()
     }

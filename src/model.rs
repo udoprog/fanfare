@@ -200,6 +200,12 @@ pub(crate) enum Change {
         /// Where it can be reached, which is added to what was told before.
         address: Option<String>,
     },
+    /// What a watch looks for changes in, which is added to what was told
+    /// before. It does not say that the watch is up, [`Change::Up`] does.
+    Watching { id: NodeId, paths: Vec<String> },
+    /// What a watch passes on, such as a proxy, which is added to what was told
+    /// before. It does not say that the watch is up, [`Change::Up`] does.
+    Forwarding { id: NodeId, route: Route },
     /// The innermost task or build which `node` is, or is a step of, turned out to
     /// not be needed. It goes on, and is skipped if it ends with [`Outcome::Ok`].
     /// Replaces the reason given before.
@@ -235,6 +241,12 @@ pub(crate) enum Change {
     /// What the command was run for, or a part of it. It is not about a task or
     /// step, even if one was running.
     Printed(Printed),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Route {
+    pub(crate) from: String,
+    pub(crate) to: String,
 }
 
 /// What is known of a task or step while it runs.

@@ -1713,6 +1713,17 @@ impl Run {
         self.apply(Change::Up { id, address });
     }
 
+    fn watching(&mut self, id: NodeId, paths: &[&str]) {
+        let paths = paths.iter().map(|p| (*p).to_owned()).collect();
+        self.apply(Change::Watching { id, paths });
+    }
+
+    fn forwarding(&mut self, id: NodeId, from: &str, to: &str) {
+        let (from, to) = (from.to_owned(), to.to_owned());
+        let route = Route { from, to };
+        self.apply(Change::Forwarding { id, route });
+    }
+
     fn build(&mut self, watch: NodeId, trigger: Option<&str>) -> NodeId {
         let id = self.ids.node();
 
@@ -1951,6 +1962,182 @@ fn what_is_up_comes_between_the_same_warnings() {
 !   warn slow
 ",
     );
+}
+
+const API: (&str, &str) = ("/api", "http://localhost:3000/api");
+
+#[test]
+fn what_is_watched_and_forwarded_is_below_what_is_up() {
+    let (mut run, serve) = built_once();
+    run.watching(serve, &["docs"]);
+    run.up(serve, ADDRESS);
+    run.forwarding(serve, API.0, API.1);
+    run.watching(serve, &["quill.toml", "docs"]);
+    run.up(serve, None);
+    run.assert_kept("");
+    run.remind();
+
+    run.assert_kept(
+        "
+●        quill serve · http://127.0.0.1:8080 · waiting for changes
+         forwarding /api to http://localhost:3000/api
+         watching docs, quill.toml
+",
+    );
+
+    // What was said already is not new.
+    run.forwarding(serve, API.0, API.1);
+    run.watching(serve, &["docs"]);
+    run.remind();
+    run.kept.clear();
+
+    // What is added later has the line which it is below in front of it, and is
+    // the only thing said again.
+    run.forwarding(serve, "/ws", "http://localhost:3000/ws");
+    run.remind();
+
+    run.assert_kept(
+        "
+●        quill serve · http://127.0.0.1:8080 · waiting for changes
+         forwarding /ws to http://localhost:3000/ws
+",
+    );
+
+    // It is not repeated with what is up.
+    let build = run.build(serve, Some("a.md changed"));
+    run.fail(build, &failure(&["no"], &[]));
+
+    run.assert_kept(
+        "
+✗   0.0s build · no · a.md changed
+●        quill serve · http://127.0.0.1:8080 · serving the last good build
+",
+    );
+}
+
+#[test]
+fn what_is_watched_before_something_else_is_said() {
+    let (mut run, serve) = built_once();
+    run.up(serve, None);
+    run.watching(serve, &["docs"]);
+    run.warn(serve, "slow");
+
+    run.assert_kept(
+        "
+●        quill serve · waiting for changes
+         watching docs
+!   warn slow
+",
+    );
+
+    // What arrives during a build comes after it.
+    let build = run.build(serve, Some("a.md changed"));
+    run.watching(serve, &["quill.toml"]);
+    run.assert_kept("");
+    run.ok(build, "");
+
+    run.assert_kept(
+        "
+✓   0.0s build · a.md changed
+●        quill serve · waiting for changes
+         watching quill.toml
+",
+    );
+}
+
+#[test]
+fn what_is_watched_does_not_say_that_it_is_up() {
+    for live in [false, true] {
+        let mut run = Run::quill(live, Verbosity::Normal);
+        let (_, serve) = run.watch("serve");
+        run.watching(serve, &["docs"]);
+        run.forwarding(serve, API.0, API.1);
+        run.remind();
+        run.assert_kept("");
+
+        if live {
+            run.assert_drawn(ROOM, "⠋   0.0s quill serve\n");
+        }
+    }
+}
+
+#[test]
+fn many_paths_are_cut_short() {
+    let paths = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+
+    let (mut run, serve) = built_once();
+    run.watching(serve, &paths);
+    run.up(serve, None);
+    run.remind();
+
+    run.assert_kept(
+        "
+●        quill serve · waiting for changes
+         watching a, b, c, d, e, f, g, h and 2 more
+",
+    );
+}
+
+#[test]
+fn what_is_watched_and_forwarded_is_drawn_live() {
+    let mut run = Run::quill(true, Verbosity::Quiet);
+    let (_, serve) = run.watch("serve");
+    run.up(serve, ADDRESS);
+    run.up(serve, None);
+    run.forwarding(serve, API.0, API.1);
+    run.watching(serve, &["docs/pages", "docs/themes", "quill.toml"]);
+    run.assert_kept("");
+
+    run.assert_drawn(
+        ROOM,
+        "
+●   0.0s quill serve · http://127.0.0.1:8080 · waiting for changes
+         forwarding /api to http://localhost:3000/api
+         watching docs/pages, docs/themes, quill.toml
+",
+    );
+
+    let size = |columns, rows| Size { columns, rows };
+
+    // A route has fewer words before it is cut short.
+    run.assert_drawn(
+        size(45, 23),
+        "
+●   0.0s http://127.0.0.1:8080 · waiting
+         /api to http://localhost:3000/api
+         watching docs/pages and 2 more
+",
+    );
+
+    run.assert_drawn(
+        size(40, 23),
+        "
+●   0.0s http://127.0.0.1:8080 · waiting
+         /api to http://localhost:3000/…
+         watching docs/pages and 2 more
+",
+    );
+
+    // The line of the watch is kept when there are few rows.
+    run.assert_drawn(
+        size(40, 2),
+        "
+●   0.0s http://127.0.0.1:8080 · waiting
+         /api to http://localhost:3000/…
+",
+    );
+    run.assert_drawn(size(40, 1), "●   0.0s http://127.0.0.1:8080 · waiting\n");
+}
+
+#[test]
+fn what_is_watched_is_as_quiet_as_what_is_up() {
+    let mut run = Run::quill(false, Verbosity::Quiet);
+    let (_, serve) = run.watch("serve");
+    run.up(serve, ADDRESS);
+    run.watching(serve, &["docs"]);
+    run.forwarding(serve, API.0, API.1);
+    run.remind();
+    run.assert_kept("");
 }
 
 #[test]

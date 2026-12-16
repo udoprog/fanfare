@@ -52,6 +52,8 @@ This is the `serve` example as plain output:
 ```text
 ✓   1.4s build · 48 pages
 ●        quill serve · http://127.0.0.1:8080 · waiting for changes
+         forwarding /search to http://127.0.0.1:7700
+         watching docs, quill.toml
 ✓   0.2s build · 1 page · docs/install.md changed
 ✗   0.3s build › rendering · cannot render `docs/tasks.md`
    cause there is no theme named `slate`
@@ -76,6 +78,31 @@ once it looks for changes. A command which builds but doesn't serve only calls
 `waiting`, and one which serves what it built once only calls `serving`. The last
 line of that one has the address, and nothing about waiting. A `rebuild` says that
 it waits for changes too.
+
+## What it watches and forwards
+
+```rust
+use fanfare::Watch;
+
+fn up(watch: &Watch) {
+    watch.serving("http://127.0.0.1:8080");
+    watch.forwarding("/api", "http://localhost:3000/api");
+    watch.watching(["docs", "quill.toml"]);
+    watch.waiting();
+}
+```
+
+Call `forwarding` once for each route which is passed on to somewhere else, such as by
+a proxy, and `watching` with the files and directories it looks for changes in. What
+is added by a later call comes on top of what was said before.
+
+These go below the line which says that it is up, the routes first and then the paths.
+In a terminal they stay there, and in plain output each is written once. No more than
+8 paths are named, and the rest are counted, as in `and 4 more`. Fewer are named if
+the terminal is narrow.
+
+Neither says that it is up, so call `serving` or `waiting` as well. `--quiet` leaves
+them out wherever it leaves out the line they are below.
 
 ## The end
 

@@ -3,7 +3,7 @@
 use std::iter;
 use std::time::Duration;
 
-use super::{Change, Failure, Feedback, GroupId, NodeId, Outcome, Progress, Warning};
+use super::{Change, Failure, Feedback, GroupId, NodeId, Outcome, Progress, Route, Warning};
 use crate::diagnostic::Severity;
 
 /// How many tasks of a group, or steps of a task or step, there have been.
@@ -123,6 +123,10 @@ pub(crate) enum Kind {
 pub(crate) struct Watch {
     /// Where it can be reached, each address once.
     pub(crate) addresses: Vec<String>,
+    /// What it looks for changes in, each path once.
+    pub(crate) paths: Vec<String>,
+    /// What it passes on, each route once.
+    pub(crate) routes: Vec<Route>,
     /// Whether it said that it waits for changes.
     pub(crate) waiting: bool,
     /// Whether a build was started because of something.
@@ -501,6 +505,20 @@ impl State {
                         Some(address) => push_once(&mut watch.addresses, &address),
                         None => watch.waiting = true,
                     }
+                }
+            }
+            Change::Watching { id, paths } => {
+                if let Some(Kind::Watch(watch)) = self.node_mut(id).map(|n| &mut n.kind) {
+                    for path in paths {
+                        push_once(&mut watch.paths, &path);
+                    }
+                }
+            }
+            Change::Forwarding { id, route } => {
+                if let Some(Kind::Watch(watch)) = self.node_mut(id).map(|n| &mut n.kind)
+                    && !watch.routes.contains(&route)
+                {
+                    watch.routes.push(route);
                 }
             }
             Change::TaskSkipped { node, reason } => {

@@ -33,8 +33,8 @@ use crate::model::state::{
     Ended, EndedNode, Failed, Found, Group, Kind, Node, State, Tally, Watch, find_told, messages,
 };
 use crate::model::{
-    Change, Failure, Feedback, Field, GroupId, Level, LogEvent, NodeId, Outcome, Progress, Unit,
-    Warning,
+    Change, Failure, Feedback, Field, GroupId, Level, LogEvent, NodeId, Outcome, Progress, Route,
+    Unit, Warning,
 };
 use crate::settings::Verbosity;
 use crate::terminal::{Kept, OutputLines, Size};
@@ -44,6 +44,8 @@ const WORD_WIDTH: usize = 6;
 const BAR_WIDTH: usize = 20;
 /// How many lines are drawn at most for what is running.
 const MAX_RUNNING: usize = 8;
+/// How many of the paths a watch watches are named at most.
+const MAX_PATHS: usize = 8;
 /// A step which took less than this is only worth a line if it has something to
 /// say.
 const WORTH_A_LINE: Duration = Duration::from_millis(100);
@@ -110,7 +112,7 @@ pub(crate) struct Renderer {
     started: u64,
     stopping: bool,
     /// What plain output last said about each watch which is up.
-    up: BTreeMap<NodeId, Line>,
+    up: BTreeMap<NodeId, Said>,
     held: Option<Held>,
     repeated: Option<Repeated>,
 }
@@ -119,7 +121,26 @@ pub(crate) struct Renderer {
 /// thing said about the same watch can take its place.
 struct Held {
     node: NodeId,
-    lines: Vec<Line>,
+    line: Line,
+    /// The paths and routes which were not said before, which go below `line`.
+    paths: Vec<String>,
+    routes: Vec<Route>,
+}
+
+impl Held {
+    fn lines(self) -> impl Iterator<Item = Line> {
+        let details = detail_lines(&self.routes, &self.paths, usize::MAX);
+        iter::once(self.line).chain(details)
+    }
+}
+
+/// What plain output has said about a watch which is up.
+#[derive(Default)]
+struct Said {
+    line: Line,
+    /// How many of its paths and routes.
+    paths: usize,
+    routes: usize,
 }
 
 /// The last line which stays, if that is a warning. The same one is then not told
@@ -211,9 +232,10 @@ impl Renderer {
     /// How often it was given comes before the next line, and every now and then
     /// from [`Renderer::remind`]. It is drawn until then.
     ///
-    /// What plain output says because of a [`Change::Up`] is held back, so that
-    /// several in a row give one line. It comes before the next line, or from
-    /// [`Renderer::remind`] or [`Renderer::release`].
+    /// What plain output says because of a [`Change::Up`], a [`Change::Watching`]
+    /// or a [`Change::Forwarding`] is held back, so that several in a row give one
+    /// line, followed by the paths and routes of all of them. It comes before the
+    /// next line, or from [`Renderer::remind`] or [`Renderer::release`].
     pub(crate) fn apply(&mut self, change: Change, now: Duration) -> Vec<Kept> {
         let held = self.held.take();
         let out = self.without_repeats(change, now);
@@ -287,18 +309,25 @@ impl Renderer {
 
     /// Give what is held back, since something else is about to be written.
     pub(crate) fn release(&mut self) -> Vec<Kept> {
-        let lines = self.held.take().into_iter().flat_map(|held| held.lines);
+        let lines = self.held.take().into_iter().flat_map(Held::lines);
         lines.map(Kept::from).collect()
     }
 
     /// Put what was held back in front of `out`, which was made after it. It is
     /// held on if nothing is kept and nothing newer is said about the same watch.
     fn after_held(&mut self, held: Option<Held>, mut out: Vec<Kept>) -> Vec<Kept> {
-        match (held, &self.held) {
-            (Some(held), Some(next)) if held.node == next.node => {}
+        match (held, &mut self.held) {
+            // The newer line takes the place of the one which was held, and what
+            // goes below it is added to.
+            (Some(mut held), Some(next)) if held.node == next.node => {
+                held.paths.append(&mut next.paths);
+                held.routes.append(&mut next.routes);
+                next.paths = held.paths;
+                next.routes = held.routes;
+            }
             (Some(held), None) if out.is_empty() => self.held = Some(held),
             (Some(held), _) => {
-                out.splice(..0, held.lines.into_iter().map(Kept::from));
+                out.splice(..0, held.lines().map(Kept::from));
             }
             (None, _) => {}
         }
@@ -411,7 +440,9 @@ impl Renderer {
                 }
 
                 let up = match &change {
-                    Change::Up { id, .. } => Some(*id),
+                    Change::Up { id, .. }
+                    | Change::Watching { id, .. }
+                    | Change::Forwarding { id, .. } => Some(*id),
                     _ => None,
                 };
 
@@ -469,7 +500,9 @@ impl Renderer {
     }
 
     /// Say that something is up and what it waits for, unless that was the last
-    /// thing said about it. What is said about `hold` is held back.
+    /// thing said about it. Paths and routes are said once, below that line, which
+    /// is repeated for any which are added later. What is said about `hold` is
+    /// held back.
     fn up_lines(&mut self, hold: Option<NodeId>, out: &mut Vec<Kept>) {
         let quiet = self.options.verbosity == Verbosity::Quiet;
 
@@ -491,11 +524,17 @@ impl Renderer {
                 let title = self.title(group, Some(&node.task));
                 let line = self.watch_line(watch, None, start, title, usize::MAX);
 
-                if self.up.get(&node.id) == Some(&line) {
+                let said = self.up.entry(node.id).or_default();
+                let paths = watch.paths.get(said.paths..).unwrap_or_default();
+                let routes = watch.routes.get(said.routes..).unwrap_or_default();
+
+                if said.line == line && paths.is_empty() && routes.is_empty() {
                     continue;
                 }
 
-                self.up.insert(node.id, line.clone());
+                said.line = line.clone();
+                said.paths = watch.paths.len();
+                said.routes = watch.routes.len();
 
                 if hold == Some(node.id) {
                     // It takes its place among the lines now, so this ends a row
@@ -505,10 +544,14 @@ impl Renderer {
 
                     self.held = Some(Held {
                         node: node.id,
-                        lines: vec![line],
+                        line,
+                        paths: paths.to_vec(),
+                        routes: routes.to_vec(),
                     });
                 } else {
+                    let details = detail_lines(routes, paths, usize::MAX);
                     out.push(line.into());
+                    out.extend(details.into_iter().map(Kept::from));
                 }
             }
         }
@@ -691,13 +734,29 @@ impl Renderer {
             }
 
             let line = self.last_line(group, columns, now);
-            last.push((self.watch(group).is_some(), line));
+            last.push((self.watch(group), line));
         }
 
         // What keeps running stays in its place while others come and go.
-        last.sort_by_key(|(is_watch, _)| *is_watch);
+        last.sort_by_key(|(watch, _)| watch.is_some());
 
-        let room = rows.saturating_sub(last.len()).min(MAX_RUNNING);
+        // What goes below the line of a watch never takes the place of a line of
+        // its own.
+        let mut spare = rows.saturating_sub(last.len());
+        let mut bottom = Vec::new();
+
+        for (watch, line) in last {
+            bottom.push(line);
+
+            if let Some(watch) = watch.filter(|w| w.is_up()) {
+                let details = detail_lines(&watch.routes, &watch.paths, columns);
+                let before = bottom.len();
+                bottom.extend(details.into_iter().take(spare));
+                spare = spare.saturating_sub(bottom.len().saturating_sub(before));
+            }
+        }
+
+        let room = rows.saturating_sub(bottom.len()).min(MAX_RUNNING);
 
         let shown = if running.len() > room {
             room.saturating_sub(1)
@@ -729,7 +788,7 @@ impl Renderer {
             out.push(line);
         }
 
-        out.extend(last.into_iter().map(|(_, line)| line));
+        out.extend(bottom);
         // NB: The last line is the one to keep.
         out.split_off(out.len().saturating_sub(rows))
     }
@@ -1572,6 +1631,78 @@ fn styled((role, text): Styled<'_>) -> Line {
     let mut line = Line::default();
     line.push(role, text);
     line
+}
+
+/// What goes below the line of a watch which is up: a line for each route, and one
+/// with the paths, none of them wider than `width`.
+fn detail_lines(routes: &[Route], paths: &[String], width: usize) -> Vec<Line> {
+    let start = columns(NOTHING, NO_TIME, None);
+
+    let mut out = Vec::new();
+
+    for route in routes {
+        let build = |named: bool| {
+            let mut line = start.clone();
+
+            if named {
+                line.push(Role::Dim, "forwarding ");
+            }
+
+            line.push(Role::Plain, &route.from)
+                .push(Role::Dim, " to ")
+                .push(Role::Plain, &route.to);
+            line
+        };
+
+        let mut line = build(true);
+
+        // The word is left out before any of the route is.
+        if line.width() > width {
+            line = build(false);
+            line.truncate(width);
+        }
+
+        out.push(line);
+    }
+
+    if !paths.is_empty() {
+        out.push(watching_line(start, paths, width));
+    }
+
+    out
+}
+
+/// As many of the paths as there is room for, and how many more there are.
+fn watching_line(start: Line, paths: &[String], width: usize) -> Line {
+    let build = |count: usize| {
+        let mut line = start.clone();
+        line.push(Role::Dim, "watching ");
+
+        for (n, path) in paths.iter().take(count).enumerate() {
+            if n > 0 {
+                line.push(Role::Dim, ", ");
+            }
+
+            line.push(Role::Plain, path);
+        }
+
+        let more = paths.len().saturating_sub(count);
+
+        if more > 0 {
+            line.push(Role::Dim, format!(" and {more} more"));
+        }
+
+        line
+    };
+
+    let shown = paths.len().min(MAX_PATHS);
+    let fits = (1..=shown).rev().map(build).find(|l| l.width() <= width);
+
+    fits.unwrap_or_else(|| {
+        let mut line = build(1);
+        line.truncate(width);
+        line
+    })
 }
 
 fn has_output(node: &Node) -> bool {

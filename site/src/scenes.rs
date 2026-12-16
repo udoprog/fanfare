@@ -137,6 +137,11 @@ const SERVE_CODE: &str = r#"fn serve(watch: &Watch, port: u16) -> Result<()> {
     watch.serving(format_args!(
         "http://127.0.0.1:{port}"
     ));
+    watch.forwarding(
+        "/search",
+        "http://127.0.0.1:7700",
+    );
+    watch.watching(["docs", "quill.toml"]);
     watch.waiting();
 
     for (millis, path, pages, theme) in CHANGES {

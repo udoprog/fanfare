@@ -1738,6 +1738,58 @@ impl<'a> DescribedNode<'a> {
         }
     }
 
+    /// What a [`Watch`] looks for changes in, each path once.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|scope| {
+    ///     let watch = scope.watch("serve");
+    ///     watch.watching(["docs", "quill.toml"]);
+    ///     watch.ok();
+    /// });
+    ///
+    /// assert_eq!(described.task("serve").watched_paths(), ["docs", "quill.toml"]);
+    /// ```
+    ///
+    /// [`Watch`]: crate::Watch
+    pub fn watched_paths(&self) -> Vec<&'a str> {
+        match &self.data.kind {
+            Kind::Watch(watch) => watch.paths.iter().map(String::as_str).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// What a [`Watch`] passes on as `(from, to)`, each route once.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|scope| {
+    ///     let watch = scope.watch("serve");
+    ///     watch.forwarding("/api", "http://localhost:3000/api");
+    ///     watch.ok();
+    /// });
+    ///
+    /// let routes = described.task("serve").routes();
+    /// assert_eq!(routes, [("/api", "http://localhost:3000/api")]);
+    /// ```
+    ///
+    /// [`Watch`]: crate::Watch
+    pub fn routes(&self) -> Vec<(&'a str, &'a str)> {
+        match &self.data.kind {
+            Kind::Watch(watch) => {
+                let routes = watch.routes.iter();
+                routes.map(|r| (r.from.as_str(), r.to.as_str())).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// The builds of a [`Watch`], in the order they were started.
     ///
     /// # Examples
@@ -1813,14 +1865,24 @@ impl<'a> DescribedNode<'a> {
 
         let indent = &format!("{indent}  ");
 
-        if let Kind::Watch(watch) = &self.data.kind
-            && watch.is_up()
-        {
+        if let Kind::Watch(watch) = &self.data.kind {
             for address in &watch.addresses {
                 entry(f, indent, "serving", address)?;
             }
 
-            if watch.is_waiting() {
+            for route in &watch.routes {
+                write!(f, "{indent}forwarding: ")?;
+                line(f, &route.from)?;
+                f.write_str(" to ")?;
+                line(f, &route.to)?;
+                f.write_char('\n')?;
+            }
+
+            for path in &watch.paths {
+                entry(f, indent, "watching", path)?;
+            }
+
+            if watch.is_up() && watch.is_waiting() {
                 writeln!(f, "{indent}waiting for changes")?;
             }
         }
@@ -2808,6 +2870,14 @@ group serve (of 1)
             watch.serving("here");
             watch.waiting();
             watch.ok();
+
+            let watch = scope.watch("proxy");
+            watch.watching(["docs", "quill.toml"]);
+            watch.watching(["docs"]);
+            watch.forwarding("/api", "there");
+            watch.forwarding("/api", "there");
+            watch.forwarding("/ws", "there");
+            watch.ok();
         });
 
         let expected = "\
@@ -2819,9 +2889,20 @@ group both (of 1)
   task both: ok
     serving: here
     waiting for changes
+group proxy (of 1)
+  task proxy: ok
+    forwarding: /api to there
+    forwarding: /ws to there
+    watching: docs
+    watching: quill.toml
 ";
 
         assert_eq!(described.to_string(), expected);
+
+        let proxy = described.task("proxy");
+        assert!(!proxy.is_up());
+        assert_eq!(proxy.watched_paths(), ["docs", "quill.toml"]);
+        assert_eq!(proxy.routes(), [("/api", "there"), ("/ws", "there")]);
     }
 
     #[test]

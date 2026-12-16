@@ -4,15 +4,16 @@ use std::fmt;
 use std::ops::Deref;
 
 use crate::describe::{Group, Node, Scope, Step, text};
-use crate::model::{Change, Outcome};
+use crate::model::{Change, Outcome, Route};
 use crate::report::AnyError;
 
 /// A command which keeps running until it is told to stop, such as a server
 /// which builds a site again whenever a file changes.
 ///
 /// This only describes it: watching files, serving and waiting are up to the
-/// application. The user sees where it can be reached, what started a build and
-/// how that went, and that the last good build is still served if one fails.
+/// application. The user sees where it can be reached, what it watches and
+/// forwards, what started a build and how that went, and that the last good build
+/// is still served if one fails.
 ///
 /// What a build fails with is told by the build, so the application goes on
 /// rather than passing the error on.
@@ -120,6 +121,55 @@ impl Watch {
     /// ```
     pub fn waiting(&self) {
         self.up(|| None);
+    }
+
+    /// Say what it looks for changes in, such as files and directories.
+    ///
+    /// Each call adds to what was said before. It is shown below where the
+    /// command can be reached, and a long list is cut short. This says what is
+    /// watched and not that anything is, so call [`Watch::waiting`] as well.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Watch;
+    ///
+    /// fn watching(watch: &Watch) {
+    ///     watch.watching(["docs", "quill.toml"]);
+    ///     watch.waiting();
+    /// }
+    /// ```
+    pub fn watching(&self, paths: impl IntoIterator<Item: fmt::Display>) {
+        if let Some(id) = self.node() {
+            let paths = paths.into_iter().map(text).collect();
+            self.send(Change::Watching { id, paths });
+        }
+    }
+
+    /// Say that what arrives at `from` is passed on to `to`, such as by a proxy.
+    ///
+    /// Call this once for each route, if there are several. It is shown below
+    /// where the command can be reached, which [`Watch::serving`] says.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Watch;
+    ///
+    /// fn proxy(watch: &Watch) {
+    ///     watch.serving("http://127.0.0.1:8080");
+    ///     watch.forwarding("/api", "http://localhost:3000/api");
+    /// }
+    /// ```
+    pub fn forwarding(&self, from: impl fmt::Display, to: impl fmt::Display) {
+        if let Some(id) = self.node() {
+            let route = Route {
+                from: text(from),
+                to: text(to),
+            };
+
+            self.send(Change::Forwarding { id, route });
+        }
     }
 
     /// Start a build which nothing in particular is the reason for, such as the

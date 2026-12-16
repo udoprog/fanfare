@@ -87,6 +87,19 @@ In a terminal, what is running is below everything which is over:
 After Ctrl-C the last line says that it is stopping. Press it again to not wait for
 that.
 
+## While it waits
+
+The last line of a [command which keeps running](watching.md) has what it forwards
+and watches below it, without a symbol or a time:
+
+```text
+●        quill serve · http://127.0.0.1:8080 · waiting for changes
+         forwarding /search to http://127.0.0.1:7700
+         watching docs, quill.toml
+```
+
+A long list of paths is cut short, and ends with how many more there are.
+
 ## When it is over
 
 ```text

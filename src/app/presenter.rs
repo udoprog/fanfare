@@ -112,6 +112,7 @@ impl Presenter {
         self.desk.restore();
         let now = (self.clock)();
         let columns = self.columns();
+        let room = self.room();
 
         let printed = {
             let mut state = self.lock();
@@ -120,6 +121,7 @@ impl Presenter {
                 Vec::new()
             } else {
                 self.notice_interrupt(&mut state);
+                state.renderer.resize(room);
                 let mut kept = state.renderer.finish(now);
 
                 if let Some(report) = report {
@@ -153,6 +155,18 @@ impl Presenter {
         }
     }
 
+    /// The room there is for what is drawn, of which there is none unless live.
+    fn room(&self) -> Size {
+        if self.settings.live {
+            self.terminal.room()
+        } else {
+            Size {
+                columns: 0,
+                rows: 0,
+            }
+        }
+    }
+
     /// How wide results can be if stdout is a terminal, and `None` if it isn't.
     fn columns(&self) -> Option<usize> {
         self.stdout_size.as_ref().map(|size| {
@@ -168,14 +182,7 @@ impl Presenter {
     fn change(&self, f: impl FnOnce(&mut State, Duration) -> (Vec<Kept>, Vec<Stdout>)) {
         let now = (self.clock)();
 
-        let room = if self.settings.live {
-            self.terminal.room()
-        } else {
-            Size {
-                columns: 0,
-                rows: 0,
-            }
-        };
+        let room = self.room();
 
         {
             let mut state = self.lock();
@@ -185,6 +192,7 @@ impl Presenter {
             }
 
             self.notice_interrupt(&mut state);
+            state.renderer.resize(room);
             let (kept, results) = f(&mut state, now);
 
             if kept.is_empty() && results.is_empty() && !self.terminal.start_draw(now) {

@@ -25,6 +25,13 @@ From left to right:
 4. What it is about. `building › compiling` is the step `compiling` in the step
    `building`. What came out of it follows after a `·`.
 
+The columns line up. The one with the task is as wide as the longest name, up to a
+third of the terminal, or 24 columns in [plain output](settings.md#live-and-plain).
+A longer name is written in full, followed by one space, so what comes after it
+starts further to the right than in the other lines. In what is [still
+running](#while-it-runs) such a name has its start cut off instead, and starts with
+`…`.
+
 Two things have no columns. What a program printed is shown exactly as it printed it,
 and a hint starts with `Hint:`, right below what it is about.
 

@@ -266,6 +266,30 @@ fn a_result_ends_a_run_which_went_well() {
 }
 
 #[test]
+fn task_names_are_padded_as_far_as_there_is_room_for() {
+    let fake = Fake::terminal().env("NO_COLOR", "1");
+
+    let code = fake.run(app(), |scope, _| {
+        let group = scope.group("deploy", 2);
+        let long = group.task("link /home/u/cfg/nvim/init.vim");
+        let api = group.task("api");
+        api.ok();
+        long.ok();
+        ok()
+    });
+
+    assert_eq!(code, ExitCode::SUCCESS);
+
+    fake.assert_shown(
+        "
+✓   0.0s api                 deploy 1/2
+✓   0.0s link /home/u/cfg/nvim/init.vim deploy 2/2
+✓   0.0s ship deploy · 2 ok
+",
+    );
+}
+
+#[test]
 fn errors_are_told_once() {
     let told = |body: &dyn Fn(&Scope) -> Result<(), anyhow::Error>| {
         let fake = Fake::piped();

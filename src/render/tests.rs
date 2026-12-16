@@ -693,6 +693,61 @@ fn wide_characters() {
     run.assert_drawn(size, "▸   0.0s api    読…\n⠋   0.0s ship deplo…\n");
 }
 
+/// Two tasks, the second of which has a name too long to pad the others to.
+fn deploy_long_name(mut run: Run) -> Run {
+    let group = run.group("deploy", 3);
+    let api = run.task(group, "api");
+    let long = run.task(group, "link /home/u/cfg/nvim/init.vim");
+    run.ok(api, "one");
+    run.found(
+        long,
+        Diagnostic::warning("kept as it was\nsince it differs"),
+    );
+    run.ok(long, "two");
+    let web = run.task(group, "web");
+    run.ok(web, "three");
+    run
+}
+
+#[test]
+fn long_task_names_are_not_padded_to_when_plain() {
+    let mut run = deploy_long_name(Run::plain());
+
+    // The column is 24 wide, and a longer name is written in full.
+    run.assert_kept(
+        "
+✓   0.0s api                      deploy 1/3 · one
+!   warn link /home/u/cfg/nvim/init.vim kept as it was
+                                  since it differs
+✓   0.0s link /home/u/cfg/nvim/init.vim deploy 2/3 · two · 1 warning
+✓   0.0s web                      deploy 3/3 · three
+",
+    );
+}
+
+#[test]
+fn long_task_names_are_not_padded_to_when_live() {
+    let mut run = Run::live();
+
+    run.renderer.resize(Size {
+        columns: 45,
+        rows: 23,
+    });
+
+    let mut run = deploy_long_name(run);
+
+    // The column is a third of the terminal wide.
+    run.assert_kept(
+        "
+✓   0.0s api             deploy 1/3 · one
+!   warn link /home/u/cfg/nvim/init.vim kept as it was
+                         since it differs
+✓   0.0s link /home/u/cfg/nvim/init.vim deploy 2/3 · two · 1 warning
+✓   0.0s web             deploy 3/3 · three
+",
+    );
+}
+
 /// Three services, of which `api` fails. The error is passed on by every level.
 fn deploy_failing(mut run: Run) -> Run {
     run.at(200);

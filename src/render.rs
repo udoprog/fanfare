@@ -48,6 +48,9 @@ const BAR_WIDTH: usize = 20;
 const MAX_RUNNING: usize = 8;
 /// How many of the paths a watch watches are named at most.
 const MAX_PATHS: usize = 8;
+/// How wide the column with the name of a task is padded to at most in plain
+/// output, where there is no terminal to take it from.
+const PLAIN_NAMES: usize = 24;
 /// A step which took less than this is only worth a line if it has something to
 /// say.
 const WORTH_A_LINE: Duration = Duration::from_millis(100);
@@ -95,6 +98,8 @@ pub(crate) struct Renderer {
     /// How wide the longest name of a task is, of those which were started since
     /// something was running.
     names: usize,
+    /// How many columns there are to draw in, which is only of use while live.
+    columns: usize,
     /// What is only known by tasks, builds and groups which are running.
     tasks: BTreeMap<NodeId, Task>,
     groups: BTreeMap<GroupId, GroupInfo>,
@@ -210,6 +215,7 @@ impl Renderer {
             options,
             state: State::default(),
             names: 0,
+            columns: usize::from(Size::DEFAULT.columns),
             tasks: BTreeMap::new(),
             groups: BTreeMap::new(),
             streams: BTreeMap::new(),
@@ -225,6 +231,24 @@ impl Renderer {
             held: None,
             repeated: None,
         }
+    }
+
+    /// Take in how much room there is to draw in, which the lines of what comes
+    /// next are laid out for.
+    pub(crate) fn resize(&mut self, size: Size) {
+        self.columns = usize::from(size.columns);
+    }
+
+    /// How wide the column with the name of a task is. A longer name is written
+    /// in full where it stays, and cut where it is drawn.
+    fn name_width(&self) -> usize {
+        let most = if self.options.live {
+            self.columns / 3
+        } else {
+            PLAIN_NAMES
+        };
+
+        self.names.min(most)
     }
 
     /// Take in a change which arrived `now` after the start of the run, giving
@@ -1134,7 +1158,7 @@ impl Renderer {
     fn program_task_column<'a>(&self, program: &'a Program) -> Option<(&'a str, usize)> {
         let group = program.group.and_then(|id| self.state.group(id))?;
         let task = program.task.as_deref()?;
-        self.is_named(group).then_some((task, self.names))
+        self.is_named(group).then_some((task, self.name_width()))
     }
 
     fn node_ended(&mut self, mut ended: Box<EndedNode>, out: &mut Vec<Kept>) {
@@ -1265,7 +1289,7 @@ impl Renderer {
             return;
         }
 
-        let name = Some((ended.node.task.as_str(), self.names));
+        let name = Some((ended.node.task.as_str(), self.name_width()));
         let mut line = outcome_columns(ended, &ended.node.found, name);
         line.push(Role::Strong, &ended.group.name);
 
@@ -1322,7 +1346,7 @@ impl Renderer {
         }
 
         for (task, failure) in &info.failed {
-            let name = Some((task.as_str(), self.names));
+            let name = Some((task.as_str(), self.name_width()));
             let mut line = columns(FAILED, ERROR_WORD, name);
 
             if failure.message.is_empty() {
@@ -1746,7 +1770,7 @@ impl Renderer {
             .group(node.group)
             .is_some_and(|group| self.is_named(group));
 
-        is_named.then_some((node.task.as_str(), self.names))
+        is_named.then_some((node.task.as_str(), self.name_width()))
     }
 }
 

@@ -60,7 +60,7 @@ pub(crate) struct Size {
 
 impl Size {
     /// Used if the size is not known.
-    const DEFAULT: Self = Self {
+    pub(crate) const DEFAULT: Self = Self {
         columns: 80,
         rows: 24,
     };

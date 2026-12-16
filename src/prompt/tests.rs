@@ -306,6 +306,81 @@ fn asking_with_a_fallback() {
 }
 
 #[test]
+fn trying_to_ask_tells_that_nobody_answered() {
+    for recorder in [Recorder::new(), Recorder::new().attended()] {
+        let step = recorder.step("publishing");
+        let question = step.confirm("go on?", INSTEAD).default_yes();
+        assert_eq!(question.try_ask().unwrap(), None);
+
+        let version = step.input("which version?", "pass `--version`");
+        assert_eq!(version.default("1.8.3").try_ask().unwrap(), None);
+        step.ok();
+
+        let described = recorder.end();
+        let task = described.task("publishing");
+        assert_eq!(task.hints(), [INSTEAD, "pass `--version`"]);
+    }
+
+    let recorder = Recorder::new()
+        .answer("go on?", "n")
+        .answer("which version?", "");
+
+    let question = recorder.confirm("go on?", INSTEAD);
+    assert_eq!(question.try_ask().unwrap(), Some(false));
+    let version = recorder.input("which version?", INSTEAD).default("1.8.3");
+    assert_eq!(version.try_ask().unwrap().as_deref(), Some("1.8.3"));
+    assert!(recorder.end().hints().is_empty());
+}
+
+#[test]
+fn trying_to_ask_still_fails_where_it_has_to() {
+    let recorder = Recorder::new().attended();
+    let step = recorder.step("publishing");
+    let late = step.confirm("go on?", INSTEAD);
+    step.ok();
+    let error = late.try_ask().unwrap_err();
+    assert_eq!(error.to_string(), "cannot ask in something which is over");
+
+    let outside = Scope::clone(&recorder);
+    recorder.interrupt().set();
+    let error = outside
+        .input("which version?", INSTEAD)
+        .try_ask()
+        .unwrap_err();
+    assert!(error.is_interrupted());
+    assert!(recorder.end().hints().is_empty());
+}
+
+#[test]
+fn trying_to_ask_in_a_future() {
+    let ((), described) = record(|scope| {
+        let mut asking = pin!(scope.confirm("go on?", INSTEAD).try_ask_async());
+
+        let Poll::Ready(answer) = asking
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("it waits for an answer");
+        };
+
+        assert_eq!(answer.unwrap(), None);
+
+        let mut asking = pin!(scope.input("which version?", INSTEAD).try_ask_async());
+
+        let Poll::Ready(answer) = asking
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("it waits for an answer");
+        };
+
+        assert_eq!(answer.unwrap(), None);
+    });
+
+    assert_eq!(described.hints(), [INSTEAD, INSTEAD]);
+}
+
+#[test]
 fn asking_with_a_fallback_still_fails_where_it_has_to() {
     let recorder = Recorder::new();
     let step = recorder.step("publishing");

@@ -92,6 +92,30 @@ fn add_to_menu(scope: &Scope) -> Result<bool, Error> {
 `input` has it too, with the text to go on with. Ctrl-C still ends the question with
 an error, as does asking in a task or step which is over. A `secret` has no fallback.
 
+An answer which is remembered must not be made up. `try_ask` gives `None` where nobody
+answers, so that the question can be left open and asked again next time. It shows the
+same hint, and fails as `ask_or` does:
+
+```rust
+use fanfare::{Error, Scope};
+
+fn add_to_menu(scope: &Scope) -> Result<(), Error> {
+    let question = scope.confirm("add ship to the menu?", "pass `--menu` to add it");
+
+    match question.try_ask()? {
+        Some(true) => scope.note("added to the menu, and remembered"),
+        Some(false) => scope.note("left out of the menu, and remembered"),
+        None => {}
+    }
+
+    Ok(())
+}
+```
+
+`default_yes` and `default` say what Enter means, so they don't turn `None` into an
+answer. In a [test](testing.md#questions), a recorder which is `attended`, or which has
+run out of answers, is as when the input ends.
+
 Where a command would do something else entirely when nobody can be asked, such as
 listing what could be chosen in its error, `can_ask` says so up front:
 

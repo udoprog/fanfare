@@ -2092,6 +2092,27 @@ fn a_recorder_is_neither_live_nor_coloured() {
 }
 
 #[test]
+fn ended_input_leaves_a_question_undecided() {
+    let (fake, user) = Fake::attended();
+    user.act([Act::End, Act::Type("n")]);
+
+    let code = fake.run(app(), |scope, _| {
+        let confirm = scope.confirm(IMAGES, "pass `--yes` to agree to it");
+
+        assert_eq!(confirm.clone().try_ask()?, None);
+        assert_eq!(confirm.try_ask()?, Some(false));
+        Ok::<_, Error>(())
+    });
+
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(
+        fake.stderr
+            .text()
+            .contains("Hint: pass `--yes` to agree to it")
+    );
+}
+
+#[test]
 fn whether_a_question_can_be_asked() {
     let (fake, user) = Fake::attended();
     user.act([Act::End]);

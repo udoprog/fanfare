@@ -52,8 +52,9 @@ const INTERVAL: Duration = Duration::from_millis(50);
 /// is asked for along with the question, and usually names a flag.
 ///
 /// A question which can do without an answer is asked with [`Confirm::ask_or`],
-/// which goes on with a default instead. [`Scope::can_ask`] says up front
-/// whether anyone would be asked.
+/// which goes on with a default instead, or with [`Confirm::try_ask`], which says
+/// that nobody answered. [`Scope::can_ask`] says up front whether anyone would be
+/// asked.
 ///
 /// # Ctrl-C
 ///
@@ -166,6 +167,70 @@ impl Confirm {
         Ok(self.0.ask_async().await? == YES)
     }
 
+    /// Ask, and tell where nobody answers, which is `None`.
+    ///
+    /// That is without a terminal, and once the input ends, also with
+    /// [`Confirm::default_yes`], which is only what Enter means. What to do
+    /// instead is then given as a hint, so that the user still learns how to
+    /// choose.
+    ///
+    /// Use it where an answer is remembered, so that a question nobody answered
+    /// stays open. Where a default will do, use [`Confirm::ask_or`].
+    ///
+    /// In a future use [`Confirm::try_ask_async`].
+    ///
+    /// # Errors
+    ///
+    /// Fails after Ctrl-C, and once the task or step this belongs to is over.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::Recorder;
+    /// use fanfare::{Error, Scope};
+    ///
+    /// fn add_to_menu(scope: &Scope) -> Result<Option<bool>, Error> {
+    ///     let question = scope.confirm("add ship to the menu?", "pass `--menu` to add it");
+    ///     question.try_ask()
+    /// }
+    ///
+    /// let recorder = Recorder::new().answer("add ship to the menu?", "n");
+    /// assert_eq!(add_to_menu(&recorder)?, Some(false));
+    /// // Once the answers run out it is as if the input ended.
+    /// assert_eq!(add_to_menu(&recorder)?, None);
+    /// # Ok::<_, Error>(())
+    /// ```
+    pub fn try_ask(self) -> Result<Option<bool>, Error> {
+        let answer = self.0.ask();
+        Ok(self.0.or(answer)?.map(|answer| answer == YES))
+    }
+
+    /// Ask, tell where nobody answers, and let others go on until there is an
+    /// answer.
+    ///
+    /// This is [`Confirm::try_ask`] for a future. Any async runtime will do.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Confirm::try_ask`] does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Error, Scope};
+    ///
+    /// async fn add_to_menu(scope: Scope) -> Result<Option<bool>, Error> {
+    ///     scope
+    ///         .confirm("add ship to the menu?", "pass `--menu` to add it")
+    ///         .try_ask_async()
+    ///         .await
+    /// }
+    /// ```
+    pub async fn try_ask_async(self) -> Result<Option<bool>, Error> {
+        let answer = self.0.clone().ask_async().await;
+        Ok(self.0.or(answer)?.map(|answer| answer == YES))
+    }
+
     /// Ask, or go on with `fallback` where nobody answers.
     ///
     /// That is without a terminal, and once the input ends. What to do instead
@@ -194,8 +259,7 @@ impl Confirm {
     /// # Ok::<_, Error>(())
     /// ```
     pub fn ask_or(self, fallback: bool) -> Result<bool, Error> {
-        let answer = self.0.ask();
-        Ok(self.0.or(answer)?.map_or(fallback, |answer| answer == YES))
+        Ok(self.try_ask()?.unwrap_or(fallback))
     }
 
     /// Ask, or go on with `fallback` where nobody answers, and let others go on
@@ -220,8 +284,7 @@ impl Confirm {
     /// }
     /// ```
     pub async fn ask_or_async(self, fallback: bool) -> Result<bool, Error> {
-        let answer = self.0.clone().ask_async().await;
-        Ok(self.0.or(answer)?.map_or(fallback, |answer| answer == YES))
+        Ok(self.try_ask_async().await?.unwrap_or(fallback))
     }
 }
 
@@ -318,6 +381,65 @@ impl Input {
         self.0.ask_async().await
     }
 
+    /// Ask, and tell where nobody answers, which is `None`.
+    ///
+    /// That is without a terminal, and once the input ends, also with a
+    /// [`Input::default`], which is only what Enter means. What to do instead is
+    /// then given as a hint, as with [`Confirm::try_ask`].
+    ///
+    /// In a future use [`Input::try_ask_async`].
+    ///
+    /// # Errors
+    ///
+    /// Fails after Ctrl-C, and once the task or step this belongs to is over.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::Recorder;
+    /// use fanfare::{Error, Scope};
+    ///
+    /// fn package(scope: &Scope) -> Result<Option<String>, Error> {
+    ///     scope.input("which package?", "pass `--package`").try_ask()
+    /// }
+    ///
+    /// let recorder = Recorder::new().answer("which package?", "ship");
+    /// assert_eq!(package(&recorder)?.as_deref(), Some("ship"));
+    /// // Once the answers run out it is as if the input ended.
+    /// assert_eq!(package(&recorder)?, None);
+    /// # Ok::<_, Error>(())
+    /// ```
+    pub fn try_ask(self) -> Result<Option<String>, Error> {
+        let answer = self.0.ask();
+        self.0.or(answer)
+    }
+
+    /// Ask, tell where nobody answers, and let others go on until there is an
+    /// answer.
+    ///
+    /// This is [`Input::try_ask`] for a future. Any async runtime will do.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Input::try_ask`] does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Error, Scope};
+    ///
+    /// async fn package(scope: Scope) -> Result<Option<String>, Error> {
+    ///     scope
+    ///         .input("which package?", "pass `--package`")
+    ///         .try_ask_async()
+    ///         .await
+    /// }
+    /// ```
+    pub async fn try_ask_async(self) -> Result<Option<String>, Error> {
+        let answer = self.0.clone().ask_async().await;
+        self.0.or(answer)
+    }
+
     /// Ask, or go on with `fallback` where nobody answers.
     ///
     /// That is without a terminal, and once the input ends. What to do instead
@@ -344,8 +466,7 @@ impl Input {
     /// # Ok::<_, Error>(())
     /// ```
     pub fn ask_or(self, fallback: impl fmt::Display) -> Result<String, Error> {
-        let answer = self.0.ask();
-        Ok(self.0.or(answer)?.unwrap_or_else(|| text(fallback)))
+        Ok(self.try_ask()?.unwrap_or_else(|| text(fallback)))
     }
 
     /// Ask, or go on with `fallback` where nobody answers, and let others go on
@@ -370,8 +491,8 @@ impl Input {
     /// }
     /// ```
     pub async fn ask_or_async(self, fallback: impl fmt::Display) -> Result<String, Error> {
-        let answer = self.0.clone().ask_async().await;
-        Ok(self.0.or(answer)?.unwrap_or_else(|| text(fallback)))
+        let answer = self.try_ask_async().await?;
+        Ok(answer.unwrap_or_else(|| text(fallback)))
     }
 }
 
@@ -465,7 +586,8 @@ impl Scope {
     ///
     /// Use it to pick another way up front, such as listing what could be chosen
     /// in an error. To go on with a default where nobody answers, use
-    /// [`Confirm::ask_or`] or [`Input::ask_or`] instead.
+    /// [`Confirm::ask_or`] or [`Input::ask_or`] instead. It doesn't foresee that
+    /// the input ends, which [`Confirm::try_ask`] and [`Input::try_ask`] tell.
     ///
     /// # Examples
     ///

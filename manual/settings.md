@@ -98,6 +98,34 @@ fn deploy(scope: &Scope) -> io::Result<()> {
 They can be given before and after a subcommand. Without `clap`, set the fields of
 `Flags` yourself. The variables work either way.
 
+## Output of your own
+
+What goes through fanfare follows these settings by itself. An application which writes
+something by other means, such as its help, can ask for them: `is_colored` says whether
+stdout or stderr is to be coloured, and `is_live` whether what is running is redrawn in
+place. Both can be asked of a scope, and of the builder before the application is
+started:
+
+```rust,no_run
+use fanfare::{App, Stream};
+
+let builder = App::builder("ship");
+
+if builder.is_colored(Stream::Stdout) {
+    println!("\x1b[1mUsage:\x1b[0m ship <service>");
+} else {
+    println!("Usage: ship <service>");
+}
+
+let app = builder.start();
+
+if !app.is_live() {
+    eprintln!("no live progress here");
+}
+```
+
+On the builder, pass on the flags first, since they are a part of the answer.
+
 What an application picks is its name and an accent: blue, magenta or cyan, which sets
 it apart from others. There is nothing else to configure.
 

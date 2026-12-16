@@ -16,7 +16,7 @@ use crate::parallel::Interrupt;
 use crate::prompt::{Asking, Desk, Stage};
 use crate::render::{self, Renderer};
 use crate::report::{Errors, Report};
-use crate::settings::Settings;
+use crate::settings::{Settings, Stream};
 use crate::terminal::{self, Kept, Size, Terminal};
 
 /// How wide results are at most if a terminal doesn't say how wide it is.
@@ -30,7 +30,7 @@ pub(super) struct Presenter {
     clock: Box<dyn Fn() -> Duration + Send + Sync>,
     /// `None` if stdout is not a terminal.
     stdout_size: Option<Box<SizeFn>>,
-    is_live: bool,
+    settings: Settings,
     errors: Errors,
     interrupt: Interrupt,
     host: Option<Arc<dyn Host>>,
@@ -46,7 +46,7 @@ struct State {
 }
 
 impl Presenter {
-    pub(super) fn new(app: AppBuilder, settings: &Settings, outside: Outside) -> Self {
+    pub(super) fn new(app: AppBuilder, settings: Settings, outside: Outside) -> Self {
         let renderer = Renderer::new(render::Options {
             name: app.name,
             crates: app.crates,
@@ -65,7 +65,7 @@ impl Presenter {
             desk: Desk::new(outside.keyboard),
             clock: outside.clock,
             stdout_size: outside.terminals.stdout.then_some(outside.stdout_size),
-            is_live: settings.live,
+            settings,
             errors: app.errors,
             interrupt: Interrupt::new(),
             host: outside.host,
@@ -76,10 +76,6 @@ impl Presenter {
                 finished: false,
             }),
         }
-    }
-
-    pub(super) fn is_live(&self) -> bool {
-        self.is_live
     }
 
     pub(super) fn errors(&self) -> &Errors {
@@ -157,7 +153,7 @@ impl Presenter {
     /// Show what is held back, since something else is about to be written.
     fn release(&self) {
         // Only plain output holds anything back.
-        if !self.is_live {
+        if !self.settings.live {
             self.change(|state, _| state.renderer.release());
         }
     }
@@ -166,7 +162,7 @@ impl Presenter {
     fn change(&self, f: impl FnOnce(&mut State, Duration) -> Vec<Kept>) {
         let now = (self.clock)();
 
-        let room = if self.is_live {
+        let room = if self.settings.live {
             self.terminal.room()
         } else {
             Size {
@@ -255,6 +251,14 @@ impl Sink for Presenter {
 
     fn host(&self) -> Option<&Arc<dyn Host>> {
         self.host.as_ref()
+    }
+
+    fn is_live(&self) -> bool {
+        self.settings.live
+    }
+
+    fn is_colored(&self, stream: Stream) -> bool {
+        self.settings.is_colored(stream)
     }
 
     fn is_over(&self) -> bool {

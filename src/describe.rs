@@ -20,6 +20,7 @@ use crate::model::{
 use crate::output::Printable;
 use crate::parallel::{Interrupt, Parallel};
 use crate::report::{AnyError, Errors};
+use crate::settings::Stream;
 use crate::watch::Watch;
 
 /// A size in text, with a unit that fits, such as `48.2 MB`.
@@ -573,6 +574,54 @@ impl Scope {
     pub fn interrupt(&self) -> Interrupt {
         let interrupt = self.stopped_by().cloned().unwrap_or_default();
         interrupt.in_host(self.host().cloned())
+    }
+
+    /// Whether what is running is redrawn in place, as opposed to only printing
+    /// lines which stay. [`Flags`](crate::Flags) documents what decides it.
+    ///
+    /// This is for output the application writes itself, such as a summary which
+    /// is only needed when there is no live progress. What goes through fanfare
+    /// doesn't need it. It is `false` for a
+    /// [`Recorder`](crate::testing::Recorder).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Scope;
+    ///
+    /// fn fetch(scope: &Scope) {
+    ///     // A fetcher which draws its own progress is told not to while live.
+    ///     let is_quiet = scope.is_live();
+    ///     # let _ = is_quiet;
+    /// }
+    /// ```
+    pub fn is_live(&self) -> bool {
+        self.sink.is_live()
+    }
+
+    /// Whether what the application writes to `stream` itself is to be coloured.
+    /// [`Flags`](crate::Flags) documents what decides it.
+    ///
+    /// What goes through fanfare doesn't need this. It is `false` for a
+    /// [`Recorder`](crate::testing::Recorder).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::{self, Write};
+    ///
+    /// use fanfare::{Scope, Stream};
+    ///
+    /// fn usage(scope: &Scope, out: &mut impl Write) -> io::Result<()> {
+    ///     if scope.is_colored(Stream::Stdout) {
+    ///         writeln!(out, "\x1b[1mUsage:\x1b[0m ship <service>")
+    ///     } else {
+    ///         writeln!(out, "Usage: ship <service>")
+    ///     }
+    /// }
+    /// ```
+    pub fn is_colored(&self, stream: Stream) -> bool {
+        self.sink.is_colored(stream)
     }
 
     /// A `tracing` span for what is logged in this task or step.

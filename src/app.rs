@@ -39,7 +39,7 @@ use crate::log::{Filter, LogLayer, Logs};
 use crate::model::Level;
 use crate::prompt::Keyboard;
 use crate::report::{AnyError, Errors, Report};
-use crate::settings::{Accent, Flags, Settings, Terminals, Verbosity};
+use crate::settings::{Accent, Flags, Settings, Stream, Terminals, Verbosity};
 use crate::terminal::Size;
 
 /// The exit code of a program which was ended by Ctrl-C.
@@ -440,6 +440,69 @@ impl AppBuilder {
         self
     }
 
+    /// Whether what is running will be redrawn in place once started, see
+    /// [`Scope::is_live`].
+    ///
+    /// Pass on the [`flags`](AppBuilder::flags) first. This looks at the terminal
+    /// and the environment as [`start`](AppBuilder::start) does, without starting
+    /// anything.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::App;
+    ///
+    /// let builder = App::builder("ship");
+    ///
+    /// if !builder.is_live() {
+    ///     println!("progress is printed as lines");
+    /// }
+    ///
+    /// let app = builder.start();
+    /// # drop(app);
+    /// ```
+    pub fn is_live(&self) -> bool {
+        self.look().live
+    }
+
+    /// Whether what the application writes to `stream` itself is to be coloured,
+    /// such as its help. See [`Scope::is_colored`].
+    ///
+    /// Pass on the [`flags`](AppBuilder::flags) first. This looks at the terminal
+    /// and the environment as [`start`](AppBuilder::start) does, without starting
+    /// anything.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{App, Stream};
+    ///
+    /// let builder = App::builder("ship");
+    ///
+    /// if builder.is_colored(Stream::Stdout) {
+    ///     println!("\x1b[1mUsage:\x1b[0m ship <service>");
+    /// } else {
+    ///     println!("Usage: ship <service>");
+    /// }
+    /// ```
+    pub fn is_colored(&self, stream: Stream) -> bool {
+        self.look().is_colored(stream)
+    }
+
+    /// The settings a run started from this would have.
+    fn look(&self) -> Settings {
+        let (env, terminals) = match &self.host {
+            Some(host) => hosted::surroundings(host),
+            None => native::surroundings(),
+        };
+
+        self.settle(&env, terminals)
+    }
+
+    fn settle(&self, env: &EnvFn, terminals: Terminals) -> Settings {
+        Settings::new(&self.name, self.accent, &self.flags, env, terminals)
+    }
+
     /// Start the application.
     ///
     /// This is to be called once, from `main`. It looks at the terminal and the
@@ -503,17 +566,8 @@ impl App {
     /// filter is in place. There is none if the application takes in logs itself.
     fn new(mut builder: AppBuilder, outside: Outside) -> (Self, Option<Filter>) {
         let logs = builder.logs.take();
-
-        let AppBuilder {
-            name,
-            accent,
-            flags,
-            crates,
-            ..
-        } = &builder;
-
         let env = &outside.env;
-        let settings = Settings::new(name, *accent, flags, env, outside.terminals);
+        let settings = builder.settle(env, outside.terminals);
 
         let level = match settings.verbosity {
             Verbosity::Quiet => Level::Warn,
@@ -525,10 +579,10 @@ impl App {
         let filter = logs.is_none().then(|| {
             let directives = env("RUST_LOG");
             let directives = directives.as_ref().map(|value| value.to_string_lossy());
-            Filter::new(crates, level, directives.as_deref())
+            Filter::new(&builder.crates, level, directives.as_deref())
         });
 
-        let presenter = Arc::new(Presenter::new(builder, &settings, outside));
+        let presenter = Arc::new(Presenter::new(builder, settings, outside));
 
         if let Some(layer) = logs {
             layer.connect(Arc::downgrade(&presenter) as _);

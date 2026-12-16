@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use terminal_size::{Height, Width, terminal_size_of};
 
 use super::presenter::Presenter;
-use super::{INTERRUPTED, Outside};
+use super::{EnvFn, INTERRUPTED, Outside};
 use crate::describe::Scope;
 use crate::log::{self, Filter};
 use crate::model::{Feedback, Sink, Warning};
@@ -31,12 +31,11 @@ const END_TIMEOUT: Duration = Duration::from_millis(500);
 pub(super) fn outside() -> Outside {
     let started = Instant::now();
 
+    let (env, terminals) = surroundings();
+
     Outside {
-        terminals: Terminals {
-            stdout: io::stdout().is_terminal(),
-            stderr: io::stderr().is_terminal(),
-        },
-        env: Box::new(|name| env::var_os(name)),
+        terminals,
+        env,
         clock: Box::new(move || started.elapsed()),
         stderr_size: Box::new(|| terminal_size_of(io::stderr()).map(to_size)),
         stdout_size: Box::new(|| terminal_size_of(io::stdout()).map(to_size)),
@@ -45,6 +44,16 @@ pub(super) fn outside() -> Outside {
         keyboard: prompt::keyboard(),
         host: None,
     }
+}
+
+/// The environment, and which of the streams are terminals.
+pub(super) fn surroundings() -> (Box<EnvFn>, Terminals) {
+    let terminals = Terminals {
+        stdout: io::stdout().is_terminal(),
+        stderr: io::stderr().is_terminal(),
+    };
+
+    (Box::new(|name| env::var_os(name)), terminals)
 }
 
 fn to_size((Width(columns), Height(rows)): (Width, Height)) -> Size {

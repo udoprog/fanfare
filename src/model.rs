@@ -30,6 +30,7 @@ use crate::output::Printed;
 use crate::parallel::Interrupt;
 use crate::prompt::{Asking, Stage};
 use crate::report::Errors;
+use crate::settings::Stream;
 
 /// Identifies a group. No two of a sink are the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -94,6 +95,16 @@ pub(crate) trait Sink: Send + Sync {
     /// What the application runs in, if that isn't a process of its own.
     fn host(&self) -> Option<&Arc<dyn Host>> {
         None
+    }
+
+    /// Whether what is running is redrawn in place.
+    fn is_live(&self) -> bool {
+        false
+    }
+
+    /// Whether what the application writes to `stream` itself is to be coloured.
+    fn is_colored(&self, _stream: Stream) -> bool {
+        false
     }
 
     /// Whether a step of `node` failed with `failure` already, or with what

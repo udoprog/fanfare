@@ -18,7 +18,7 @@ use futures_util::future::BoxFuture;
 use super::*;
 use crate::terminal::tests::Buf;
 use crate::testing::Recorder;
-use crate::{Data, Diagnostic, Interrupt, List, Report, Scope, prompt};
+use crate::{ColorChoice, Data, Diagnostic, Interrupt, List, Report, Scope, prompt};
 
 const COLUMNS: u16 = 60;
 
@@ -1326,6 +1326,8 @@ fn asking_in_a_future() {
 #[derive(Default)]
 struct Page {
     screen: Buf,
+    /// Whether what is written isn't shown in a terminal.
+    is_piped: bool,
     /// `None` is the end of what is typed.
     lines: Mutex<VecDeque<Option<&'static str>>>,
     secrets: AtomicU64,
@@ -1347,7 +1349,7 @@ impl Page {
 
 impl Host for Page {
     fn size(&self) -> Option<(u16, u16)> {
-        Some((COLUMNS, 24))
+        (!self.is_piped).then_some((COLUMNS, 24))
     }
 
     fn now(&self) -> Duration {
@@ -1951,4 +1953,81 @@ fn results_which_are_lost_are_told() {
 
     assert_eq!(code, ExitCode::FAILURE);
     fake.assert_shown("✗  error Writing to stdout\n   cause no space left\n");
+}
+
+/// What the builder and the running application say for stdout, stderr and live.
+fn asked(fake: &Fake, builder: AppBuilder) -> [bool; 3] {
+    let outside = fake.outside();
+    let settled = builder.settle(&outside.env, outside.terminals);
+
+    let expected = [
+        settled.is_colored(Stream::Stdout),
+        settled.is_colored(Stream::Stderr),
+        settled.live,
+    ];
+
+    let code = fake.run(builder, |scope, _| {
+        scope.step("asking").run(|scope| {
+            let actual = [
+                scope.is_colored(Stream::Stdout),
+                scope.is_colored(Stream::Stderr),
+                scope.is_live(),
+            ];
+
+            assert_eq!(actual, expected);
+            ok()
+        })
+    });
+
+    assert_eq!(code, ExitCode::SUCCESS);
+    expected
+}
+
+#[test]
+fn asking_whether_output_is_live_and_coloured() {
+    assert_eq!(asked(&Fake::terminal(), app()), [true, true, true]);
+    assert_eq!(asked(&Fake::piped(), app()), [false, false, false]);
+
+    let fake = Fake::terminal().env("SHIP_PLAIN", "1");
+    assert_eq!(asked(&fake, app()), [true, true, false]);
+
+    let fake = Fake::piped().env("SHIP_COLOR", "yes");
+    assert_eq!(asked(&fake, app()), [true, true, false]);
+
+    let flags = Flags {
+        color: Some(ColorChoice::Never),
+        plain: true,
+        ..Flags::default()
+    };
+
+    let builder = app().flags(flags);
+    assert_eq!(asked(&Fake::terminal(), builder), [false, false, false]);
+}
+
+#[test]
+fn the_builder_answers_for_what_it_runs_in() {
+    for (is_piped, expected) in [(false, true), (true, false)] {
+        let page = Arc::new(Page {
+            is_piped,
+            ..Page::default()
+        });
+
+        let builder = app().host(page.clone());
+        assert_eq!(builder.is_live(), expected);
+        assert_eq!(builder.is_colored(Stream::Stdout), expected);
+        assert_eq!(builder.is_colored(Stream::Stderr), expected);
+
+        let app = builder.start();
+        assert_eq!(app.is_live(), expected);
+        assert_eq!(app.is_colored(Stream::Stdout), expected);
+    }
+}
+
+#[test]
+fn a_recorder_is_neither_live_nor_coloured() {
+    let recorder = Recorder::new();
+
+    assert!(!recorder.is_live());
+    assert!(!recorder.is_colored(Stream::Stdout));
+    assert!(!recorder.is_colored(Stream::Stderr));
 }

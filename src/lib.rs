@@ -281,7 +281,7 @@ pub use self::output::{Cell, Data, Diff, List, Printable, Table};
 pub use self::parallel::{Interrupt, Outcome, Outcomes, Parallel};
 pub use self::prompt::{Confirm, Input, Interactive, Secret};
 pub use self::report::{AnyError, Errors, Report};
-pub use self::settings::{Accent, ColorChoice, Flags};
+pub use self::settings::{Accent, ColorChoice, Flags, Stream};
 pub use self::watch::Watch;
 
 /// Runs the examples in the manual.

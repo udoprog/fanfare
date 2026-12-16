@@ -4,10 +4,11 @@
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use super::Outside;
 use super::presenter::Presenter;
+use super::{EnvFn, Outside};
 use crate::host::Host;
 use crate::log::{Filter, Logs};
+use crate::model::Sink;
 use crate::settings::Terminals;
 use crate::terminal::Size;
 
@@ -21,14 +22,11 @@ pub(super) fn outside(host: &Arc<dyn Host>) -> Outside {
         })
     };
 
-    let is_terminal = host.size().is_some();
+    let (env, terminals) = surroundings(host);
 
     Outside {
-        terminals: Terminals {
-            stdout: is_terminal,
-            stderr: is_terminal,
-        },
-        env: Box::new(|_| None),
+        terminals,
+        env,
         clock: Box::new({
             let host = host.clone();
             move || host.now()
@@ -40,6 +38,18 @@ pub(super) fn outside(host: &Arc<dyn Host>) -> Outside {
         keyboard: None,
         host: Some(host.clone()),
     }
+}
+
+/// A host has no environment, and its streams are terminals if it has a size.
+pub(super) fn surroundings(host: &Arc<dyn Host>) -> (Box<EnvFn>, Terminals) {
+    let is_terminal = host.size().is_some();
+
+    let terminals = Terminals {
+        stdout: is_terminal,
+        stderr: is_terminal,
+    };
+
+    (Box::new(|_| None), terminals)
 }
 
 /// Returns where what is logged by the run goes. Without a `filter`, that is up to

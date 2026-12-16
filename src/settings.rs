@@ -64,6 +64,32 @@ impl ColorChoice {
     }
 }
 
+/// One of the streams which output is written to.
+///
+/// Used to ask whether what is written to it is to be coloured, see
+/// [`Scope::is_colored`](crate::Scope::is_colored).
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::{App, Stream};
+///
+/// let app = App::builder("ship");
+///
+/// if app.is_colored(Stream::Stdout) {
+///     println!("\x1b[1mUsage:\x1b[0m ship <service>");
+/// } else {
+///     println!("Usage: ship <service>");
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stream {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
 /// The flags which every application built with fanfare has.
 ///
 /// With the `clap` feature these are arguments which can be flattened into those
@@ -255,6 +281,14 @@ impl Settings {
             stderr_colored: colored(terminals.stderr),
             live: !plain && !dumb && terminals.stderr,
             verbosity,
+        }
+    }
+
+    /// Whether what is written to `stream` is coloured.
+    pub(crate) fn is_colored(&self, stream: Stream) -> bool {
+        match stream {
+            Stream::Stdout => self.stdout_colored,
+            Stream::Stderr => self.stderr_colored,
         }
     }
 }

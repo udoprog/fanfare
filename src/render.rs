@@ -2004,7 +2004,7 @@ fn diagnostic_lines(
     };
 
     line.append(path);
-    line.push(Role::Plain, &diagnostic.message);
+    line.push(Role::Plain, first_line(&diagnostic.message));
 
     if let Some(rule) = &diagnostic.rule {
         line.push(Role::Plain, " ")
@@ -2012,15 +2012,16 @@ fn diagnostic_lines(
     }
 
     out.push(line.into());
+    further(&diagnostic.message, task, out);
 
-    let location = diagnostic.location();
-    let location = location.iter().map(|location| ("at", location));
-    let notes = diagnostic.notes.iter().map(|note| ("note", note));
-
-    for (word, text) in location.chain(notes) {
-        let mut line = columns(NOTHING, (Role::Dim, word), task);
-        line.push(Role::Plain, text);
+    if let Some(location) = diagnostic.location() {
+        let mut line = columns(NOTHING, (Role::Dim, "at"), task);
+        line.push(Role::Plain, location);
         out.push(line.into());
+    }
+
+    for note in &diagnostic.notes {
+        note_lines(note, task, Line::default(), out);
     }
 
     out.extend(diagnostic.hints.iter().map(|h| hint_line(h).into()));

@@ -1301,6 +1301,53 @@ fn diagnostics_outside_of_any_task() {
     run.assert_kept("");
 }
 
+fn changed_files() -> Diagnostic {
+    Diagnostic::error("game has changed:\r\n  game.ini (modified)\r\n  hats.dat (added)\r\n\r\n")
+        .rule("changed")
+        .file("game.toml")
+        .note("they were kept:\n\n  as they are\n")
+        .hint("pass `--force` to remove them")
+}
+
+#[test]
+fn lines_after_the_first_of_a_diagnostic_are_kept() {
+    for live in [true, false] {
+        let mut run = Run::new(live, Verbosity::Normal);
+        let group = run.group("remove", 2);
+        let game = run.task(group, "game");
+        run.task(group, "mods");
+        run.found(game, changed_files());
+
+        run.assert_kept(
+            "
+✗  error game game has changed: (changed)
+                game.ini (modified)
+                hats.dat (added)
+      at game game.toml
+    note game they were kept:
+
+                as they are
+Hint: pass `--force` to remove them
+",
+        );
+
+        run.found(None, changed_files());
+
+        run.assert_kept(
+            "
+✗  error game has changed: (changed)
+           game.ini (modified)
+           hats.dat (added)
+      at game.toml
+    note they were kept:
+
+           as they are
+Hint: pass `--force` to remove them
+",
+        );
+    }
+}
+
 #[test]
 fn diagnostics_which_are_late_are_counted() {
     let mut run = Run::plain();
@@ -1354,9 +1401,11 @@ fn diagnostics_cannot_take_over_the_terminal() {
 
     run.assert_kept(
         "
-!   warn a [2Jb c (d e)
+!   warn a [2Jb (d e)
+         c
       at f g
-    note h i
+    note h
+         i
 Hint: j k
 ",
     );

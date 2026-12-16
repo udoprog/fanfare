@@ -26,9 +26,11 @@ use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::line::{Line, Role, format_bytes, format_duration, shorten_start};
+use crate::line::{
+    Line, Role, first_line, format_bytes, format_duration, further_lines, shorten_start,
+};
 use crate::model::state::{
-    Ended, EndedNode, Found, Group, Kind, Node, State, Tally, Watch, find_told, messages,
+    Ended, EndedNode, Failed, Found, Group, Kind, Node, State, Tally, Watch, find_told, messages,
 };
 use crate::model::{
     Change, Failure, Feedback, Field, GroupId, Level, LogEvent, NodeId, Outcome, Progress, Unit,
@@ -199,12 +201,19 @@ impl Renderer {
     /// How often it was given comes before the next line, and every now and then
     /// from [`Renderer::remind`]. It is drawn until then.
     pub(crate) fn apply(&mut self, change: Change, now: Duration) -> Vec<Kept> {
-        // The hints of a warning, if it is one.
+        // What is below a warning, if it is one: its further lines and its hints.
         let own_hints = match &change {
             Change::Feedback {
                 feedback: Feedback::Warning(warning),
                 ..
-            } => Some(warning.hints.iter().map(|h| hint_line(h)).collect()),
+            } => {
+                let below = further_of(&warning.message, None);
+                Some(
+                    below
+                        .chain(warning.hints.iter().map(|h| hint_line(h)))
+                        .collect(),
+                )
+            }
             Change::Log {
                 event: LogEvent {
                     level: Level::Warn, ..
@@ -471,9 +480,13 @@ impl Renderer {
         };
 
         if new > 0 {
-            let mut line = columns(FAILED, ERROR_WORD, None);
-            line.push(Role::Error, join(messages(failure).take(new), ": "));
-            out.push(line.into());
+            joined_lines(
+                columns(FAILED, ERROR_WORD, None),
+                failure,
+                new,
+                None,
+                &mut out,
+            );
         }
 
         out
@@ -1046,15 +1059,17 @@ impl Renderer {
         }
 
         for (task, failure) in &info.failed {
-            let mut line = columns(FAILED, ERROR_WORD, Some((task, self.names)));
+            let name = Some((task.as_str(), self.names));
+            let mut line = columns(FAILED, ERROR_WORD, name);
 
-            let message = match failure.message.as_str() {
-                "" => String::from("failed"),
-                _ => join(messages(failure), ": "),
-            };
+            if failure.message.is_empty() {
+                line.push(Role::Error, "failed");
+                out.push(line.into());
+            } else {
+                let count = messages(failure).count();
+                joined_lines(line, failure, count, name, out);
+            }
 
-            line.push(Role::Error, message);
-            out.push(line.into());
             out.extend(failure.hints.iter().map(|h| hint_line(h).into()));
         }
 
@@ -1163,11 +1178,15 @@ impl Renderer {
         hints: &[String],
         out: &mut Vec<Kept>,
     ) {
-        if let Some(failed) = &ended.failed
-            && failed.new > failed.failure.causes.len()
-        {
-            let causes = failed.failure.causes.iter().map(String::as_str);
-            cause_lines(causes, name, out);
+        if let Some(failed) = &ended.failed {
+            for message in in_line(failed) {
+                further(message, name, out);
+            }
+
+            if failed.new > failed.failure.causes.len() {
+                let causes = failed.failure.causes.iter().map(String::as_str);
+                cause_lines(causes, name, out);
+            }
         }
 
         if let Some(failure) = &ended.node.cancelled_by
@@ -1533,8 +1552,9 @@ pub(crate) fn hint_line(hint: &str) -> Line {
 fn warning_lines(warning: &Warning, task: Option<(&str, usize)>, path: Line, out: &mut Vec<Kept>) {
     let mut line = columns(WARNING, WARNING_WORD, task);
     line.append(path);
-    line.push(Role::Plain, &warning.message);
+    line.push(Role::Plain, first_line(&warning.message));
     out.push(line.into());
+    further(&warning.message, task, out);
     out.extend(warning.hints.iter().map(|h| hint_line(h).into()));
 }
 
@@ -1616,8 +1636,9 @@ fn counts(found: &Found) -> Line {
 
 fn error_lines(failure: &Failure, out: &mut Vec<Kept>) {
     let mut line = columns(FAILED, ERROR_WORD, None);
-    line.push(Role::Error, &failure.message);
+    line.push(Role::Error, first_line(&failure.message));
     out.push(line.into());
+    further(&failure.message, None, out);
     cause_lines(failure.causes.iter().map(String::as_str), None, out);
     out.extend(failure.hints.iter().map(|h| hint_line(h).into()));
 }
@@ -1629,9 +1650,52 @@ fn cause_lines<'a>(
 ) {
     for cause in causes {
         let mut line = columns(NOTHING, (Role::Dim, "cause"), task);
-        line.push(Role::Plain, cause);
+        line.push(Role::Plain, first_line(cause));
         out.push(line.into());
+        further(cause, task, out);
     }
+}
+
+/// The lines of a message after its first, below the line it is on.
+fn further(message: &str, task: Option<(&str, usize)>, out: &mut Vec<Kept>) {
+    out.extend(further_of(message, task).map(Kept::from));
+}
+
+fn further_of(message: &str, task: Option<(&str, usize)>) -> impl Iterator<Item = Line> {
+    // The task column is left empty, so that the lines read as one.
+    let task = task.map(|(_, width)| ("", width));
+
+    further_lines(message).into_iter().map(move |text| {
+        let mut line = columns(NOTHING, NO_TIME, task);
+        line.push(Role::Plain, text);
+        line
+    })
+}
+
+/// The first `count` messages of a failure on `line`, followed by what else they
+/// say.
+fn joined_lines(
+    mut line: Line,
+    failure: &Failure,
+    count: usize,
+    task: Option<(&str, usize)>,
+    out: &mut Vec<Kept>,
+) {
+    let told = messages(failure).take(count).collect::<Vec<_>>();
+    line.push(Role::Error, join(told.iter().map(|m| first_line(m)), ": "));
+    out.push(line.into());
+
+    for message in told {
+        further(message, task, out);
+    }
+}
+
+/// The messages of a failure which are on the line of what failed with it.
+fn in_line(failed: &Failed) -> impl Iterator<Item = &str> {
+    // The causes have lines of their own if all of it is new.
+    let is_new = failed.new > failed.failure.causes.len();
+    let count = if is_new { 1 } else { failed.new };
+    messages(&failed.failure).take(count)
 }
 
 fn output_lines(output: &[u8], out: &mut Vec<Kept>) {
@@ -1729,12 +1793,10 @@ fn details(ended: &EndedNode, found: &Found) -> Line {
             }
         }
         Outcome::Failed(..) => {
-            let message = ended.failed.as_ref().map(|failed| {
-                // The causes have lines of their own if all of it is new.
-                let is_new = failed.new > failed.failure.causes.len();
-                let count = if is_new { 1 } else { failed.new };
-                join(messages(&failed.failure).take(count), ": ")
-            });
+            let message = ended
+                .failed
+                .as_ref()
+                .map(|failed| join(in_line(failed).map(first_line), ": "));
 
             let message = message.unwrap_or_default();
             let result = result.filter(|result| *result != message);

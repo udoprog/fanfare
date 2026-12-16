@@ -786,6 +786,15 @@ mod tests {
     }
 
     #[test]
+    fn lines_are_kept() {
+        check(
+            &["compiling\n  a.scss\n", "no such file\n  ╷\n1 │ x\n\n"],
+            "compiling\n  a.scss",
+            &["no such file\n  ╷\n1 │ x"],
+        );
+    }
+
+    #[test]
     fn outcome() {
         let error = Err::<(), _>(io_error()).context(spawning()).unwrap_err();
 

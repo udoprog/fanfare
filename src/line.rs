@@ -193,6 +193,26 @@ fn take_width(chars: impl Iterator<Item = char>, max: usize) -> String {
         .collect()
 }
 
+/// The first line of a message, which is what it says.
+pub(crate) fn first_line(text: &str) -> &str {
+    let first = text.split('\n').next().unwrap_or_default();
+    first.strip_suffix('\r').unwrap_or(first)
+}
+
+/// The lines of a message after its first, without the empty ones at its end.
+pub(crate) fn further_lines(text: &str) -> Vec<&str> {
+    let lines = text.split('\n').skip(1);
+    let mut lines = lines
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect::<Vec<_>>();
+
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+
+    lines
+}
+
 /// Shorten text to its end, which is what tells paths apart.
 pub(crate) fn shorten_start(text: &str, max: usize) -> String {
     if text.width() <= max {
@@ -321,6 +341,18 @@ mod tests {
             assert_eq!(line.render(None), expected);
             assert!(line.width() <= max);
         }
+    }
+
+    #[test]
+    fn lines_of_a_message() {
+        assert_eq!(first_line("one"), "one");
+        assert_eq!(further_lines("one"), Vec::<&str>::new());
+        assert_eq!(first_line("one\r\n  two\n\nthree\r\n \n\n"), "one");
+        assert_eq!(
+            further_lines("one\r\n  two\n\nthree\r\n \n\n"),
+            ["  two", "", "three"]
+        );
+        assert_eq!(further_lines("one\n\n"), Vec::<&str>::new());
     }
 
     #[test]

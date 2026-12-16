@@ -46,6 +46,9 @@ fn read_port(scope: &Scope, path: &str) -> Result<u16> {
 Write messages so that they make sense on their own, and leave the cause out of
 them. It has a line of its own.
 
+The first line of a message is what it says. Anything after a line break, such as
+the source an error is about, is shown below it as it is.
+
 ## Hints
 
 What the user can do about an error is kept apart from the error itself. `Errors`

@@ -2459,3 +2459,117 @@ fn a_group_in_a_build() {
     assert_eq!(failed.count(), 2, "{kept:?}");
     assert!(!kept.iter().any(|line| line.contains("a.md")), "{kept:?}");
 }
+
+/// An error from Sass, which shows where it is after its message.
+const SASS_ERROR: &str = "\
+no package named nope ships styles (none in this build does)
+  ╷
+1 │ @use \"pkg:nope\";
+  │ ^^^^^^^^^^^^^^^
+  ╵
+  bad.scss 1:1  root stylesheet
+";
+
+const SASS_WARNING: &str = "careful\r\n    app.scss 1:1  root stylesheet\r\n\r\n";
+
+#[test]
+fn lines_after_the_first_of_an_error_are_kept() {
+    let mut run = Run::plain();
+    let group = run.group("build", 1);
+    let site = run.task(group, "site");
+    let compiling = run.step(site, "compiling bad.scss");
+    run.fail(compiling, &failure(&[SASS_ERROR], &[]));
+    run.fail(site, &failure(&[SASS_ERROR], &[]));
+    run.end_group(group);
+
+    run.assert_kept(
+        "
+✗   0.0s compiling bad.scss · no package named nope ships styles (none in this build does)
+           ╷
+         1 │ @use \"pkg:nope\";
+           │ ^^^^^^^^^^^^^^^
+           ╵
+           bad.scss 1:1  root stylesheet
+✗   0.0s ship build site · failed
+",
+    );
+
+    let told = run
+        .renderer
+        .error(&failure(&["cannot build", SASS_ERROR], &[]));
+    run.keep(told);
+    run.assert_kept("✗  error cannot build\n");
+
+    let told = run.renderer.error(&failure(&[SASS_ERROR, "gone"], &["h"]));
+    run.keep(told);
+
+    run.assert_kept(
+        "
+✗  error no package named nope ships styles (none in this build does)
+           ╷
+         1 │ @use \"pkg:nope\";
+           │ ^^^^^^^^^^^^^^^
+           ╵
+           bad.scss 1:1  root stylesheet
+   cause gone
+Hint: h
+",
+    );
+}
+
+#[test]
+fn lines_after_the_first_of_a_cause_are_kept() {
+    let mut run = Run::plain();
+    let group = run.group("build", 2);
+    let site = run.task(group, "site");
+    let compiling = run.step(site, "compiling");
+    let failure = failure(&["cannot compile bad.scss", SASS_ERROR], &[]);
+    run.fail(compiling, &failure);
+    run.fail(site, &failure);
+    run.end_group(group);
+
+    run.assert_kept(
+        "
+✗   0.0s site compiling · cannot compile bad.scss
+   cause site no package named nope ships styles (none in this build does)
+                ╷
+              1 │ @use \"pkg:nope\";
+                │ ^^^^^^^^^^^^^^^
+                ╵
+                bad.scss 1:1  root stylesheet
+✗   0.0s site build 1/2 · failed
+✗  error site cannot compile bad.scss: no package named nope ships styles (none in this build does)
+                ╷
+              1 │ @use \"pkg:nope\";
+                │ ^^^^^^^^^^^^^^^
+                ╵
+                bad.scss 1:1  root stylesheet
+✗   0.0s ship build · 1 failed · 1 not started
+",
+    );
+}
+
+#[test]
+fn lines_after_the_first_of_a_warning_are_kept() {
+    let mut run = Run::live();
+    let group = run.group("build", 1);
+    let site = run.task(group, "site");
+    let step = run.step(site, "compiling");
+
+    for _ in 0..3 {
+        run.warn_with(step, SASS_WARNING, &["fix it"]);
+    }
+
+    run.warn(step, "careful");
+    run.ok(step, "");
+
+    run.assert_kept(
+        "
+!   warn careful
+             app.scss 1:1  root stylesheet
+Hint: fix it
+!   warn careful · 3 times
+!   warn careful
+",
+    );
+}

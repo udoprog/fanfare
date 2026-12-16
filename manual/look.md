@@ -28,6 +28,10 @@ From left to right:
 Two things have no columns. What a program printed is shown exactly as it printed it,
 and a hint starts with `Hint:`, right below what it is about.
 
+An error, a cause or a warning whose text runs over several lines, such as one which
+shows the source it is about, has its first line where it would be. The lines after
+it follow right below, indented as far as the message and otherwise as they are.
+
 ## Symbols
 
 | Symbol | Meaning | Colour |

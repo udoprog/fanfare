@@ -107,7 +107,7 @@ A note is for what nothing else fits:
 * What came out of the task or step, in a few words, is its
   [result](#a-short-result). There is only one of those.
 * If something isn't right, it is a [warning](#warnings-and-hints).
-* What a program printed is [output](#what-programs-print), which is only shown if
+* What a program printed is [output](#programs), which is only shown if
   the step fails.
 * What is mostly of interest when looking into a problem, or what a dependency has
   to say, is a [log](logs.md).

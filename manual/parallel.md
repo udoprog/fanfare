@@ -159,6 +159,9 @@ async fn stop_early(
 }
 ```
 
+A second Ctrl-C ends the application right away. So does the first one while the
+application says that it [reads input itself](questions.md#input-you-read-yourself).
+
 Any error will do. What ends with one after Ctrl-C is cancelled and didn't fail, so
 the error isn't shown. That includes the one of a program, which a terminal
 interrupts as well. Run the application with `--verbose` to see them.

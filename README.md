@@ -137,7 +137,8 @@ ends with and picks the [exit code][`App`]. Any type of error will do, and
 
 The first Ctrl-C asks your code to stop, which it finds out from
 [`Scope::interrupt`], and what then ends with an error is cancelled. The second one
-ends the program.
+ends the program, as does the first while your code [reads input
+itself][Interactive::reads_input].
 
 Logs, panics and Ctrl-C concern the whole process. Only
 [`AppBuilder::start`] installs something for them, so call it once, from `main`.
@@ -271,6 +272,7 @@ laid out for people. There is no colour in any of it, unless that was asked for.
 [`Step::run`]: https://docs.rs/fanfare/latest/fanfare/struct.Step.html#method.run
 [`Step::run_async`]: https://docs.rs/fanfare/latest/fanfare/struct.Step.html#method.run_async
 [`Step::skip`]: https://docs.rs/fanfare/latest/fanfare/struct.Step.html#method.skip
+[Interactive::reads_input]: https://docs.rs/fanfare/latest/fanfare/struct.Interactive.html#method.reads_input
 [manual]: https://udoprog.github.io/fanfare/#/manual/
 [Scope::activity]: https://docs.rs/fanfare/latest/fanfare/struct.Scope.html#method.activity
 [Scope::hint]: https://docs.rs/fanfare/latest/fanfare/struct.Scope.html#method.hint

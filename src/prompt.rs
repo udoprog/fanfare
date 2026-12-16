@@ -54,7 +54,8 @@ const INTERVAL: Duration = Duration::from_millis(50);
 /// # Ctrl-C
 ///
 /// Ctrl-C ends the question with an error. It is to be passed on, and the [`App`]
-/// then ends with the exit code 130.
+/// then ends with the exit code 130. While the application [reads input
+/// itself](Interactive::reads_input), it ends the application right away instead.
 ///
 /// # Tests
 ///
@@ -423,6 +424,12 @@ impl Scope {
     ///
     /// This doesn't fail without a terminal, since most programs can do without.
     ///
+    /// # Ctrl-C
+    ///
+    /// A program which is started gets the same Ctrl-C and handles it as it sees
+    /// fit, while the application is only asked to stop, as otherwise. Where
+    /// your own code reads input, see [`Interactive::reads_input`].
+    ///
     /// # Examples
     ///
     /// ```
@@ -517,6 +524,39 @@ pub struct Interactive(
     /// to make way.
     Option<(Scope, u64)>,
 );
+
+impl Interactive {
+    /// Say that it is your own code which reads input, and not a program.
+    ///
+    /// Until this is dropped the first Ctrl-C ends the application right away,
+    /// with the exit code 130. A blocking read of stdin would otherwise go on
+    /// until the second one. A program which handles Ctrl-C itself would be left
+    /// running, so don't use this for one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use fanfare::Scope;
+    ///
+    /// fn read_token(scope: &Scope) -> io::Result<String> {
+    ///     let _terminal = scope.interactive().reads_input();
+    ///     let mut token = String::new();
+    ///     io::stdin().read_line(&mut token)?;
+    ///     Ok(token.trim().to_owned())
+    /// }
+    /// ```
+    pub fn reads_input(self) -> Self {
+        if let Some((scope, id)) = &self.0
+            && let Some(stage) = scope.stage()
+        {
+            stage.reads_input(*id);
+        }
+
+        self
+    }
+}
 
 impl Drop for Interactive {
     fn drop(&mut self) {
@@ -804,6 +844,17 @@ impl Desk {
         self.keyboard.is_some()
     }
 
+    /// Whether the application reads input itself, see
+    /// [`Interactive::reads_input`].
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn is_reading_input(&self) -> bool {
+        self.turns
+            .lock()
+            .queue
+            .iter()
+            .any(|place| place.reads_input)
+    }
+
     /// Set the terminal up as it was, whatever is going on.
     pub(crate) fn restore(&self) {
         if let Some(keyboard) = &self.keyboard {
@@ -987,6 +1038,10 @@ impl Stage<'_> {
         turn.keep()
     }
 
+    fn reads_input(&self, id: u64) {
+        self.desk.turns.reads_input(id);
+    }
+
     fn end(&self, id: u64) {
         // A program which was killed can't do this itself.
         self.desk.restore();
@@ -1028,6 +1083,8 @@ struct Place {
     path: Arc<[NodeId]>,
     usage: Use,
     has_turn: bool,
+    /// Set by [`Interactive::reads_input`].
+    reads_input: bool,
     waker: Option<Waker>,
 }
 
@@ -1079,6 +1136,7 @@ impl Turns {
             path: path.clone(),
             usage,
             has_turn: false,
+            reads_input: false,
             waker: None,
         });
 
@@ -1106,6 +1164,14 @@ impl Turns {
         let waiting = self.lock();
         let is_another = |place: &Place| place.id != id && place.usage == Use::Program;
         waiting.in_use().any(is_another)
+    }
+
+    fn reads_input(&self, id: u64) {
+        let mut waiting = self.lock();
+
+        if let Some(place) = waiting.queue.iter_mut().find(|place| place.id == id) {
+            place.reads_input = true;
+        }
     }
 
     fn leave(&self, id: u64) {

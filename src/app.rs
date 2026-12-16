@@ -79,7 +79,8 @@ const PANICKED: u8 = 101;
 ///
 /// The first Ctrl-C only asks the application to stop. [`Parallel`] then starts
 /// nothing new, and anything else can ask [`Scope::interrupt`]. The second one
-/// ends the program right away, as does any once the application is over.
+/// ends the program right away, as does any once the application is over, or
+/// while it [reads input itself](crate::Interactive::reads_input).
 ///
 /// Work stops early by returning an error, so a task or step which ends with one
 /// after that is cancelled, and didn't fail. What the error says is only shown

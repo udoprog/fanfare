@@ -1763,6 +1763,75 @@ fn ctrl_c_ends_the_program_unless_it_can_stop() {
     assert_eq!(pressed(&presenter), Some(130));
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn ctrl_c_ends_the_program_at_once_while_it_reads_input() {
+    let fake = Fake::terminal().env("NO_COLOR", "1");
+    let (app, _) = App::new(app(), fake.outside());
+    let presenter = Arc::downgrade(&app.presenter);
+    let step = app.step("logging in");
+    let terminal = step.interactive().reads_input();
+
+    assert_eq!(native::pressed(&presenter), Some(130));
+    assert!(step.interrupt().is_set());
+    fake.assert_shown("■   0.0s ship logging in · cancelled\n");
+    drop(terminal);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn ctrl_c_only_asks_to_stop_while_a_program_has_the_terminal() {
+    let (app, _) = App::new(app(), Fake::terminal().outside());
+    let presenter = Arc::downgrade(&app.presenter);
+    let _terminal = app.interactive();
+
+    assert_eq!(native::pressed(&presenter), None);
+    assert!(app.interrupt().is_set());
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn ctrl_c_only_asks_to_stop_once_input_has_been_read() {
+    let (app, _) = App::new(app(), Fake::terminal().outside());
+    let presenter = Arc::downgrade(&app.presenter);
+    drop(app.interactive().reads_input());
+
+    assert_eq!(native::pressed(&presenter), None);
+    assert!(app.interrupt().is_set());
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn ctrl_c_ends_a_program_which_reads_piped_input() {
+    let (app, _) = App::new(app(), Fake::piped().outside());
+    let presenter = Arc::downgrade(&app.presenter);
+    let _terminal = app.interactive().reads_input();
+
+    assert_eq!(native::pressed(&presenter), Some(130));
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn ctrl_c_at_a_question_only_asks_to_stop() {
+    let (fake, user) = Fake::attended();
+
+    let code = in_time({
+        let (fake, user) = (fake.clone(), user.clone());
+
+        move || {
+            let (app, _) = App::new(app(), fake.outside());
+            let presenter = Arc::downgrade(&app.presenter);
+            user.meanwhile(move || assert_eq!(native::pressed(&presenter), None));
+            user.act([Act::Wait]);
+
+            let result = app.confirm("sure?", "pass `--yes`").ask();
+            app.end(result.map(drop))
+        }
+    });
+
+    assert_eq!(code, ExitCode::from(130));
+}
+
 #[test]
 fn many_threads() {
     let fake = Fake::terminal().env("NO_COLOR", "1");

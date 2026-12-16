@@ -135,7 +135,8 @@
 //!
 //! The first Ctrl-C asks your code to stop, which it finds out from
 //! [`Scope::interrupt`], and what then ends with an error is cancelled. The second one
-//! ends the program.
+//! ends the program, as does the first while your code [reads input
+//! itself](Interactive::reads_input).
 //!
 //! Logs, panics and Ctrl-C concern the whole process. Only
 //! [`AppBuilder::start`] installs something for them, so call it once, from `main`.

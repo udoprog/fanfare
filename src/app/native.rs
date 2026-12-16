@@ -106,7 +106,7 @@ fn show_panics(presenter: Weak<Presenter>) {
 }
 
 /// Returns the exit code if Ctrl-C is to end the program. The first one only asks
-/// the run to stop, while there is one.
+/// the run to stop, while there is one which doesn't read input itself.
 pub(super) fn pressed(presenter: &Weak<Presenter>) -> Option<i32> {
     let Some(presenter) = presenter.upgrade() else {
         return Some(i32::from(INTERRUPTED));
@@ -114,7 +114,11 @@ pub(super) fn pressed(presenter: &Weak<Presenter>) -> Option<i32> {
 
     if !presenter.is_over() && !presenter.interrupt().is_set() {
         presenter.interrupt().set();
-        return None;
+
+        // NB: A blocking read of input goes on despite the interrupt.
+        if !presenter.is_reading_input() {
+            return None;
+        }
     }
 
     Some(end_now(presenter))

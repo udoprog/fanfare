@@ -76,7 +76,8 @@ goes to a file.
 ## Ctrl-C
 
 At Ctrl-C a question ends with an error. Pass it on, as with any other. It also fails
-once the task or step it is asked in is over.
+once the task or step it is asked in is over. While your application says that it
+[reads input itself](#input-you-read-yourself), Ctrl-C ends it right away.
 
 ## In a future
 
@@ -121,3 +122,30 @@ task while you have it: if that one asks something, neither of them goes on.
 
 This doesn't fail without a terminal, since many such programs can do without. If the
 one you run can't, it says so itself.
+
+A program you start gets the same Ctrl-C and handles it as it sees fit, while your
+application is only asked to stop, as otherwise.
+
+## Input you read yourself
+
+A blocking read of stdin goes on after the first Ctrl-C, which only asks your
+application to stop, so it takes a second one to get out. Use `reads_input` to say
+that it is your own code which reads. Until what it returns is dropped, the first
+Ctrl-C then ends your application right away, with the exit code 130:
+
+```rust
+use std::io;
+
+use fanfare::Scope;
+
+fn read_token(scope: &Scope) -> io::Result<String> {
+    let _terminal = scope.interactive().reads_input();
+    let mut token = String::new();
+    io::stdin().read_line(&mut token)?;
+    Ok(token.trim().to_owned())
+}
+```
+
+Unlike a question, this also reads input which is piped in. Don't use it for a program
+which handles Ctrl-C itself, such as a REPL, which would be left running after your
+application has ended.

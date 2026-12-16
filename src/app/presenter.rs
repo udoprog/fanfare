@@ -90,6 +90,11 @@ impl Presenter {
         &self.interrupt
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn is_reading_input(&self) -> bool {
+        self.desk.is_reading_input()
+    }
+
     /// Show what changes by itself, such as durations. This is to be called all
     /// the time while live, and else about once each second.
     pub(super) fn tick(&self) {

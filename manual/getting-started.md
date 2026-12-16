@@ -168,9 +168,11 @@ only dropped puts the terminal in order and shows no error.
 ## Ctrl-C
 
 The first Ctrl-C only asks your application to stop, and the second one ends it
-right away. Your code finds out from `scope.interrupt()`, and stops early by
-returning an error. The example above goes on regardless, so see [Many tasks at
-once](parallel.md#ctrl-c) for how to do better.
+right away. The first one does so too while your application says that
+it [reads input itself](questions.md#input-you-read-yourself). Your code finds out
+from `scope.interrupt()`, and stops early by returning an error. The example above
+goes on regardless, so see [Many tasks at once](parallel.md#ctrl-c) for how to do
+better.
 
 ## Async
 

@@ -53,7 +53,8 @@ cargo add fanfare --no-default-features
 ```
 
 Add `--features tracing01` for `tracing` alone. Without either, `RUST_LOG` has no
-effect, and `--debug` and `--trace` are the same as `--verbose`.
+effect, and `--debug` and `--trace` only add [lookups](feedback.md#programs) to what
+`--verbose` shows.
 
 ## Which task it is from
 

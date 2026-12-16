@@ -114,8 +114,8 @@
 //!   [`Watch`].
 //! * **Feedback** is about the task or step of the scope it is given to:
 //!   [`activity`][Scope::activity], [`progress`][Scope::progress],
-//!   [`output`][Scope::output], [`note`][Scope::note], [`warning`][Scope::warning],
-//!   [`hint`][Scope::hint] and more.
+//!   [`output`][Scope::output], [`note`][Scope::note], the [`program`][Scope::program]s
+//!   it runs, [`warning`][Scope::warning], [`hint`][Scope::hint] and more.
 //! * An **outcome** is how a step or task ended: ok, failed, skipped with a reason
 //!   (see [`Step::skip`] and [`Scope::skip_task`]), or cancelled. [`Scope::result`]
 //!   adds what came out of it in a few words.
@@ -263,6 +263,7 @@ mod log;
 mod model;
 mod output;
 mod parallel;
+mod program;
 mod prompt;
 mod render;
 mod report;
@@ -279,6 +280,7 @@ pub use self::error::Error;
 pub use self::log::LogLayer;
 pub use self::output::{Cell, Data, Diff, List, Meaning, Printable, Table, Text};
 pub use self::parallel::{Interrupt, Outcome, Outcomes, Parallel};
+pub use self::program::{Exit, Process, Program};
 pub use self::prompt::{Confirm, Input, Interactive, Secret};
 pub use self::report::{AnyError, Errors, Report};
 pub use self::settings::{Accent, ColorChoice, Flags, Stream};

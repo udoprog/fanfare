@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use because::Context;
 use clap::Parser;
-use fanfare::{App, AppBuilder, Errors, Flags, Scope};
+use fanfare::{App, AppBuilder, Errors, Exit, Flags, Scope};
 
 /// Deploy every service.
 #[derive(Parser)]
@@ -117,18 +117,22 @@ fn deploy(scope: &Scope, service: Service) -> Result<(), Error> {
 }
 
 fn build(scope: &Scope, service: &Service) -> Result<(), Error> {
+    let cargo = scope.program("cargo", ["build", "--release"]).start();
+
     for n in 0..service.crates {
         scope.progress(n, service.crates);
         work(scope, 60)?;
     }
 
     if service.state == State::Broken {
-        scope.output(COMPILER);
+        cargo.output(COMPILER);
+        cargo.end(Exit::Code(101));
         return Err(Error::from(Message::Exited { code: 101 })).context(Message::Compiling {
             name: service.name.to_owned(),
         });
     }
 
+    cargo.end(Exit::Code(0));
     Ok(())
 }
 

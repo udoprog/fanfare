@@ -116,8 +116,8 @@ Everything goes through handles, which you pass around like any other value.
   [`Watch`].
 * **Feedback** is about the task or step of the scope it is given to:
   [`activity`][Scope::activity], [`progress`][Scope::progress],
-  [`output`][Scope::output], [`note`][Scope::note], [`warning`][Scope::warning],
-  [`hint`][Scope::hint] and more.
+  [`output`][Scope::output], [`note`][Scope::note], the [`program`][Scope::program]s
+  it runs, [`warning`][Scope::warning], [`hint`][Scope::hint] and more.
 * An **outcome** is how a step or task ended: ok, failed, skipped with a reason
   (see [`Step::skip`] and [`Scope::skip_task`]), or cancelled. [`Scope::result`]
   adds what came out of it in a few words.
@@ -278,6 +278,7 @@ laid out for people. There is no colour in any of it, unless that was asked for.
 [Scope::hint]: https://docs.rs/fanfare/latest/fanfare/struct.Scope.html#method.hint
 [Scope::note]: https://docs.rs/fanfare/latest/fanfare/struct.Scope.html#method.note
 [Scope::output]: https://docs.rs/fanfare/latest/fanfare/struct.Scope.html#method.output
+[Scope::program]: https://docs.rs/fanfare/latest/fanfare/struct.Scope.html#method.program
 [Scope::progress]: https://docs.rs/fanfare/latest/fanfare/struct.Scope.html#method.progress
 [Scope::warning]: https://docs.rs/fanfare/latest/fanfare/struct.Scope.html#method.warning
 [testing::Recorder]: https://docs.rs/fanfare/latest/fanfare/testing/struct.Recorder.html

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use fanfare::{App, AppBuilder, Flags, Scope, host};
+use fanfare::{App, AppBuilder, Exit, Flags, Scope, host};
 
 /// Deploy a service.
 #[derive(Parser)]
@@ -23,8 +23,15 @@ pub struct Args {
     flags: Flags,
 }
 
-const CRATES: [&str; 8] = [
-    "libc", "syn", "serde", "bytes", "tokio", "hyper", "rustls", "web",
+const CRATES: [(&str, &str); 8] = [
+    ("libc", "0.2.180"),
+    ("syn", "2.0.111"),
+    ("serde", "1.0.228"),
+    ("bytes", "1.11.0"),
+    ("tokio", "1.48.0"),
+    ("hyper", "1.8.1"),
+    ("rustls", "0.23.35"),
+    ("web", "0.1.0"),
 ];
 
 const ASSETS: [&str; 5] = [
@@ -66,12 +73,16 @@ fn deploy(scope: &Scope) -> Result<()> {
 
 fn build(scope: &Scope) -> Result<()> {
     scope.step("compiling").run(|scope| {
-        for (n, name) in CRATES.iter().enumerate() {
+        let cargo = scope.program("cargo", ["build", "--release"]).start();
+
+        for (n, (name, version)) in CRATES.iter().enumerate() {
             scope.progress(n, CRATES.len());
             scope.activity(name);
+            cargo.output(format!("   Compiling {name} v{version}\n"));
             work(scope, 350)?;
         }
 
+        cargo.end(Exit::Code(0));
         scope.result(format_args!("{} crates", CRATES.len()));
         anyhow::Ok(())
     })?;

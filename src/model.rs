@@ -28,6 +28,7 @@ use crate::error::Error;
 use crate::host::Host;
 use crate::output::Printed;
 use crate::parallel::Interrupt;
+use crate::program::Exit;
 use crate::prompt::{Asking, Stage};
 use crate::report::Errors;
 use crate::settings::Stream;
@@ -46,6 +47,10 @@ impl fmt::Display for NodeId {
     }
 }
 
+/// Identifies a program which was run. No two of a sink are the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct ProgramId(u64);
+
 /// Gives out the ids for one sink.
 #[derive(Debug, Default)]
 pub(crate) struct Ids(AtomicU64);
@@ -57,6 +62,10 @@ impl Ids {
 
     pub(crate) fn node(&self) -> NodeId {
         NodeId(self.next())
+    }
+
+    pub(crate) fn program(&self) -> ProgramId {
+        ProgramId(self.next())
     }
 
     fn next(&self) -> u64 {
@@ -245,6 +254,41 @@ pub(crate) enum Change {
         node: Option<NodeId>,
         printed: Printed,
     },
+    /// A program was started by the application.
+    ProgramStarted {
+        id: ProgramId,
+        /// The task or step which runs it, or `None` outside of one.
+        node: Option<NodeId>,
+        invocation: Invocation,
+    },
+    /// What a program printed, in the same way as [`Feedback::Output`].
+    ProgramOutput { id: ProgramId, output: Vec<u8> },
+    /// A program is over, which it also is once what runs it is.
+    ProgramEnded {
+        id: ProgramId,
+        /// `None` if it wasn't told how, as when it was cancelled.
+        exit: Option<Exit>,
+    },
+}
+
+/// A program, as it was run.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Invocation {
+    pub(crate) program: String,
+    pub(crate) args: Vec<String>,
+    /// Where it runs, if that was said.
+    pub(crate) host: Option<String>,
+    pub(crate) importance: Importance,
+}
+
+/// How much a program is of interest to the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Importance {
+    /// It only looks something up.
+    Lookup,
+    Ordinary,
+    /// The user asked for it to be run.
+    Wanted,
 }
 
 #[derive(Clone, Debug, PartialEq)]

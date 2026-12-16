@@ -61,6 +61,7 @@ Nothing is said by colour alone. Without it the symbols and words are the same.
 | `cause` | Why the line above it happened. |
 | `at` | Where a finding is: the file, line and column. |
 | `note` | More about a task, step or finding. |
+| `run` | A program which is run. |
 | `info`, `debug`, `trace` | A [log](logs.md). |
 | `ask` | A [question](questions.md). |
 
@@ -99,6 +100,29 @@ and watches below it, without a symbol or a time:
 ```
 
 A long list of paths is cut short, and ends with how many more there are.
+
+## Programs
+
+With `--verbose`, a program which is run is shown when it starts and when it ends, with
+what it printed in between:
+
+```text
+     run building › compiling › cargo build --release
+   Compiling libc v0.2.180
+   Compiling syn v2.0.111
+   Compiling serde v1.0.228
+   Compiling bytes v1.11.0
+   Compiling tokio v1.48.0
+   Compiling hyper v1.8.1
+   Compiling rustls v0.23.35
+   Compiling web v0.1.0
+✓   2.8s building › compiling › cargo build --release
+```
+
+It is quoted so that it can be pasted into a shell, and followed by `on` and a host if
+it ran on another one. If it didn't exit with 0, its last line says how it ended, such
+as `exit code 101`, `signal 9` or `cancelled`. While several tasks run, what it printed
+follows its last line instead.
 
 ## When it is over
 

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use super::state::{Ended, EndedGroup, EndedNode, State};
+use super::state::{Ended, EndedGroup, EndedNode, EndedProgram, State};
 use super::{Change, Failure, Feedback, GroupId, LogEvent, NodeId};
 use crate::diagnostic::Diagnostic;
 use crate::output::Printed;
@@ -32,6 +32,9 @@ pub(crate) struct Described {
     pub(crate) nodes: Vec<EndedNode>,
     /// Feedback outside of any task, in the order it arrived.
     pub(crate) outside: Vec<Feedback>,
+    /// The programs run outside of any task, in the order they ended. Those of a
+    /// task or step are with it.
+    pub(crate) programs: Vec<EndedProgram>,
     /// Log events in the order they arrived, with the task or step they
     /// happened in.
     pub(crate) logs: Vec<(Option<NodeId>, LogEvent)>,
@@ -112,6 +115,10 @@ impl Record {
             match ended {
                 Ended::Node(node) => described.nodes.push(*node),
                 Ended::Group(group) => described.groups.push(group),
+                Ended::Program(program) if program.program.node.is_none() => {
+                    described.programs.push(*program);
+                }
+                Ended::Program(..) => {}
             }
         }
 

@@ -6,7 +6,7 @@ that of `anyhow`.
 
 An error is taken apart into what went wrong, why, and what the user can do about
 it. This is one from the `deploy_all` example, where the program which failed also
-[printed](feedback.md#what-programs-print) something:
+[printed](feedback.md#programs) something:
 
 ```text
 ✗   1.8s api     building · cannot compile `api`

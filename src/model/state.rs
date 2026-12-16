@@ -3,8 +3,12 @@
 use std::iter;
 use std::time::Duration;
 
-use super::{Change, Failure, Feedback, GroupId, NodeId, Outcome, Progress, Route, Warning};
+use super::{
+    Change, Failure, Feedback, GroupId, Invocation, NodeId, Outcome, ProgramId, Progress, Route,
+    Warning,
+};
 use crate::diagnostic::Severity;
+use crate::program::Exit;
 
 /// How many tasks of a group, or steps of a task or step, there have been.
 ///
@@ -198,8 +202,12 @@ pub(crate) struct Node {
     /// The names of the steps leading to the one it was in when that was
     /// cancelled, if nothing was started since.
     pub(crate) cancelled_in: Option<Vec<String>>,
-    /// The output and hints of steps in it which were cancelled.
+    /// The programs it ran which are over, in the order they ended.
+    pub(crate) programs: Vec<EndedProgram>,
+    /// The output and hints of steps in it which were cancelled, and the
+    /// programs of those which printed something.
     pub(crate) cancelled_output: Vec<u8>,
+    pub(crate) cancelled_programs: Vec<EndedProgram>,
     pub(crate) cancelled_hints: Vec<String>,
     /// Why this task or build is skipped, if it said so while it was running.
     skipped: Option<String>,
@@ -239,7 +247,9 @@ impl Node {
             not_started: 0,
             found: Found::default(),
             cancelled_in: None,
+            programs: Vec::new(),
             cancelled_output: Vec::new(),
+            cancelled_programs: Vec::new(),
             cancelled_hints: Vec::new(),
             skipped: None,
             cancelled_by: None,
@@ -323,6 +333,13 @@ impl Node {
                 self.failures.append(&mut step.failures);
                 self.cancelled_output.extend_from_slice(&step.output);
                 self.cancelled_output.extend(&step.cancelled_output);
+
+                for program in step.programs.iter().chain(&step.cancelled_programs) {
+                    if !program.program.output.is_empty() {
+                        self.cancelled_programs.push(program.clone());
+                    }
+                }
+
                 self.cancelled_hints.extend_from_slice(&step.hints);
                 self.cancelled_hints
                     .extend_from_slice(&step.cancelled_hints);
@@ -386,11 +403,38 @@ pub(crate) fn messages(failure: &Failure) -> impl Iterator<Item = &str> {
         .map(String::as_str)
 }
 
+/// A program which was started in a task or step, or outside of one.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Program {
+    pub(crate) id: ProgramId,
+    pub(crate) invocation: Invocation,
+    /// The task or step which runs it.
+    pub(crate) node: Option<NodeId>,
+    /// The outermost group that is in.
+    pub(crate) group: Option<GroupId>,
+    /// The task, and the names of the steps leading to what runs it.
+    pub(crate) task: Option<String>,
+    pub(crate) path: Vec<String>,
+    pub(crate) started: Duration,
+    /// Everything it printed so far.
+    pub(crate) output: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EndedProgram {
+    pub(crate) program: Program,
+    /// `None` if it wasn't told how, such as when it was cancelled.
+    pub(crate) exit: Option<Exit>,
+    pub(crate) took: Duration,
+}
+
 /// Something which is over, and no longer part of the state.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Ended {
     Node(Box<EndedNode>),
     Group(EndedGroup),
+    /// It is also with the task or step which ran it, if that was running.
+    Program(Box<EndedProgram>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -433,6 +477,8 @@ pub(crate) struct State {
     /// always comes after what it is a part of.
     groups: Vec<Group>,
     nodes: Vec<Node>,
+    /// In the order they were started.
+    programs: Vec<Program>,
     /// What was found while no group was running.
     found: Found,
 }
@@ -537,6 +583,17 @@ impl State {
                 }
             }
             Change::Diagnostic { node, diagnostic } => self.found(node, diagnostic.severity),
+            Change::ProgramStarted {
+                id,
+                node,
+                invocation,
+            } => self.start_program(id, node, invocation, now),
+            Change::ProgramOutput { id, output } => {
+                if let Some(program) = self.programs.iter_mut().find(|p| p.id == id) {
+                    program.output.extend(output);
+                }
+            }
+            Change::ProgramEnded { id, exit } => ended.extend(self.end_program(id, exit, now)),
             Change::Log { .. } | Change::Printed { .. } => {}
         }
 
@@ -549,6 +606,10 @@ impl State {
 
         for id in self.groups().map(|g| g.id).collect::<Vec<_>>() {
             self.end_group(id, now, &mut ended);
+        }
+
+        for id in self.programs.iter().map(|p| p.id).collect::<Vec<_>>() {
+            ended.extend(self.end_program(id, None, now));
         }
 
         ended
@@ -603,6 +664,15 @@ impl State {
 
     pub(crate) fn node(&self, id: NodeId) -> Option<&Node> {
         self.nodes.iter().find(|n| n.id == id)
+    }
+
+    pub(crate) fn program(&self, id: ProgramId) -> Option<&Program> {
+        self.programs.iter().find(|p| p.id == id)
+    }
+
+    /// The programs which `node` runs, in the order they were started.
+    pub(crate) fn programs_in(&self, node: NodeId) -> impl Iterator<Item = &Program> {
+        self.programs.iter().filter(move |p| p.node == Some(node))
     }
 
     /// Whether a step of `id` failed with `failure` already, or with what caused
@@ -677,6 +747,67 @@ impl State {
         }
     }
 
+    fn start_program(
+        &mut self,
+        id: ProgramId,
+        node: Option<NodeId>,
+        invocation: Invocation,
+        now: Duration,
+    ) {
+        if self.programs.iter().any(|p| p.id == id) {
+            return;
+        }
+
+        let mut program = Program {
+            id,
+            invocation,
+            node,
+            group: None,
+            task: None,
+            path: Vec::new(),
+            started: now,
+            output: Vec::new(),
+        };
+
+        if let Some(node) = node {
+            let Some(node) = self.node(node) else {
+                return;
+            };
+
+            program.group = Some(node.group);
+            program.task = Some(node.task.clone());
+            program.path.clone_from(&node.path);
+        }
+
+        self.programs.push(program);
+    }
+
+    fn end_program(&mut self, id: ProgramId, exit: Option<Exit>, now: Duration) -> Option<Ended> {
+        let index = self.programs.iter().position(|p| p.id == id)?;
+        let program = self.programs.remove(index);
+        let took = now.saturating_sub(program.started);
+        let ended = EndedProgram {
+            program,
+            exit,
+            took,
+        };
+
+        if let Some(node) = ended.program.node.and_then(|id| self.node_mut(id)) {
+            node.programs.push(ended.clone());
+        }
+
+        Some(Ended::Program(Box::new(ended)))
+    }
+
+    /// Cancel the programs which `node` still runs.
+    fn end_programs_in(&mut self, node: NodeId, now: Duration, ended: &mut Vec<Ended>) {
+        let programs = self.programs_in(node).map(|p| p.id).collect::<Vec<_>>();
+
+        for id in programs {
+            ended.extend(self.end_program(id, None, now));
+        }
+    }
+
     fn end_group(&mut self, id: GroupId, now: Duration, ended: &mut Vec<Ended>) {
         let tasks = self
             .nodes
@@ -730,10 +861,12 @@ impl State {
         // Backwards, so that each ends before what it is a part of.
         for step in inside.into_iter().skip(1).rev() {
             self.take_groups_in(step, now, ended);
+            self.end_programs_in(step, now, ended);
             ended.extend(self.take_node(step, Outcome::Cancelled, None, now));
         }
 
         self.take_groups_in(id, now, ended);
+        self.end_programs_in(id, now, ended);
         ended.extend(self.take_node(id, outcome, took, now));
     }
 
@@ -898,7 +1031,7 @@ mod tests {
 
             match ended.remove(0) {
                 Ended::Node(node) => *node,
-                Ended::Group(group) => panic!("{group:?}"),
+                ended => panic!("{ended:?}"),
             }
         }
 
@@ -922,6 +1055,11 @@ mod tests {
             .map(|ended| match ended {
                 Ended::Node(n) => (n.node.name(), Some(&n.outcome), n.took.as_millis()),
                 Ended::Group(g) => (g.group.name.as_str(), None, g.took.as_millis()),
+                Ended::Program(p) => (
+                    p.program.invocation.program.as_str(),
+                    None,
+                    p.took.as_millis(),
+                ),
             })
             .collect()
     }
@@ -953,6 +1091,72 @@ mod tests {
         assert_eq!(names(&run), ["b"]);
         assert_eq!(run.active(a), [""; 0]);
         assert_eq!(run.active(b), ["two"]);
+    }
+
+    fn program(run: &mut Run, node: Option<NodeId>, name: &str) -> ProgramId {
+        let id = run.ids.program();
+
+        let invocation = Invocation {
+            program: name.to_owned(),
+            args: Vec::new(),
+            host: None,
+            importance: super::super::Importance::Ordinary,
+        };
+
+        let started = Change::ProgramStarted {
+            id,
+            node,
+            invocation,
+        };
+
+        assert_eq!(run.apply(started), []);
+        id
+    }
+
+    #[test]
+    fn programs_end_with_what_runs_them() {
+        let mut run = Run::new();
+        let group = run.group("group", None);
+        let task = run.task(group, "task");
+        let step = run.step(task, "step");
+        let done = program(&mut run, Some(step), "done");
+        let printed = program(&mut run, Some(step), "printed");
+        program(&mut run, Some(step), "quiet");
+        let outside = program(&mut run, None, "outside");
+        let unknown = run.ids.node();
+        let ignored = program(&mut run, Some(unknown), "ignored");
+        assert!(run.state.program(ignored).is_none());
+
+        run.wait(100);
+        let output = b"printed\n".to_vec();
+        run.apply(Change::ProgramOutput {
+            id: printed,
+            output,
+        });
+        let exit = Some(Exit::Code(0));
+        let ended = run.apply(Change::ProgramEnded { id: done, exit });
+        assert_eq!(told(&ended), [("done", None, 100)]);
+
+        // The task fails, which cancels the step and what it runs.
+        run.wait(100);
+        let ended = run.end(task, Outcome::Failed(None));
+        let names = [("printed", None, 200), ("quiet", None, 200)];
+        assert_eq!(told(&ended)[..2], names);
+
+        let [.., Ended::Node(step), Ended::Node(task)] = &ended[..] else {
+            panic!("{ended:?}");
+        };
+
+        let exits = step.node.programs.iter().map(|p| p.exit);
+        assert_eq!(exits.collect::<Vec<_>>(), [exit, None, None]);
+
+        let cancelled = task.node.cancelled_programs.iter();
+        let cancelled = cancelled.map(|p| p.program.invocation.program.as_str());
+        assert_eq!(cancelled.collect::<Vec<_>>(), ["printed"]);
+
+        assert!(run.state.program(outside).is_some());
+        let ended = run.state.end_all(run.now);
+        assert_eq!(told(&ended), [("group", None, 200), ("outside", None, 200)]);
     }
 
     #[test]

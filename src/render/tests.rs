@@ -166,6 +166,51 @@ impl Run {
         self.end(id, Outcome::Failed(Some(failure.clone())));
     }
 
+    fn program(
+        &mut self,
+        node: impl Into<Option<NodeId>>,
+        command: &[&str],
+        importance: Importance,
+    ) -> ProgramId {
+        self.program_on(node, command, None, importance)
+    }
+
+    fn program_on(
+        &mut self,
+        node: impl Into<Option<NodeId>>,
+        command: &[&str],
+        host: Option<&str>,
+        importance: Importance,
+    ) -> ProgramId {
+        let id = self.ids.program();
+        let (program, args) = command.split_first().unwrap();
+
+        let invocation = Invocation {
+            program: (*program).to_owned(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            host: host.map(str::to_owned),
+            importance,
+        };
+
+        let node = node.into();
+        self.apply(Change::ProgramStarted {
+            id,
+            node,
+            invocation,
+        });
+        id
+    }
+
+    fn printed(&mut self, id: ProgramId, output: &str) {
+        let output = output.as_bytes().to_vec();
+        self.apply(Change::ProgramOutput { id, output });
+    }
+
+    fn exit(&mut self, id: ProgramId, exit: impl Into<Option<Exit>>) {
+        let exit = exit.into();
+        self.apply(Change::ProgramEnded { id, exit });
+    }
+
     fn end_group(&mut self, id: GroupId) {
         self.apply(Change::GroupEnded { id });
         let last = self.renderer.take_last();
@@ -2938,6 +2983,251 @@ fn lines_after_the_first_of_a_warning_are_kept() {
 Hint: fix it
 !   warn careful · 3 times
 !   warn careful
+",
+    );
+}
+
+/// One task which builds with a program, and looks up what it builds.
+fn build_web(mut run: Run) -> Run {
+    let group = run.group("deploy", 1);
+    let web = run.task(group, "web");
+    let building = run.step(web, "building");
+    let head = run.program(building, &["git", "rev-parse", "HEAD"], Importance::Lookup);
+    run.printed(head, "5f2a91c0\n");
+    run.at(100);
+    run.exit(head, Exit::Code(0));
+    let cargo = run.program(
+        building,
+        &["cargo", "build", "--release"],
+        Importance::Ordinary,
+    );
+    run.printed(cargo, "   Compiling web v0.1.0\n    Finished ");
+    run.printed(cargo, "`release`\n");
+    run.at(1900);
+    run.exit(cargo, Exit::Code(0));
+    run.at(2000);
+    run.ok(building, "");
+    run.ok(web, "");
+    run.end_group(group);
+    run
+}
+
+#[test]
+fn programs_are_shown_with_verbose() {
+    build_web(Run::new(false, Verbosity::Verbose)).assert_kept(
+        "
+     run building › cargo build --release
+   Compiling web v0.1.0
+    Finished `release`
+✓   1.8s building › cargo build --release
+✓   2.0s building
+✓   2.0s ship deploy web
+",
+    );
+}
+
+#[test]
+fn lookups_are_shown_with_debug() {
+    build_web(Run::new(false, Verbosity::Debug)).assert_kept(
+        "
+     run building › git rev-parse HEAD
+5f2a91c0
+✓   0.1s building › git rev-parse HEAD
+     run building › cargo build --release
+   Compiling web v0.1.0
+    Finished `release`
+✓   1.8s building › cargo build --release
+✓   2.0s building
+✓   2.0s ship deploy web
+",
+    );
+}
+
+#[test]
+fn programs_are_not_shown_otherwise() {
+    build_web(Run::plain()).assert_kept(
+        "
+✓   2.0s building
+✓   2.0s ship deploy web
+",
+    );
+
+    build_web(Run::new(false, Verbosity::Quiet)).assert_kept("");
+}
+
+#[test]
+fn programs_can_be_shown_always() {
+    for (verbosity, expected) in [
+        (
+            Verbosity::Normal,
+            "
+     run cargo run -- 'a b'
+✗   0.4s cargo run -- 'a b' · exit code 2
+✓   0.5s ship run
+",
+        ),
+        (Verbosity::Quiet, ""),
+    ] {
+        let mut run = Run::new(false, verbosity);
+        let group = run.group("run", 1);
+        let task = run.task(group, "run");
+        let cargo = run.program(task, &["cargo", "run", "--", "a b"], Importance::Wanted);
+        run.printed(cargo, "usage: app\n");
+        run.at(400);
+        run.exit(cargo, Exit::Code(2));
+        run.at(500);
+        run.ok(task, "");
+        run.end_group(group);
+        run.assert_kept(expected);
+    }
+}
+
+#[test]
+fn how_programs_ended() {
+    let mut run = Run::new(false, Verbosity::Verbose);
+    let group = run.group("restart", 1);
+    let task = run.task(group, "restart");
+    let one = run.program_on(
+        task,
+        &["systemctl", "restart", "web"],
+        Some("moore"),
+        Importance::Ordinary,
+    );
+    let two = run.program(task, &["sleep", "9"], Importance::Ordinary);
+    run.at(300);
+    run.exit(one, Exit::Signal(9));
+    run.exit(two, Exit::Unknown);
+    let three = run.program(task, &["sleep", "1"], Importance::Ordinary);
+    run.at(400);
+    run.ok(task, "");
+    // NB: It was already cancelled.
+    run.exit(three, Exit::Code(0));
+    run.end_group(group);
+
+    run.assert_kept(
+        "
+     run systemctl restart web on moore
+     run sleep 9
+✗   0.3s systemctl restart web on moore · signal 9
+    0.3s sleep 9 · exit unknown
+     run sleep 1
+■   0.1s sleep 1 · cancelled
+✓   0.4s ship restart
+",
+    );
+}
+
+#[test]
+fn output_of_programs_is_shown_if_a_step_fails() {
+    let mut run = Run::plain();
+    let group = run.group("deploy", 2);
+    let api = run.task(group, "api");
+    let web = run.task(group, "web");
+    let building = run.step(api, "building");
+    let compiling = run.step(building, "compiling");
+    let quiet = run.program(compiling, &["cargo", "fetch"], Importance::Ordinary);
+    run.exit(quiet, Exit::Code(0));
+    let head = run.program(building, &["git", "rev-parse", "HEAD"], Importance::Lookup);
+    run.printed(head, "5f2a91c0\n");
+    run.exit(head, Exit::Code(0));
+    let cargo = run.program(
+        compiling,
+        &["cargo", "build", "--release"],
+        Importance::Ordinary,
+    );
+    run.printed(cargo, COMPILER);
+    run.at(1800);
+    run.exit(cargo, Exit::Code(101));
+    run.fail(compiling, &cannot_compile());
+
+    run.assert_kept(
+        "
+✗   1.8s api building › compiling · cannot compile `api`
+   cause api `cargo build --release` exited with 101
+     run api cargo build --release · exit code 101
+error[E0432]: unresolved import `crate::queue::Retry`
+ --> api/src/jobs.rs:4:5
+  |
+4 | use crate::queue::Retry;
+  |     ^^^^^^^^^^^^^^^^^^^ no `Retry` in `queue`
+
+error: could not compile `api` (lib) due to 1 previous error
+Hint: run `ship build api` to build it without deploying
+",
+    );
+
+    // What a step which was cancelled printed is told with what it is a part of.
+    let packing = run.step(web, "packing");
+    let tar = run.program(packing, &["tar", "-c", "dist"], Importance::Ordinary);
+    run.printed(tar, "tar: dist: Cannot stat\n");
+    run.at(2000);
+    run.fail(web, &failure(&["cannot pack `web`"], &[]));
+
+    run.assert_kept(
+        "
+✗   2.0s web deploy 1/2 · cannot pack `web`
+     run web packing › tar -c dist · cancelled
+tar: dist: Cannot stat
+",
+    );
+}
+
+#[test]
+fn verbose_output_of_programs_is_not_told_twice() {
+    let mut run = Run::new(false, Verbosity::Verbose);
+    let group = run.group("deploy", 2);
+    let api = run.task(group, "api");
+    let cargo = run.program(api, &["cargo", "build"], Importance::Ordinary);
+    run.printed(cargo, "error: could not compile\n");
+    run.at(1000);
+    run.exit(cargo, Exit::Code(101));
+    run.fail(api, &failure(&["cannot compile `api`"], &[]));
+
+    run.assert_kept(
+        "
+     run api cargo build
+✗   1.0s api cargo build · exit code 101
+error: could not compile
+✗   1.0s api deploy 1/2 · cannot compile `api`
+",
+    );
+}
+
+#[test]
+fn a_program_which_is_shown_is_what_a_step_is_on() {
+    let mut run = Run::live();
+    let group = run.group("deploy", 1);
+    let web = run.task(group, "web");
+    let building = run.step(web, "building");
+    let _head = run.program(building, &["git", "rev-parse", "HEAD"], Importance::Lookup);
+    run.at(1200);
+    run.assert_drawn(ROOM, "▸   1.2s building\n⠹   1.2s ship deploy web\n");
+
+    let _cargo = run.program(building, &["cargo", "build"], Importance::Wanted);
+    run.at(1300);
+
+    run.assert_drawn(
+        ROOM,
+        "
+▸   1.3s building · cargo build
+⠸   1.3s ship deploy web
+",
+    );
+}
+
+#[test]
+fn programs_outside_of_any_task() {
+    let mut run = Run::new(false, Verbosity::Verbose);
+    let git = run.program(None, &["git", "fetch"], Importance::Ordinary);
+    run.printed(git, "From github.com:udoprog/fanfare\n");
+    run.at(700);
+    run.exit(git, Exit::Code(0));
+
+    run.assert_kept(
+        "
+     run git fetch
+From github.com:udoprog/fanfare
+✓   0.7s git fetch
 ",
     );
 }

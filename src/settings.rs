@@ -134,14 +134,15 @@ pub enum Stream {
 /// | When | Shown |
 /// |---|---|
 /// | `--trace` | debug and trace logs of the application |
-/// | `--debug` | debug logs of the application |
-/// | `--verbose` | every step, and what programs print even if they succeed |
+/// | `--debug` | debug logs of the application, and programs which only look something up |
+/// | `--verbose` | every step, and the programs which are run and what they print even if they succeed |
 /// | `--quiet` | only what is wrong, and results |
 /// | otherwise | what is worth knowing |
 ///
 /// `RUST_LOG` wins over these for the logs it is about, see
 /// [`App`](crate::App#logs). Without the `tracing01` feature there are no logs, so
-/// it has no effect, and `--debug` and `--trace` only do what `--verbose` does.
+/// it has no effect, and `--debug` and `--trace` only add lookups to what `--verbose`
+/// does.
 ///
 /// # Examples
 ///
@@ -189,10 +190,10 @@ pub struct Flags {
     /// Only show what is wrong, and results.
     #[cfg_attr(feature = "clap", arg(long, short, global = true))]
     pub quiet: bool,
-    /// Show every step, and what programs print.
+    /// Show every step, and the programs which are run and what they print.
     #[cfg_attr(feature = "clap", arg(long, short, global = true))]
     pub verbose: bool,
-    /// Show debug logs.
+    /// Show debug logs, and programs which only look something up.
     #[cfg_attr(feature = "clap", arg(long, global = true))]
     pub debug: bool,
     /// Show trace logs.

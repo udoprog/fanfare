@@ -114,10 +114,11 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::error::Error;
 use crate::log::LogLayer;
 use crate::model::record::{self, Record};
-use crate::model::state::Kind;
+use crate::model::state::{EndedProgram, Kind};
 use crate::model::{self, Change, Failure, Feedback, Ids, LogEvent, NodeId, Progress, Sink};
 use crate::output::{Cell, Data, Diff, List, Meaning, Printed, Table, Text};
 use crate::parallel::Interrupt;
+use crate::program::{Exit, command_line};
 use crate::prompt::Asking;
 use crate::report::Errors;
 
@@ -500,6 +501,8 @@ pub struct Described {
     groups: Vec<GroupData>,
     nodes: Vec<NodeData>,
     outside: Vec<Feedback>,
+    /// Those which were run outside of any task.
+    programs: Vec<ProgramData>,
     logs: Vec<LogData>,
     diagnostics: Vec<DiagnosticData>,
     questions: Vec<QuestionData>,
@@ -530,10 +533,30 @@ struct NodeData {
     activity: Option<String>,
     progress: Option<Progress>,
     output: Vec<u8>,
+    programs: Vec<ProgramData>,
     warnings: Vec<model::Warning>,
     notes: Vec<String>,
     hints: Vec<String>,
     result: Option<String>,
+}
+
+/// How long it took is left out, so that it makes no difference to whether
+/// recordings are the same.
+#[derive(Clone, PartialEq)]
+struct ProgramData {
+    invocation: model::Invocation,
+    exit: Option<Exit>,
+    output: Vec<u8>,
+}
+
+impl ProgramData {
+    fn new(ended: EndedProgram) -> Self {
+        Self {
+            invocation: ended.program.invocation,
+            exit: ended.exit,
+            output: ended.program.output,
+        }
+    }
 }
 
 impl NodeData {
@@ -616,6 +639,7 @@ impl Described {
                         activity: node.activity,
                         progress: node.progress,
                         output: node.output,
+                        programs: node.programs.into_iter().map(ProgramData::new).collect(),
                         warnings: node.warnings,
                         notes: node.notes,
                         hints: node.hints,
@@ -624,6 +648,11 @@ impl Described {
                 })
                 .collect(),
             outside: described.outside,
+            programs: described
+                .programs
+                .into_iter()
+                .map(ProgramData::new)
+                .collect(),
             logs: described
                 .logs
                 .into_iter()
@@ -829,6 +858,31 @@ impl Described {
         });
 
         nodes.chain(outside).collect()
+    }
+
+    /// Every program which was run, no matter where.
+    ///
+    /// Those of tasks and steps come first, in the order these were started and
+    /// then in the order they ended. See [`DescribedNode::programs`] for those of
+    /// one task or step.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Exit, testing};
+    ///
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.program("git", ["fetch"]).start().end(Exit::Code(0));
+    /// });
+    ///
+    /// assert_eq!(described.programs()[0].args(), ["fetch"]);
+    /// ```
+    pub fn programs(&self) -> Vec<DescribedProgram<'_>> {
+        let nodes = self.nodes.iter().flat_map(|n| &n.programs);
+        nodes
+            .chain(&self.programs)
+            .map(DescribedProgram::new)
+            .collect()
     }
 
     /// Every diagnostic, no matter where, in the order they were emitted.
@@ -1084,6 +1138,7 @@ impl fmt::Display for Described {
         let questions = self.questions_where(|node| node.is_none());
 
         let has_outside = !self.outside.is_empty()
+            || !self.programs.is_empty()
             || logs.peek().is_some()
             || !diagnostics.is_empty()
             || !questions.is_empty();
@@ -1115,6 +1170,10 @@ impl fmt::Display for Described {
                 Feedback::Result(result) => entry(f, "  ", "result", result)?,
                 Feedback::ClearActivity | Feedback::ClearProgress | Feedback::Interrupted(..) => {}
             }
+        }
+
+        for program in &self.programs {
+            DescribedProgram::new(program).write(f, "  ")?;
         }
 
         for question in questions {
@@ -1627,6 +1686,34 @@ impl<'a> DescribedNode<'a> {
         &self.data.output
     }
 
+    /// The programs it ran, in the order they ended. Those of its steps are
+    /// with them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Exit, testing};
+    ///
+    /// let (_, described) = testing::record(|scope| {
+    ///     let step = scope.step("building");
+    ///     let process = step.program("cargo", ["build"]).start();
+    ///     process.output("   Compiling web v0.1.0\n");
+    ///     process.end(Exit::Code(0));
+    ///     step.ok();
+    /// });
+    ///
+    /// let programs = described.task("building").programs();
+    /// assert_eq!(programs[0].program(), "cargo");
+    /// assert_eq!(programs[0].exit(), Some(Exit::Code(0)));
+    /// ```
+    pub fn programs(&self) -> Vec<DescribedProgram<'a>> {
+        self.data
+            .programs
+            .iter()
+            .map(DescribedProgram::new)
+            .collect()
+    }
+
     /// The steps right below it, in the order they were started. The tasks of a
     /// group which was started in it are in [`DescribedNode::groups`].
     ///
@@ -1977,6 +2064,10 @@ impl<'a> DescribedNode<'a> {
             entry(f, indent, "output", &String::from_utf8_lossy(self.output()))?;
         }
 
+        for program in self.programs() {
+            program.write(f, indent)?;
+        }
+
         let index = Some(self.index);
 
         for log in self.all.logs.iter().filter(|log| log.node == index) {
@@ -2108,6 +2199,151 @@ impl PartialEq<&str> for DescribedWarning<'_> {
 }
 
 impl fmt::Display for DescribedWarning<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(f, "")
+    }
+}
+
+/// A program which was run, see [`Described::programs`] and
+/// [`DescribedNode::programs`].
+///
+/// # Examples
+///
+/// ```
+/// use fanfare::{Exit, testing};
+///
+/// let (_, described) = testing::record(|scope| {
+///     let process = scope.program("systemctl", ["restart", "web"]).host("moore").start();
+///     process.output("restarted\n");
+///     process.end(Exit::Code(0));
+/// });
+///
+/// let program = &described.programs()[0];
+/// assert_eq!(program.program(), "systemctl");
+/// assert_eq!(program.args(), ["restart", "web"]);
+/// assert_eq!(program.host(), Some("moore"));
+/// assert_eq!(program.exit(), Some(Exit::Code(0)));
+/// assert_eq!(program.output(), b"restarted\n");
+/// ```
+#[derive(Clone, Copy)]
+pub struct DescribedProgram<'a> {
+    data: &'a ProgramData,
+}
+
+impl<'a> DescribedProgram<'a> {
+    fn new(data: &'a ProgramData) -> Self {
+        Self { data }
+    }
+
+    /// The program, as it was given.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|scope| drop(scope.program("make", ["all"]).start()));
+    /// assert_eq!(described.programs()[0].program(), "make");
+    /// ```
+    pub fn program(&self) -> &'a str {
+        &self.data.invocation.program
+    }
+
+    /// Its arguments, in order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|scope| drop(scope.program("make", ["all"]).start()));
+    /// assert_eq!(described.programs()[0].args(), ["all"]);
+    /// ```
+    pub fn args(&self) -> Vec<&'a str> {
+        self.data
+            .invocation
+            .args
+            .iter()
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// The host it ran on, if that was said.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|scope| {
+    ///     drop(scope.program("uptime", None::<&str>).host("moore").start());
+    /// });
+    ///
+    /// assert_eq!(described.programs()[0].host(), Some("moore"));
+    /// ```
+    pub fn host(&self) -> Option<&'a str> {
+        self.data.invocation.host.as_deref()
+    }
+
+    /// How it ended, or `None` if that wasn't said, as when it was cancelled.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Exit, testing};
+    ///
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.program("make", ["all"]).start().end(Exit::Code(2));
+    ///     drop(scope.program("make", ["install"]).start());
+    /// });
+    ///
+    /// assert_eq!(described.programs()[0].exit(), Some(Exit::Code(2)));
+    /// assert_eq!(described.programs()[1].exit(), None);
+    /// ```
+    pub fn exit(&self) -> Option<Exit> {
+        self.data.exit
+    }
+
+    /// Everything it printed, as it was passed on.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing;
+    ///
+    /// let (_, described) = testing::record(|scope| {
+    ///     let process = scope.program("make", ["all"]).start();
+    ///     process.output("make: Nothing to be done for 'all'.\n");
+    /// });
+    ///
+    /// assert!(described.programs()[0].output().starts_with(b"make: Nothing"));
+    /// ```
+    pub fn output(&self) -> &'a [u8] {
+        &self.data.output
+    }
+
+    fn write(&self, f: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {
+        entry(f, indent, "program", &command_line(&self.data.invocation))?;
+        let indent = &format!("{indent}  ");
+
+        if let Some(host) = self.host() {
+            entry(f, indent, "host", host)?;
+        }
+
+        match self.exit() {
+            Some(exit) => entry(f, indent, "exit", &exit.to_string())?,
+            None => entry(f, indent, "exit", "not told")?,
+        }
+
+        if !self.output().is_empty() {
+            entry(f, indent, "output", &String::from_utf8_lossy(self.output()))?;
+        }
+
+        Ok(())
+    }
+}
+
+impl fmt::Display for DescribedProgram<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.write(f, "")
     }
@@ -2661,6 +2897,7 @@ debug_as_display!(
     DescribedGroup<'_>,
     DescribedNode<'_>,
     DescribedWarning<'_>,
+    DescribedProgram<'_>,
     DescribedDiagnostic<'_>,
     DescribedResult<'_>,
     DescribedList<'_>,

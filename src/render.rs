@@ -30,12 +30,14 @@ use crate::line::{
     Line, Role, first_line, format_bytes, format_duration, further_lines, shorten_start,
 };
 use crate::model::state::{
-    Ended, EndedNode, Failed, Found, Group, Kind, Node, State, Tally, Watch, find_told, messages,
+    Ended, EndedNode, EndedProgram, Failed, Found, Group, Kind, Node, Program, State, Tally, Watch,
+    find_told, messages,
 };
 use crate::model::{
-    Change, Failure, Feedback, Field, GroupId, Level, LogEvent, NodeId, Outcome, Progress, Route,
-    Unit, Warning,
+    Change, Failure, Feedback, Field, GroupId, Importance, Invocation, Level, LogEvent, NodeId,
+    Outcome, ProgramId, Progress, Route, Unit, Warning,
 };
+use crate::program::{Exit, command_line};
 use crate::settings::Verbosity;
 use crate::terminal::{Kept, OutputLines, Size};
 
@@ -68,6 +70,7 @@ const UP: Styled<'_> = (Role::Active, "●");
 const QUESTION: Styled<'_> = (Role::Active, "?");
 
 const ERROR_WORD: Styled<'_> = (Role::Error, "error");
+const RUN_WORD: Styled<'_> = (Role::Dim, "run");
 const WARNING_WORD: Styled<'_> = (Role::Warning, "warn");
 const NOTE_WORD: Styled<'_> = (Role::Dim, "note");
 const STOPPING: &str = "stopping, ^C again to stop now";
@@ -97,6 +100,8 @@ pub(crate) struct Renderer {
     groups: BTreeMap<GroupId, GroupInfo>,
     /// Steps and tasks whose output is shown as it arrives.
     streams: BTreeMap<NodeId, OutputLines>,
+    /// The same for programs.
+    program_streams: BTreeMap<ProgramId, OutputLines>,
     /// After how long those which run for long are mentioned again.
     reminders: BTreeMap<NodeId, Duration>,
     /// What tasks failed with.
@@ -208,6 +213,7 @@ impl Renderer {
             tasks: BTreeMap::new(),
             groups: BTreeMap::new(),
             streams: BTreeMap::new(),
+            program_streams: BTreeMap::new(),
             reminders: BTreeMap::new(),
             failures: Vec::new(),
             cancelled_by: Vec::new(),
@@ -410,6 +416,26 @@ impl Renderer {
                     note_lines(&note, name, path, &mut out);
                 }
 
+                return out;
+            }
+            Change::ProgramStarted {
+                id,
+                node,
+                invocation,
+            } => {
+                let started = Change::ProgramStarted {
+                    id,
+                    node,
+                    invocation,
+                };
+
+                self.state.apply(started, now);
+                self.program_started(id, &mut out);
+                return out;
+            }
+            Change::ProgramOutput { id, output } if self.program_streams.contains_key(&id) => {
+                let lines = self.program_streams.entry(id).or_default().push(&output);
+                out.extend(lines.into_iter().map(Kept::Output));
                 return out;
             }
             // NB: A watch doesn't end because of what is said in it, so there is
@@ -1010,6 +1036,7 @@ impl Renderer {
         for ended in ended {
             match ended {
                 Ended::Node(ended) => self.node_ended(ended, out),
+                Ended::Program(ended) => self.program_ended(&ended, out),
                 // What it is a part of has its counts.
                 Ended::Group(ended) if ended.group.parent.is_some() => {}
                 Ended::Group(ended) => {
@@ -1035,6 +1062,79 @@ impl Renderer {
         for ended in late {
             self.task_ended(&ended, out);
         }
+    }
+
+    /// Say that a program started, if it is shown, and whether what it prints is
+    /// shown as it arrives.
+    fn program_started(&mut self, id: ProgramId, out: &mut Vec<Kept>) {
+        let Some(program) = self.state.program(id) else {
+            return;
+        };
+
+        if !self.is_shown(&program.invocation) {
+            return;
+        }
+
+        let mut line = columns(NOTHING, RUN_WORD, self.program_task_column(program));
+        line.append(program_text(program, &[]));
+        out.push(line.into());
+
+        let node = program.node.and_then(|id| self.state.node(id));
+
+        if self.options.verbosity >= Verbosity::Verbose && self.is_alone(node) {
+            self.program_streams.insert(id, OutputLines::default());
+        }
+    }
+
+    fn program_ended(&mut self, ended: &EndedProgram, out: &mut Vec<Kept>) {
+        let program = &ended.program;
+        let stream = self.program_streams.remove(&program.id);
+
+        if let Some(line) = stream.and_then(|mut s| s.finish()) {
+            out.push(Kept::Output(line));
+        }
+
+        if !self.is_shown(&program.invocation) {
+            return;
+        }
+
+        let time = format_duration(ended.took);
+        let time = (Role::Dim, time.as_str());
+
+        let symbol = match ended.exit {
+            Some(exit) if exit.is_success() => OK,
+            Some(Exit::Unknown) => NOTHING,
+            Some(..) => FAILED,
+            None => CANCELLED,
+        };
+
+        let mut line = columns(symbol, time, self.program_task_column(program));
+        line.append(program_text(program, &[]));
+        line.append(exit_details(ended.exit));
+        out.push(line.into());
+
+        // NB: What was shown as it arrived is not here.
+        if self.options.verbosity >= Verbosity::Verbose {
+            output_lines(&program.output, out);
+        }
+    }
+
+    /// Whether a program is told about, rather than only what it printed if
+    /// that is shown.
+    fn is_shown(&self, invocation: &Invocation) -> bool {
+        let least = match invocation.importance {
+            Importance::Wanted => Verbosity::Normal,
+            Importance::Ordinary => Verbosity::Verbose,
+            Importance::Lookup => Verbosity::Debug,
+        };
+
+        self.options.verbosity >= least
+    }
+
+    fn program_task_column<'a>(&self, program: &'a Program) -> Option<(&'a str, usize)> {
+        let group = program.group.and_then(|id| self.state.group(id))?;
+        let task = program.task.as_deref()?;
+        self.is_named(group).then_some((task, self.names))
     }
 
     fn node_ended(&mut self, mut ended: Box<EndedNode>, out: &mut Vec<Kept>) {
@@ -1104,7 +1204,7 @@ impl Renderer {
 
         let verbosity = self.options.verbosity;
         let result = ended.node.result.is_some();
-        let has_output = has_output(&ended.node);
+        let has_output = has_output(&ended.node) || has_program_output(&ended.node);
 
         let has_line = match &ended.outcome {
             outcome if is_build => {
@@ -1363,6 +1463,26 @@ impl Renderer {
             output_lines(&ended.node.cancelled_output, out);
         }
 
+        if ended.failed.is_some() {
+            let node = &ended.node;
+            let verbose = self.options.verbosity >= Verbosity::Verbose;
+
+            for ended in node.programs.iter().chain(&node.cancelled_programs) {
+                let program = &ended.program;
+
+                // NB: It was shown when it ended.
+                if program.output.is_empty() || (verbose && self.is_shown(&program.invocation)) {
+                    continue;
+                }
+
+                let mut line = columns(NOTHING, RUN_WORD, name);
+                line.append(program_text(program, &node.path));
+                line.append(exit_details(ended.exit));
+                out.push(line.into());
+                output_lines(&program.output, out);
+            }
+        }
+
         out.extend(hints.iter().map(|h| hint_line(h).into()));
     }
 
@@ -1409,13 +1529,26 @@ impl Renderer {
             return true;
         }
 
+        let node = self.state.node(id);
+
         self.options.verbosity >= Verbosity::Verbose
-            && self.state.groups().count() == 1
-            && self.state.node(id).is_some_and(|node| {
-                node.output.is_empty()
+            && node.is_some_and(|node| node.output.is_empty())
+            && self.is_alone(node)
+    }
+
+    /// Whether nothing but `node` is running, or nothing at all outside of a
+    /// task.
+    fn is_alone(&self, node: Option<&Node>) -> bool {
+        let groups = self.state.groups().count();
+
+        match node {
+            Some(node) => {
+                groups == 1
                     && self.state.group(node.group).is_some_and(is_single)
                     && self.nested_task(node).is_none()
-            })
+            }
+            None => groups == 0,
+        }
     }
 
     /// What is told outside of any task.
@@ -1562,7 +1695,14 @@ impl Renderer {
             }
         }
 
-        if let Some(text) = &node.activity
+        // A program which is shown is what it is on, unless it said otherwise.
+        let program = || {
+            let programs = self.state.programs_in(node.id);
+            let shown = programs.filter(|p| self.is_shown(&p.invocation)).last();
+            shown.map(|p| command_line(&p.invocation))
+        };
+
+        if let Some(text) = node.activity.clone().or_else(program)
             && (activity || (node.progress.is_none() && !is_counted))
         {
             separate(&mut line);
@@ -1726,6 +1866,53 @@ fn watching_line(start: Line, paths: &[String], width: usize) -> Line {
 
 fn has_output(node: &Node) -> bool {
     !node.output.is_empty() || !node.cancelled_output.is_empty()
+}
+
+/// Whether programs which it ran printed something, which is shown if it fails.
+fn has_program_output(node: &Node) -> bool {
+    let mut programs = node.programs.iter().chain(&node.cancelled_programs);
+    programs.any(|p| !p.program.output.is_empty())
+}
+
+/// A program, after the steps leading to what runs it which are not in `inside`.
+fn program_text(program: &Program, inside: &[String]) -> Line {
+    let mut line = Line::default();
+    let path = program.path.strip_prefix(inside).unwrap_or(&program.path);
+
+    for step in path {
+        line.push(Role::Plain, step).push(Role::Plain, " › ");
+    }
+
+    line.push(Role::Plain, command_line(&program.invocation));
+
+    if let Some(host) = &program.invocation.host {
+        line.push(Role::Dim, " on ").push(Role::Plain, host);
+    }
+
+    line
+}
+
+/// How a program ended, unless it went well.
+fn exit_details(exit: Option<Exit>) -> Line {
+    let mut line = Line::default();
+
+    match exit {
+        Some(exit) if exit.is_success() => return line,
+        Some(Exit::Unknown) => {
+            separate(&mut line);
+            line.push(Role::Dim, Exit::Unknown.to_string());
+        }
+        Some(exit) => {
+            separate(&mut line);
+            line.push(Role::Failure, exit.to_string());
+        }
+        None => {
+            separate(&mut line);
+            line.push(Role::Cancelled, "cancelled");
+        }
+    }
+
+    line
 }
 
 fn is_single(group: &Group) -> bool {

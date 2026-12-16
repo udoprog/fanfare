@@ -2,7 +2,7 @@
 [0.000, "o", "\u001b[?25l○        ledger deploy 1/9 · skipped: frozen until 2027-01-04\r\n"]
 [0.720, "o", "✓   0.7s status  building\r\n"]
 [1.720, "o", "✓   1.0s status  uploading\r\n"]
-[1.800, "o", "✗   1.8s api     building · cannot compile `api`\r\n   cause api     `cargo build --release` exited with 101\r\nerror[E0432]: unresolved import `crate::queue::Retry`\r\n --> api/src/jobs.rs:4:5\r\n  |\r\n4 | use crate::queue::Retry;\r\n  |     ^^^^^^^^^^^^^^^^^^^ no `Retry` in `queue`\r\n\r\nerror: could not compile `api` (lib) due to 1 previous error\r\nHint: run `ship build api` to build it on its own\r\n✗   1.8s api     deploy 2/9 · failed\r\n"]
+[1.800, "o", "✗   1.8s api     building · cannot compile `api`\r\n   cause api     `cargo build --release` exited with 101\r\n     run api     cargo build --release · exit code 101\r\nerror[E0432]: unresolved import `crate::queue::Retry`\r\n --> api/src/jobs.rs:4:5\r\n  |\r\n4 | use crate::queue::Retry;\r\n  |     ^^^^^^^^^^^^^^^^^^^ no `Retry` in `queue`\r\n\r\nerror: could not compile `api` (lib) due to 1 previous error\r\nHint: run `ship build api` to build it on its own\r\n✗   1.8s api     deploy 2/9 · failed\r\n"]
 [2.160, "o", "✓   2.1s billing building\r\n"]
 [2.220, "o", "✓   0.5s status  switching traffic\r\n✓   2.2s status  deploy 3/9 · revision 8\r\n"]
 [2.880, "o", "✓   2.8s web     building\r\n"]

@@ -34,6 +34,7 @@ fn pack(scope: &Scope, files: &[&str]) -> io::Result<()> {
 | `warning` | that something isn't right, though it goes on | yes |
 | `hint` | what the user can do about how it ends | yes |
 | `output` | what a program printed | if it fails |
+| `program` | a [program](#programs) which it runs | if it fails |
 
 What isn't kept is only seen in a terminal while it runs:
 
@@ -141,23 +142,25 @@ A finding about a file of the user, as a linter has, is a
 [diagnostic](diagnostics.md). Something which is mostly of interest when looking
 into a problem is better [logged](logs.md).
 
-## What programs print
+## Programs
 
-fanfare doesn't run programs. Capture what one prints, and pass it on:
+fanfare doesn't run programs. Describe the one you run, pass on what it prints, and say
+how it ended:
 
 ```rust
 use std::io;
 use std::process::Command;
 
-use fanfare::Scope;
+use fanfare::{Exit, Scope};
 
 fn cargo_build(scope: &Scope, package: &str) -> io::Result<()> {
     scope.step("cargo build").run(|scope| {
-        let output = Command::new("cargo")
-            .args(["build", "--package", package])
-            .output()?;
+        let args = ["build", "--package", package];
+        let process = scope.program("cargo", args).start();
+        let output = Command::new("cargo").args(args).output()?;
 
-        scope.output(&output.stderr);
+        process.output(&output.stderr);
+        process.end(output.status.code().map_or(Exit::Unknown, Exit::Code));
 
         if !output.status.success() {
             return Err(io::Error::other(format!("`cargo build`: {}", output.status)));
@@ -168,12 +171,13 @@ fn cargo_build(scope: &Scope, package: &str) -> io::Result<()> {
 }
 ```
 
-It is only shown if the step fails, exactly as the program printed it and with its
-colours:
+What it printed is only shown if the step fails, below the program and exactly as it
+printed it, with its colours:
 
 ```text
 ✗   1.8s api     building · cannot compile `api`
    cause api     `cargo build --release` exited with 101
+     run api     cargo build --release · exit code 101
 error[E0432]: unresolved import `crate::queue::Retry`
  --> api/src/jobs.rs:4:5
   |
@@ -184,13 +188,25 @@ error: could not compile `api` (lib) due to 1 previous error
 Hint: run `ship build api` to build it on its own
 ```
 
-* With `--verbose` it is shown either way. If nothing else is running, that is as
-  it arrives, so pass it on line by line rather than all at the end. The docs of
-  [`Scope::output`] have an example.
+With `--verbose`, the program itself is shown when it starts and when it ends, with
+what it printed in between, see [Reading the output](look.md#programs). If nothing else
+is running, that is as it arrives, so pass it on line by line rather than all at the
+end. Some programs are worth showing more or less often than that:
+
+| Method | For a program which | Is shown |
+|---|---|---|
+| `lookup` | only looks something up, such as `git rev-parse HEAD` | with `--debug` |
+| `shown` | the user asked for, such as with `ship run` | unless with `--quiet` |
+
+`host` says where it runs, such as over `ssh`. A program which is dropped before it was
+told how it ended was cancelled.
+
 * Most programs leave out colours when they are captured. Many have a flag to
   force them.
 * Don't let a program write to the terminal itself, or it ends up in the middle of
   what is drawn. If it has to, such as an editor, use
   [`interactive`](questions.md#programs-which-need-the-terminal).
+* What isn't about a single program can be passed on with [`Scope::output`] instead.
+  It is shown in the same way.
 
 [`Scope::output`]: https://docs.rs/fanfare/latest/fanfare/struct.Scope.html#method.output

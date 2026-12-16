@@ -1,6 +1,7 @@
 //! What applications call to say what they are doing.
 
 use std::error;
+use std::ffi::OsStr;
 use std::fmt::{self, Write};
 use std::iter;
 use std::mem;
@@ -19,6 +20,7 @@ use crate::model::{
 };
 use crate::output::Printable;
 use crate::parallel::{Interrupt, Parallel};
+use crate::program::Program;
 use crate::report::{AnyError, Errors};
 use crate::settings::Stream;
 use crate::watch::Watch;
@@ -424,6 +426,38 @@ impl Scope {
     /// ```
     pub fn note(&self, note: impl fmt::Display) {
         self.tell(Feedback::Note(text(note)));
+    }
+
+    /// Describe a program which this runs, with its arguments.
+    ///
+    /// fanfare doesn't run it: say when it starts with [`Program::start`], and
+    /// then pass on what it prints and how it ended. It is shown with
+    /// `--verbose`, quoted so that it can be pasted into a shell, and with how
+    /// long it took. What it prints is shown as with [`Scope::output`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    /// use std::process::Command;
+    ///
+    /// use fanfare::{Exit, Scope};
+    ///
+    /// fn build(scope: &Scope) -> io::Result<()> {
+    ///     let args = ["build", "--release"];
+    ///     let process = scope.program("cargo", args).start();
+    ///     let output = Command::new("cargo").args(args).output()?;
+    ///     process.output(&output.stderr);
+    ///     process.end(output.status.code().map_or(Exit::Unknown, Exit::Code));
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn program<I>(&self, program: impl AsRef<OsStr>, args: I) -> Program
+    where
+        I: IntoIterator,
+        I::Item: AsRef<OsStr>,
+    {
+        Program::new(self, program, args)
     }
 
     /// Warn about something, where the work goes on regardless.

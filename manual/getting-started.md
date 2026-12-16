@@ -69,8 +69,8 @@ what its [environment variables](settings.md) start with. `start` sets it up, an
 `run` runs the rest of your program and ends it.
 
 * What is described while it runs is shown on stderr, together with what is
-  [logged](logs.md). [Results](results.md) go to stdout once everything else is
-  over.
+  [logged](logs.md). [Results](results.md) go to stdout once the task they were
+  printed in is over, and those outside of any task at the end.
 * The error it ends with is shown, unless a task already failed with it. Any
   type of error will do.
 * However the run ends, a panic included, nothing which was being drawn is left

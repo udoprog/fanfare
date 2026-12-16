@@ -238,9 +238,13 @@ pub(crate) enum Change {
         node: Option<NodeId>,
         diagnostic: Diagnostic,
     },
-    /// What the command was run for, or a part of it. It is not about a task or
-    /// step, even if one was running.
-    Printed(Printed),
+    /// What the command was run for, or a part of it. It is not ignored if the
+    /// task or step is over: it is then outside of any task.
+    Printed {
+        /// The task or step it was printed in, or `None` outside of one.
+        node: Option<NodeId>,
+        printed: Printed,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

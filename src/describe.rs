@@ -503,6 +503,9 @@ impl Scope {
     /// Print what the command was run for to stdout: a [`List`], a [`Table`], a
     /// [`Diff`] or [`Data`].
     ///
+    /// It is written once the task this is a part of is over, or once the run is
+    /// over if this is outside of any task.
+    ///
     /// # Examples
     ///
     /// ```
@@ -518,9 +521,11 @@ impl Scope {
     /// [`Diff`]: crate::Diff
     /// [`Data`]: crate::Data
     pub fn print(&self, result: impl Printable) {
-        // NB: This isn't about the task or step, so the sink doesn't ignore it.
         if !self.is_over() {
-            self.send(Change::Printed(result.seal().0));
+            self.send(Change::Printed {
+                node: self.node(),
+                printed: result.seal().0,
+            });
         }
     }
 
@@ -1876,10 +1881,16 @@ mod tests {
         });
 
         assert_eq!(described.outside, []);
-        assert_eq!(
-            described.printed,
-            [printed(), printed(), printed()].concat()
-        );
+        let printed_in = described.printed.iter().map(|(node, printed)| {
+            let node = described.nodes.iter().find(|n| Some(n.node.id) == *node);
+            (node.map(|n| n.node.task.as_str()), printed.clone())
+        });
+
+        let expected = ["a", "b", "c"]
+            .into_iter()
+            .flat_map(|name| printed().map(|printed| (Some(name), printed)));
+
+        assert_eq!(printed_in.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
         assert_eq!(described.diagnostics.len(), 3);
 
         for name in ["a", "b", "c"] {

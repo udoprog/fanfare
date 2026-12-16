@@ -19,7 +19,7 @@ pub(crate) struct Record {
     outside: Vec<Feedback>,
     logs: Vec<(Option<NodeId>, LogEvent)>,
     diagnostics: Vec<(Option<NodeId>, Diagnostic)>,
-    printed: Vec<Printed>,
+    printed: Vec<(Option<NodeId>, Printed)>,
 }
 
 /// What was described from beginning to end.
@@ -37,8 +37,9 @@ pub(crate) struct Described {
     pub(crate) logs: Vec<(Option<NodeId>, LogEvent)>,
     /// What was found, in the same way.
     pub(crate) diagnostics: Vec<(Option<NodeId>, Diagnostic)>,
-    /// What the command was run for, in the order it was printed.
-    pub(crate) printed: Vec<Printed>,
+    /// What the command was run for, in the order it was printed, in the same
+    /// way.
+    pub(crate) printed: Vec<(Option<NodeId>, Printed)>,
 }
 
 impl Record {
@@ -66,7 +67,10 @@ impl Record {
                 let node = node.filter(|node| self.state.node(*node).is_some());
                 self.diagnostics.push((node, diagnostic.clone()));
             }
-            Change::Printed(printed) => self.printed.push(printed.clone()),
+            Change::Printed { node, printed } => {
+                let node = node.filter(|node| self.state.node(*node).is_some());
+                self.printed.push((node, printed.clone()));
+            }
             _ => {}
         }
 

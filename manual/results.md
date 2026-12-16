@@ -24,8 +24,13 @@ services/web.toml
 services/worker.toml
 ```
 
-* Results are written once the run is over, in the order they were printed. They are
-  never in the middle of something else.
+* Results printed in a task, or in one of its steps, are written once that task is
+  over, right below its line and in the order they were printed. A long run over many
+  repositories therefore shows what came out of each as it goes. A task which failed
+  or was cancelled has its results written too.
+* Results printed outside of any task are written once the run is over.
+* Results are never in the middle of something else. In a terminal what is drawn
+  makes way for them and is drawn again below.
 * A command with a single group or outermost step ends with its result if it went
   well. There is then no last line which says that it is done.
 * If they can't be written, the exit code is 1. Being cut short by the likes of
@@ -139,8 +144,8 @@ needs one. That is so in a terminal too, which obeys what it is sent. Text from
 elsewhere which is meant to be read is safer as a list. A Windows console only takes
 UTF-8, so anything else can only be piped or written to a file there.
 
-Like the other results it is written once the run is over, in the order it was
-printed.
+Like the other results it is written once the task it was printed in is over, or
+once the run is over if that was outside of any task, in the order it was printed.
 
 ## For other programs
 

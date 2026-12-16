@@ -1285,7 +1285,10 @@ fn a_result_after_diagnostics() {
         run.kept.clear();
         run.ok(web, "");
         run.apply(Change::GroupEnded { id: group });
-        run.apply(Change::Printed(Printed::List(List::new(["web"]))));
+        run.apply(Change::Printed {
+            node: None,
+            printed: Printed::List(List::new(["web"])),
+        });
         let lines = run.renderer.finish(run.now);
         run.keep(lines);
         run.assert_kept(last);
@@ -1524,7 +1527,10 @@ fn several_groups() {
 
 #[test]
 fn a_result_takes_the_place_of_the_last_line() {
-    let list = || Change::Printed(Printed::List(List::new(["web"])));
+    let list = || Change::Printed {
+        node: None,
+        printed: Printed::List(List::new(["web"])),
+    };
 
     let mut run = Run::live();
     let id = run.group("list", 1);
@@ -1595,7 +1601,10 @@ fn several_groups_keep_their_lines_with_a_result() {
     }
 
     let list = List::new(["web"]);
-    run.apply(Change::Printed(Printed::List(list)));
+    run.apply(Change::Printed {
+        node: None,
+        printed: Printed::List(list),
+    });
     let lines = run.renderer.finish(run.now);
     run.keep(lines);
 

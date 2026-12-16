@@ -50,8 +50,9 @@ const PANICKED: u8 = 101;
 /// An application which is running, from [`start`] to its exit code.
 ///
 /// What is reported to it is shown on stderr, along with what is logged through
-/// `tracing` and `log`. [Results] are written to stdout once everything else is
-/// over. It dereferences to its [`Scope`], which is what is outside of any task.
+/// `tracing` and `log`. [Results] are written to stdout once the task they were
+/// printed in is over, and those outside of any task once everything else is. It
+/// dereferences to its [`Scope`], which is what is outside of any task.
 ///
 /// End it with [`end`], or have [`run`] do so. One which is only dropped puts the
 /// terminal in order and cancels what is still running, and has no error or exit

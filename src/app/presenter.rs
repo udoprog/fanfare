@@ -17,7 +17,7 @@ use crate::prompt::{Asking, Desk, Stage};
 use crate::render::{self, Renderer};
 use crate::report::{Errors, Report};
 use crate::settings::{Settings, Stream};
-use crate::terminal::{self, Kept, Size, Terminal};
+use crate::terminal::{self, Kept, Size, Stdout, Terminal};
 
 /// How wide results are at most if a terminal doesn't say how wide it is.
 const DEFAULT_COLUMNS: usize = 80;
@@ -40,8 +40,9 @@ pub(super) struct Presenter {
 
 struct State {
     renderer: Renderer,
-    /// Results, which are held back until everything else is written.
-    printed: Vec<Printed>,
+    /// Results, with the task they were printed in. They are held back until it
+    /// is over, and those outside of any task until everything else is written.
+    printed: Vec<(Option<NodeId>, Printed)>,
     finished: bool,
 }
 
@@ -94,7 +95,7 @@ impl Presenter {
     /// Show what changes by itself, such as durations. This is to be called all
     /// the time while live, and else about once each second.
     pub(super) fn tick(&self) {
-        self.change(|state, now| state.renderer.remind(now));
+        self.change(|state, now| (state.renderer.remind(now), Vec::new()));
     }
 
     /// Leave the terminal to `f`, which writes whole lines to it by other means.
@@ -110,13 +111,7 @@ impl Presenter {
         // NB: This comes first, since writing can take forever.
         self.desk.restore();
         let now = (self.clock)();
-
-        let columns = self.stdout_size.as_ref().map(|size| {
-            size()
-                .map(|size| usize::from(size.columns))
-                .filter(|columns| *columns > 0)
-                .unwrap_or(DEFAULT_COLUMNS)
-        });
+        let columns = self.columns();
 
         let printed = {
             let mut state = self.lock();
@@ -136,7 +131,7 @@ impl Presenter {
             }
         };
 
-        for printed in printed {
+        for (_, printed) in printed {
             self.terminal.print(printed.layout(columns));
         }
 
@@ -154,12 +149,23 @@ impl Presenter {
     fn release(&self) {
         // Only plain output holds anything back.
         if !self.settings.live {
-            self.change(|state, _| state.renderer.release());
+            self.change(|state, _| (state.renderer.release(), Vec::new()));
         }
     }
 
-    /// Change the state, and show the lines which stay because of it.
-    fn change(&self, f: impl FnOnce(&mut State, Duration) -> Vec<Kept>) {
+    /// How wide results can be if stdout is a terminal, and `None` if it isn't.
+    fn columns(&self) -> Option<usize> {
+        self.stdout_size.as_ref().map(|size| {
+            size()
+                .map(|size| usize::from(size.columns))
+                .filter(|columns| *columns > 0)
+                .unwrap_or(DEFAULT_COLUMNS)
+        })
+    }
+
+    /// Change the state, and show the lines which stay because of it followed by
+    /// the results which are to be written.
+    fn change(&self, f: impl FnOnce(&mut State, Duration) -> (Vec<Kept>, Vec<Stdout>)) {
         let now = (self.clock)();
 
         let room = if self.settings.live {
@@ -179,9 +185,9 @@ impl Presenter {
             }
 
             self.notice_interrupt(&mut state);
-            let kept = f(&mut state, now);
+            let (kept, results) = f(&mut state, now);
 
-            if kept.is_empty() && !self.terminal.start_draw(now) {
+            if kept.is_empty() && results.is_empty() && !self.terminal.start_draw(now) {
                 return;
             }
 
@@ -189,6 +195,10 @@ impl Presenter {
             // line is there.
             let live = state.renderer.draw(room, now);
             self.terminal.queue(kept, Some(live));
+
+            for result in results {
+                self.terminal.queue_print(result);
+            }
         }
 
         self.terminal.flush();
@@ -206,6 +216,24 @@ impl Presenter {
 }
 
 impl State {
+    /// The results of the tasks which are over, as they are written for
+    /// `columns`, see [`Printed::layout`].
+    fn take_ended(&mut self, columns: Option<usize>) -> Vec<Stdout> {
+        let is_over = |task: &Option<NodeId>| task.is_some_and(|t| self.renderer.is_done(t));
+
+        if !self.printed.iter().any(|(task, _)| is_over(task)) {
+            return Vec::new();
+        }
+
+        let (ended, held) = mem::take(&mut self.printed)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(task, _)| is_over(task));
+
+        self.printed = held;
+        let ended = ended.into_iter();
+        ended.map(|(_, printed)| printed.layout(columns)).collect()
+    }
+
     /// The lines for an error outside of any task.
     fn error(&mut self, report: Report) -> Vec<Kept> {
         if self.renderer.is_cancelled_by(report.failure()) {
@@ -228,12 +256,26 @@ impl State {
 
 impl Sink for Presenter {
     fn send(&self, change: Change) {
+        // NB: Asked before locking, since it was passed in. Results are only
+        // written once the task they were printed in is over.
+        let columns = matches!(change, Change::Ended { .. } | Change::GroupEnded { .. })
+            .then(|| self.columns());
+
         self.change(|state, now| {
-            if let Change::Printed(printed) = &change {
-                state.printed.push(printed.clone());
+            if let Change::Printed { node, printed } = &change {
+                let task = node.and_then(|node| state.renderer.task_of(node));
+                state.printed.push((task, printed.clone()));
             }
 
-            state.renderer.apply(change, now)
+            let mut kept = state.renderer.apply(change, now);
+            let results = columns.map(|columns| state.take_ended(columns));
+            let results = results.unwrap_or_default();
+
+            if !results.is_empty() {
+                kept.extend(state.renderer.before_results());
+            }
+
+            (kept, results)
         });
     }
 

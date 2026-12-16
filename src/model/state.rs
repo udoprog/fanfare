@@ -537,7 +537,7 @@ impl State {
                 }
             }
             Change::Diagnostic { node, diagnostic } => self.found(node, diagnostic.severity),
-            Change::Log { .. } | Change::Printed(..) => {}
+            Change::Log { .. } | Change::Printed { .. } => {}
         }
 
         ended

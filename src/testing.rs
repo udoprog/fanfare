@@ -503,7 +503,7 @@ pub struct Described {
     logs: Vec<LogData>,
     diagnostics: Vec<DiagnosticData>,
     questions: Vec<QuestionData>,
-    printed: Vec<Printed>,
+    printed: Vec<PrintedData>,
 }
 
 // These refer to each other by index, since no two recordings have the same
@@ -566,6 +566,12 @@ struct QuestionData {
 struct DiagnosticData {
     node: Option<usize>,
     diagnostic: Diagnostic,
+}
+
+#[derive(Clone, PartialEq)]
+struct PrintedData {
+    node: Option<usize>,
+    printed: Printed,
 }
 
 impl Described {
@@ -645,7 +651,13 @@ impl Described {
                 .printed
                 .into_iter()
                 // Nothing is printed for a file which didn't change.
-                .filter(|p| !matches!(p, Printed::Diff(diff) if diff.old_text() == diff.new_text()))
+                .filter(|(_, p)| {
+                    !matches!(p, Printed::Diff(diff) if diff.old_text() == diff.new_text())
+                })
+                .map(|(node, printed)| PrintedData {
+                    node: node.and_then(|id| nodes.get(&id).copied()),
+                    printed,
+                })
                 .collect(),
         }
     }
@@ -885,16 +897,7 @@ impl Described {
     /// assert_eq!(list.items(), ["api", "web"]);
     /// ```
     pub fn results(&self) -> Vec<DescribedResult<'_>> {
-        let printed = self.printed.iter();
-
-        printed
-            .map(|printed| match printed {
-                Printed::List(list) => DescribedResult::List(DescribedList { list }),
-                Printed::Table(table) => DescribedResult::Table(DescribedTable { table }),
-                Printed::Diff(diff) => DescribedResult::Diff(DescribedDiff { diff }),
-                Printed::Data(data) => DescribedResult::Data(DescribedData { data }),
-            })
-            .collect()
+        self.results_where(|_| true)
     }
 
     /// The only list which was printed.
@@ -1025,6 +1028,19 @@ impl Described {
                 all: self,
                 index,
                 data,
+            })
+            .collect()
+    }
+
+    fn results_where(&self, f: impl Fn(Option<usize>) -> bool) -> Vec<DescribedResult<'_>> {
+        let printed = self.printed.iter().filter(|data| f(data.node));
+
+        printed
+            .map(|data| match &data.printed {
+                Printed::List(list) => DescribedResult::List(DescribedList { list }),
+                Printed::Table(table) => DescribedResult::Table(DescribedTable { table }),
+                Printed::Diff(diff) => DescribedResult::Diff(DescribedDiff { diff }),
+                Printed::Data(data) => DescribedResult::Data(DescribedData { data }),
             })
             .collect()
     }
@@ -1500,6 +1516,32 @@ impl<'a> DescribedNode<'a> {
     pub fn diagnostics(&self) -> Vec<DescribedDiagnostic<'a>> {
         let index = Some(self.index);
         self.all.diagnostics_where(|node| node == index)
+    }
+
+    /// What was printed right in it, in order. See [`Described::results`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::testing::{self, DescribedResult};
+    /// use fanfare::List;
+    ///
+    /// let (_, described) = testing::record(|scope| {
+    ///     scope.step("listing").run(|scope| {
+    ///         scope.print(List::new(["api", "web"]));
+    ///         std::io::Result::Ok(())
+    ///     })
+    /// });
+    ///
+    /// let [DescribedResult::List(list)] = described.task("listing").results()[..] else {
+    ///     panic!("expected a list: {described}");
+    /// };
+    ///
+    /// assert_eq!(list.items(), ["api", "web"]);
+    /// ```
+    pub fn results(&self) -> Vec<DescribedResult<'a>> {
+        let index = Some(self.index);
+        self.all.results_where(|node| node == index)
     }
 
     /// What the user was asked in it, in order. See [`Described::questions`].

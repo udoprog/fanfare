@@ -255,7 +255,7 @@ fn a_result_ends_a_run_which_went_well() {
         scope.step("listing").run(|scope| {
             scope.print(List::new(["api"]));
             scope.warning("one was left out");
-            // Not before everything else is over.
+            // Not before the step is over.
             assert!(!fake.stderr.text().contains("api"));
             ok()
         })
@@ -1899,6 +1899,65 @@ fn many_threads() {
 
     assert_eq!(shown.lines().count(), 8 * 50 + 8 + 1, "{shown}");
     assert!(shown.ends_with("✓   0.0s ship deploy · 8 ok\n"), "{shown}");
+}
+
+/// Prints in three tasks of a group and outside of any, where `written` is what
+/// stdout has so far.
+fn print_in_tasks(fake: &Fake, written: impl Fn() -> String) -> ExitCode {
+    fake.run(app(), |scope, presenter| {
+        scope.print(List::new(["outside"]));
+        let group = scope.group("deploy", 3);
+
+        let api = group.task("api");
+        api.step("listing").run(|scope| {
+            scope.print(List::new(["api 1"]));
+            ok()
+        })?;
+
+        let web = group.task("web");
+        web.print(List::new(["web"]));
+        api.print(List::new(["api 2"]));
+        assert!(!written().contains("api 1"));
+
+        fake.pass(1000);
+        presenter.tick();
+        api.ok();
+        assert!(written().contains("api 1\napi 2\n"));
+
+        let db = group.task("db");
+        db.print(List::new(["db"]));
+        _ = db.run(|_| Err::<(), _>(error("no replicas")));
+        assert!(written().contains("\ndb\n"));
+        assert!(!written().contains("web\n"));
+        ok()
+    })
+}
+
+#[test]
+fn results_are_written_once_their_task_is_over() {
+    let fake = Fake::piped();
+    let code = print_in_tasks(&fake, || fake.stdout.text());
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(fake.stdout.text(), "api 1\napi 2\ndb\nweb\noutside\n");
+
+    let fake = Fake::terminal().env("NO_COLOR", "1");
+    let code = print_in_tasks(&fake, || fake.stdout.shown(usize::from(COLUMNS)));
+    assert_eq!(code, ExitCode::SUCCESS);
+
+    fake.assert_shown(
+        "
+✓   1.0s api deploy 1/3
+api 1
+api 2
+✗   0.0s db  deploy 2/3 · no replicas
+db
+■   1.0s web deploy · cancelled
+web
+✗  error db  no replicas
+✗   1.0s ship deploy · 1 ok · 1 failed · 1 cancelled
+outside
+",
+    );
 }
 
 #[test]

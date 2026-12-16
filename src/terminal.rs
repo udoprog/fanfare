@@ -310,10 +310,17 @@ impl Terminal {
     /// If that fails it is returned by [`Terminal::finish`], and no more results
     /// are written.
     pub(crate) fn print(&self, result: impl Into<Stdout>) {
+        self.queue_print(result);
+        self.flush();
+    }
+
+    /// The same as [`Terminal::print`], but nothing is written until the next
+    /// [`Terminal::flush`], as with [`Terminal::queue`].
+    pub(crate) fn queue_print(&self, result: impl Into<Stdout>) {
         let result = result.into();
 
         if !result.is_empty() {
-            self.change(|state| state.items.push(Item::Results(result)));
+            self.enqueue(|state| state.items.push(Item::Results(result)));
         }
     }
 

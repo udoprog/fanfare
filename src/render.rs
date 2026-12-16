@@ -346,7 +346,7 @@ impl Renderer {
     }
 
     fn lines(&mut self, change: Change, now: Duration) -> Vec<Kept> {
-        if let Change::Printed(..) = &change {
+        if let Change::Printed { .. } = &change {
             self.printed = true;
 
             if self.ends_with_result() {
@@ -463,6 +463,25 @@ impl Renderer {
 
     pub(crate) fn is_running(&self, node: NodeId) -> bool {
         self.state.node(node).is_some()
+    }
+
+    /// The task `node` is a part of, which a task in a group started in it is
+    /// too, if it is running.
+    pub(crate) fn task_of(&self, node: NodeId) -> Option<NodeId> {
+        Some(self.state.node(node)?.task_id)
+    }
+
+    /// Whether `task` is over and its line was given, which that of the only
+    /// task of a group is with the end of the group.
+    pub(crate) fn is_done(&self, task: NodeId) -> bool {
+        let is_only = |info: &GroupInfo| info.only.as_ref().is_some_and(|e| e.node.id == task);
+        !self.is_running(task) && !self.groups.values().any(is_only)
+    }
+
+    /// The lines which come before results which are written now, since it is
+    /// known that a result follows them.
+    pub(crate) fn before_results(&mut self) -> Vec<Kept> {
+        self.take_last()
     }
 
     /// Whether a step of `node` failed with `failure` already, or with what

@@ -1180,6 +1180,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn links_only_go_to_coloured_stdout() {
+        for (stdout_accent, expected) in [
+            (None, "see docs\n"),
+            (
+                Some(Accent::Cyan),
+                "see \x1b]8;;https://e.com\x1b\\docs\x1b]8;;\x1b\\\n",
+            ),
+        ] {
+            let (stderr, stdout) = (Buf::default(), Buf::default());
+            let options = Options {
+                stdout_accent,
+                ..LIVE
+            };
+            let terminal = Terminal::new(options, size(4, 10), stderr.clone(), stdout.clone());
+            let mut line = line("see ");
+            line.push_link(Role::Plain, "docs", Some("https://e.com"));
+            terminal.print(vec![line]);
+            terminal.finish().unwrap();
+            assert_eq!(stdout.text(), expected);
+        }
+    }
+
+    #[test]
     fn bytes_go_to_stdout_as_they_are() {
         let (stderr, stdout) = (Buf::default(), Buf::default());
         let options = Options {

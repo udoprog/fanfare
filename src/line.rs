@@ -62,8 +62,26 @@ impl Role {
 /// is added to it. The exception is [`Line::exact`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Line {
-    parts: Vec<(Role, String)>,
+    parts: Vec<Part>,
     is_exact: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Part {
+    role: Role,
+    text: String,
+    /// Where the part links to, made safe to write in a hyperlink.
+    link: Option<String>,
+}
+
+impl Part {
+    fn new(role: Role, text: String) -> Self {
+        Self {
+            role,
+            text,
+            link: None,
+        }
+    }
 }
 
 impl Line {
@@ -75,13 +93,24 @@ impl Line {
     /// terminal.
     pub(crate) fn exact(role: Role, text: impl Into<String>) -> Self {
         Self {
-            parts: vec![(role, text.into())],
+            parts: vec![Part::new(role, text.into())],
             is_exact: true,
         }
     }
 
     /// Add text, in which control characters are replaced by spaces.
     pub(crate) fn push(&mut self, role: Role, text: impl AsRef<str>) -> &mut Self {
+        self.push_link(role, text, None)
+    }
+
+    /// Add text as with [`Line::push`], which links to `url` when the line is
+    /// coloured.
+    pub(crate) fn push_link(
+        &mut self,
+        role: Role,
+        text: impl AsRef<str>,
+        url: Option<&str>,
+    ) -> &mut Self {
         let text = text
             .as_ref()
             .chars()
@@ -89,7 +118,11 @@ impl Line {
             .collect::<String>();
 
         if !text.is_empty() {
-            self.parts.push((role, text));
+            self.parts.push(Part {
+                role,
+                text,
+                link: url.map(escape_url),
+            });
         }
 
         self
@@ -106,7 +139,7 @@ impl Line {
         let missing = width.saturating_sub(self.width());
 
         if missing > 0 && !self.is_exact {
-            self.parts.push((Role::Plain, " ".repeat(missing)));
+            self.parts.push(Part::new(Role::Plain, " ".repeat(missing)));
         }
 
         self
@@ -114,7 +147,7 @@ impl Line {
 
     /// How many columns the line takes up.
     pub(crate) fn width(&self) -> usize {
-        self.parts.iter().map(|(_, text)| text.width()).sum()
+        self.parts.iter().map(|part| part.text.width()).sum()
     }
 
     /// Cut the line off so that it fits in `max` columns.
@@ -126,35 +159,37 @@ impl Line {
         let mut left = max.saturating_sub(1);
         let mut parts = Vec::new();
 
-        for (role, text) in self.parts.drain(..) {
-            let width = text.width();
+        for mut part in self.parts.drain(..) {
+            let width = part.text.width();
 
             if width <= left {
                 left = left.saturating_sub(width);
-                parts.push((role, text));
+                parts.push(part);
                 continue;
             }
 
-            parts.push((role, take_width(text.chars(), left)));
+            part.text = take_width(part.text.chars(), left);
+            parts.push(part);
             break;
         }
 
         if max > 0 {
-            parts.push((Role::Dim, "…".to_owned()));
+            parts.push(Part::new(Role::Dim, "…".to_owned()));
         }
 
         self.parts = parts;
     }
 
     /// The line without its line break, and without spaces at its end unless it
-    /// is exact. It has no colours without an accent.
+    /// is exact. It has no colours or links without an accent.
     pub(crate) fn render(&self, accent: Option<Accent>) -> String {
         let mut out = String::new();
         // Where the line ends if what is left of it is only spaces.
         let mut end = 0;
 
-        for (role, text) in &self.parts {
+        for Part { role, text, link } in &self.parts {
             let code = accent.map_or("", |accent| role.code(accent));
+            let link = link.as_deref().filter(|_| accent.is_some());
             let trimmed = text.trim_end_matches(' ');
 
             if trimmed.is_empty() {
@@ -163,11 +198,22 @@ impl Line {
             }
 
             let spaces = text.len().saturating_sub(trimmed.len());
+
+            if let Some(link) = link {
+                out.push_str("\x1b]8;;");
+                out.push_str(link);
+                out.push_str("\x1b\\");
+            }
+
             out.push_str(code);
             out.push_str(trimmed);
 
             if !code.is_empty() {
                 out.push_str("\x1b[0m");
+            }
+
+            if link.is_some() {
+                out.push_str("\x1b]8;;\x1b\\");
             }
 
             end = out.len();
@@ -180,6 +226,22 @@ impl Line {
 
         out
     }
+}
+
+/// A URL with every byte which is not printable ASCII percent-encoded, which
+/// is all a hyperlink may hold. Nothing in it can end the hyperlink early.
+fn escape_url(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+
+    for byte in url.bytes() {
+        if byte.is_ascii_graphic() {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+
+    out
 }
 
 fn take_width(chars: impl Iterator<Item = char>, max: usize) -> String {
@@ -308,6 +370,25 @@ mod tests {
     fn control_characters_are_replaced() {
         let line = line(&[(Role::Plain, "a\x1b[2Jb\r\nc\td")]);
         assert_eq!(line.render(CYAN), "a [2Jb  c d");
+    }
+
+    #[test]
+    fn links_are_cut_off_with_their_text() {
+        let mut line = Line::default();
+        line.push_link(Role::Path, "abc  ", Some("https://e.com/ä"));
+        line.push(Role::Plain, "def");
+
+        assert_eq!(line.render(None), "abc  def");
+        assert_eq!(
+            line.render(CYAN),
+            "\x1b]8;;https://e.com/%C3%A4\x1b\\\x1b[35mabc\x1b[0m\x1b]8;;\x1b\\  def"
+        );
+
+        line.truncate(3);
+        assert_eq!(
+            line.render(CYAN),
+            "\x1b]8;;https://e.com/%C3%A4\x1b\\\x1b[35mab\x1b[0m\x1b]8;;\x1b\\\x1b[90m…\x1b[0m"
+        );
     }
 
     #[test]

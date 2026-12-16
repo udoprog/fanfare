@@ -209,6 +209,8 @@ pub struct Text {
     text: String,
     /// The parts of `text` which have a meaning, in order.
     marks: Vec<(Meaning, Range<usize>)>,
+    /// The parts of `text` which link somewhere, in order.
+    links: Vec<(String, Range<usize>)>,
 }
 
 impl Text {
@@ -302,6 +304,44 @@ impl Text {
         self.mark(Meaning::Muted, text)
     }
 
+    /// Add `text` which links to `url`, such as `file:///home/me/doc.pdf`.
+    ///
+    /// In a terminal which is coloured it is written as a hyperlink, which
+    /// opens `url` when clicked if the terminal supports it. Everywhere else
+    /// only `text` is written.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::Text;
+    ///
+    /// let text = Text::new()
+    ///     .link(Text::new().path("guide.pdf"), "file:///docs/guide.pdf")
+    ///     .plain(" ")
+    ///     .link("page 4", "file:///docs/guide.pdf#page=4");
+    /// ```
+    pub fn link(mut self, text: impl Into<Text>, url: impl Into<String>) -> Self {
+        let text = text.into();
+        let start = self.text.len();
+        let mut at = 0;
+
+        for (meaning, range) in &text.marks {
+            let before = text.text.get(at..range.start).unwrap_or_default();
+            self = self.with(None, before);
+            let marked = text.text.get(range.clone()).unwrap_or_default();
+            self = self.with(Some(*meaning), marked);
+            at = range.end;
+        }
+
+        self = self.with(None, text.text.get(at..).unwrap_or_default());
+
+        if !text.text.is_empty() {
+            self.links.push((url.into(), start..self.text.len()));
+        }
+
+        self
+    }
+
     fn with(mut self, meaning: Option<Meaning>, text: &str) -> Self {
         let start = self.text.len();
         self.text.push_str(text);
@@ -325,23 +365,39 @@ impl Text {
         marks.filter_map(|(_, range)| self.text.get(range.clone()))
     }
 
-    fn line(&self) -> Line {
-        let mut out = Line::default();
-        let mut at = 0;
+    /// The parts which link somewhere, with where they link to, in order.
+    pub(crate) fn linked(&self) -> impl Iterator<Item = (&str, &str)> {
+        let links = self.links.iter();
+        links.filter_map(|(url, range)| Some((self.text.get(range.clone())?, url.as_str())))
+    }
 
-        for (meaning, range) in &self.marks {
-            out.push(
-                Role::Plain,
-                self.text.get(at..range.start).unwrap_or_default(),
-            );
-            out.push(
-                meaning.role(),
-                self.text.get(range.clone()).unwrap_or_default(),
-            );
-            at = range.end;
+    fn line(&self) -> Line {
+        let ranges = self.marks.iter().map(|(_, range)| range);
+        let ranges = ranges.chain(self.links.iter().map(|(_, range)| range));
+
+        let mut bounds = ranges
+            .flat_map(|range| [range.start, range.end])
+            .chain([0, self.text.len()])
+            .collect::<Vec<_>>();
+
+        bounds.sort_unstable();
+        bounds.dedup();
+
+        let mut out = Line::default();
+
+        for pair in bounds.windows(2) {
+            let &[start, end] = pair else {
+                continue;
+            };
+
+            let within = |range: &Range<usize>| range.start <= start && end <= range.end;
+            let mark = self.marks.iter().find(|(_, range)| within(range));
+            let role = mark.map_or(Role::Plain, |(meaning, _)| meaning.role());
+            let link = self.links.iter().find(|(_, range)| within(range));
+            let text = self.text.get(start..end).unwrap_or_default();
+            out.push_link(role, text, link.map(|(url, _)| url.as_str()));
         }
 
-        out.push(Role::Plain, self.text.get(at..).unwrap_or_default());
         out
     }
 }
@@ -351,6 +407,7 @@ impl From<String> for Text {
         Self {
             text,
             marks: Vec::new(),
+            links: Vec::new(),
         }
     }
 }
@@ -1166,6 +1223,36 @@ mod tests {
             "\x1b[1mCHANGE\x1b[0m    \x1b[1mNOTE\x1b[0m\n\
             \x1b[35mapi.tom\x1b[0m\x1b[90m…\x1b[0m  frozen\n"
         );
+    }
+
+    #[test]
+    fn links_are_written_only_with_colour() {
+        let text = Text::new()
+            .plain("in ")
+            .link(Text::new().path("a.pdf").plain(" p"), "file:///a.pdf")
+            .plain(" ")
+            .link("4", "file:///a b.pdf#page=4\x1b]8;;\x07x");
+
+        assert_eq!(
+            text.linked().collect::<Vec<_>>(),
+            [
+                ("a.pdf p", "file:///a.pdf"),
+                ("4", "file:///a b.pdf#page=4\x1b]8;;\x07x")
+            ]
+        );
+        assert_eq!(text.marked(Meaning::Path).collect::<Vec<_>>(), ["a.pdf"]);
+
+        let mut list = List::default();
+        list.push(text);
+        let list = Printed::List(list);
+
+        assert_eq!(render(&list, None, None), "in a.pdf p 4\n");
+
+        let coloured = "in \x1b]8;;file:///a.pdf\x1b\\\x1b[35ma.pdf\x1b[0m\x1b]8;;\x1b\\\
+            \x1b]8;;file:///a.pdf\x1b\\ p\x1b]8;;\x1b\\ \
+            \x1b]8;;file:///a%20b.pdf#page=4%1B]8;;%07x\x1b\\4\x1b]8;;\x1b\\\n";
+
+        assert_eq!(render(&list, None, Some(Accent::Cyan)), coloured);
     }
 
     #[test]

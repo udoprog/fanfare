@@ -2627,6 +2627,28 @@ impl<'a> DescribedList<'a> {
         items.flat_map(|item| item.marked(meaning)).collect()
     }
 
+    /// The parts of its items which link somewhere, with where they link to, in
+    /// order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{List, Text, testing};
+    ///
+    /// let (_, described) = testing::record(|scope| {
+    ///     let mut list = List::default();
+    ///     list.push(Text::new().link("guide.pdf", "file:///docs/guide.pdf"));
+    ///     scope.print(list);
+    /// });
+    ///
+    /// let links = described.list().links();
+    /// assert_eq!(links, [("guide.pdf", "file:///docs/guide.pdf")]);
+    /// ```
+    pub fn links(&self) -> Vec<(&'a str, &'a str)> {
+        let items = self.list.items().iter();
+        items.flat_map(Text::linked).collect()
+    }
+
     fn write(&self, f: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {
         writeln!(f, "{indent}list")?;
 
@@ -2759,6 +2781,28 @@ impl<'a> DescribedTable<'a> {
         let cells = self.table.rows().iter().flatten();
         let texts = cells.filter_map(Cell::text);
         texts.flat_map(|text| text.marked(meaning)).collect()
+    }
+
+    /// The parts of its cells which link somewhere, with where they link to,
+    /// row by row.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fanfare::{Cell, Table, Text, testing};
+    ///
+    /// let (_, described) = testing::record(|scope| {
+    ///     let mut table = Table::new().column("crate");
+    ///     table.row([Cell::from(Text::new().link("serde", "https://serde.rs"))]);
+    ///     scope.print(table);
+    /// });
+    ///
+    /// assert_eq!(described.table().links(), [("serde", "https://serde.rs")]);
+    /// ```
+    pub fn links(&self) -> Vec<(&'a str, &'a str)> {
+        let cells = self.table.rows().iter().flatten();
+        let texts = cells.filter_map(Cell::text);
+        texts.flat_map(Text::linked).collect()
     }
 
     fn write(&self, f: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {

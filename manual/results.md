@@ -121,6 +121,29 @@ how it is written when there is no colour. Text which is already coloured, such 
 with escape sequences, can't be passed on: the escape sequences would be shown as
 text.
 
+A part can also link somewhere, such as to the file it names:
+
+```rust
+use fanfare::{List, Scope, Text};
+
+fn show(scope: &Scope) {
+    let mut list = List::default();
+
+    list.push(
+        Text::new()
+            .link(Text::new().path("guide.pdf"), "file:///docs/guide.pdf")
+            .plain(": ")
+            .link("page 4", "file:///docs/guide.pdf#page=4"),
+    );
+
+    scope.print(list);
+}
+```
+
+Where it is coloured, it is written as a terminal hyperlink, which opens the link when
+it is clicked in a terminal which supports them. Everywhere else only the text is
+written, so the text has to make sense on its own.
+
 ## Diffs
 
 A diff is about one file, with the text before and after:

@@ -181,8 +181,9 @@ pub(crate) enum Change {
         /// Why it was started, such as `docs/install.md changed`.
         trigger: Option<String>,
     },
-    /// A watch is up. From then on it waits for a change whenever nothing is
-    /// built.
+    /// A watch is up. With an address this says where it can be reached, and
+    /// without one that from then on it waits for a change whenever nothing is
+    /// built. A [`Change::BuildStarted`] with a trigger says the latter too.
     Up {
         id: NodeId,
         /// Where it can be reached, which is added to what was told before.

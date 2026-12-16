@@ -46,6 +46,7 @@ fn serve(watch: &Watch, port: u16) -> Result<()> {
     let first = watch.build("build");
     first.run(|scope| build(scope, 48, "plain"))?;
     watch.serving(format_args!("http://127.0.0.1:{port}"));
+    watch.waiting();
 
     for (millis, path, pages, theme) in CHANGES {
         if !wait(watch, millis) {

@@ -1785,6 +1785,121 @@ Hint: run `quill themes` to list them
 }
 
 #[test]
+fn serving_alone_is_not_waiting() {
+    let mut run = Run::quill(true, Verbosity::Normal);
+    let (_, serve) = run.watch("serve");
+    let build = run.build(serve, None);
+    run.ok(build, "");
+    run.up(serve, ADDRESS);
+    run.assert_drawn(ROOM, "●   0.0s quill serve · http://127.0.0.1:8080\n");
+
+    run.up(serve, None);
+    run.assert_drawn(
+        ROOM,
+        "●   0.0s quill serve · http://127.0.0.1:8080 · waiting for changes\n",
+    );
+}
+
+#[test]
+fn a_rebuild_is_waiting() {
+    let mut run = Run::quill(true, Verbosity::Normal);
+    let (_, serve) = run.watch("serve");
+    run.up(serve, ADDRESS);
+    let build = run.build(serve, Some("a.md changed"));
+    run.ok(build, "");
+    run.assert_drawn(
+        ROOM,
+        "●   0.0s quill serve · http://127.0.0.1:8080 · waiting for changes\n",
+    );
+}
+
+const UP_AND_WAITING: &str = "●        quill serve · http://127.0.0.1:8080 · waiting for changes\n";
+
+/// A watch which was built once, and is not yet up.
+fn built_once() -> (Run, NodeId) {
+    let mut run = Run::quill(false, Verbosity::Normal);
+    let (_, serve) = run.watch("serve");
+    let build = run.build(serve, None);
+    run.ok(build, "");
+    run.kept.clear();
+    (run, serve)
+}
+
+#[test]
+fn what_is_up_is_said_in_one_line() {
+    for addresses in [[ADDRESS, None], [None, ADDRESS]] {
+        let (mut run, serve) = built_once();
+
+        for address in addresses {
+            run.up(serve, address);
+        }
+
+        run.assert_kept("");
+        run.remind();
+        run.remind();
+        run.assert_kept(UP_AND_WAITING);
+    }
+
+    let (mut run, serve) = built_once();
+    run.up(serve, ADDRESS);
+    run.up(serve, Some("http://192.168.1.4:8080"));
+    run.remind();
+
+    run.assert_kept("●        quill serve · http://127.0.0.1:8080 · http://192.168.1.4:8080\n");
+}
+
+#[test]
+fn what_is_up_comes_before_what_follows_it() {
+    let (mut run, serve) = built_once();
+    run.up(serve, ADDRESS);
+    run.up(serve, None);
+    let build = run.build(serve, Some("a.md changed"));
+    run.assert_kept("");
+    run.ok(build, "");
+    run.up(serve, Some("http://192.168.1.4:8080"));
+    run.remind();
+
+    run.assert_kept(
+        "
+●        quill serve · http://127.0.0.1:8080 · waiting for changes
+✓   0.0s build · a.md changed
+●        quill serve · http://127.0.0.1:8080 · http://192.168.1.4:8080 · waiting for changes
+",
+    );
+}
+
+#[test]
+fn what_is_up_is_said_at_the_end() {
+    let (mut run, serve) = built_once();
+    run.up(serve, ADDRESS);
+    run.up(serve, None);
+    let lines = run.renderer.finish(run.now);
+    run.keep(lines);
+
+    let up = UP_AND_WAITING.trim_end();
+    assert_eq!(run.kept.first().map(String::as_str), Some(up));
+    assert_eq!(run.kept.len(), 2);
+}
+
+#[test]
+fn what_is_up_comes_between_the_same_warnings() {
+    let (mut run, serve) = built_once();
+    run.warn(serve, "slow");
+    run.warn(serve, "slow");
+    run.up(serve, ADDRESS);
+    run.warn(serve, "slow");
+
+    run.assert_kept(
+        "
+!   warn slow
+!   warn slow · 2 times
+●        quill serve · http://127.0.0.1:8080
+!   warn slow
+",
+    );
+}
+
+#[test]
 fn keeps_running_on_narrow_terminals() {
     let (mut run, _, serve) = serve(true);
 
@@ -1866,8 +1981,9 @@ fn keeps_running_plain() {
     run.assert_kept(
         "
 ✓   2.3s build · 48 pages
-●        quill serve · http://127.0.0.1:8080 · waiting for changes
+●        quill serve · http://127.0.0.1:8080
 ✓   0.6s build · 1 page · docs/install.md changed
+●        quill serve · http://127.0.0.1:8080 · waiting for changes
 ✗   0.7s build · cannot render `docs/tasks.md` · quill.toml changed
    cause there is no theme named `slate`
 Hint: run `quill themes` to list them
@@ -1980,7 +2096,7 @@ fn a_first_build_which_fails() {
    cause there is no theme named `slate`
 Hint: run `quill themes` to list them
 ✗   0.0s build · failed
-●        quill serve · http://127.0.0.1:8080 · waiting for changes
+●        quill serve · http://127.0.0.1:8080
 ✗   0.0s quill serve · failed
 ",
     );
@@ -2010,8 +2126,10 @@ fn up_without_an_address_or_builds() {
     let mut run = Run::quill(false, Verbosity::Normal);
     let (_, serve) = run.watch("serve");
     run.up(serve, ADDRESS);
+    run.remind();
     run.up(serve, ADDRESS);
     run.up(serve, Some("http://192.168.1.4:8080"));
+    run.remind();
 
     run.assert_kept(
         "

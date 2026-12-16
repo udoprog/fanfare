@@ -110,7 +110,15 @@ pub(crate) struct Renderer {
     stopping: bool,
     /// What plain output last said about each watch which is up.
     up: BTreeMap<NodeId, Line>,
+    held: Option<Held>,
     repeated: Option<Repeated>,
+}
+
+/// What plain output says about a watch which is up, held back since the next
+/// thing said about the same watch can take its place.
+struct Held {
+    node: NodeId,
+    lines: Vec<Line>,
 }
 
 /// The last line which stays, if that is a warning. The same one is then not told
@@ -186,6 +194,7 @@ impl Renderer {
             started: 0,
             stopping: false,
             up: BTreeMap::new(),
+            held: None,
             repeated: None,
         }
     }
@@ -200,7 +209,17 @@ impl Renderer {
     /// A warning which is given many times in a row is only told the first time.
     /// How often it was given comes before the next line, and every now and then
     /// from [`Renderer::remind`]. It is drawn until then.
+    ///
+    /// What plain output says because of a [`Change::Up`] is held back, so that
+    /// several in a row give one line. It comes before the next line, or from
+    /// [`Renderer::remind`] or [`Renderer::release`].
     pub(crate) fn apply(&mut self, change: Change, now: Duration) -> Vec<Kept> {
+        let held = self.held.take();
+        let out = self.without_repeats(change, now);
+        self.after_held(held, out)
+    }
+
+    fn without_repeats(&mut self, change: Change, now: Duration) -> Vec<Kept> {
         // What is below a warning, if it is one: its further lines and its hints.
         let own_hints = match &change {
             Change::Feedback {
@@ -262,6 +281,27 @@ impl Renderer {
         let next = own_hints.map(|hints| Repeated::new(line.clone(), hints, now));
         let out = self.end_row(out);
         self.repeated = next;
+        out
+    }
+
+    /// Give what is held back, since something else is about to be written.
+    pub(crate) fn release(&mut self) -> Vec<Kept> {
+        let lines = self.held.take().into_iter().flat_map(|held| held.lines);
+        lines.map(Kept::from).collect()
+    }
+
+    /// Put what was held back in front of `out`, which was made after it. It is
+    /// held on if nothing is kept and nothing newer is said about the same watch.
+    fn after_held(&mut self, held: Option<Held>, mut out: Vec<Kept>) -> Vec<Kept> {
+        match (held, &self.held) {
+            (Some(held), Some(next)) if held.node == next.node => {}
+            (Some(held), None) if out.is_empty() => self.held = Some(held),
+            (Some(held), _) => {
+                out.splice(..0, held.lines.into_iter().map(Kept::from));
+            }
+            (None, _) => {}
+        }
+
         out
     }
 
@@ -355,9 +395,14 @@ impl Renderer {
                     self.names = self.names.max(name.width());
                 }
 
+                let up = match &change {
+                    Change::Up { id, .. } => Some(*id),
+                    _ => None,
+                };
+
                 let ended = self.state.apply(change, now);
                 self.ended(ended, &mut out);
-                self.up_lines(&mut out);
+                self.up_lines(up, &mut out);
             }
         }
 
@@ -388,7 +433,7 @@ impl Renderer {
     /// End everything which is still running, and tell how much was found outside
     /// of it.
     pub(crate) fn finish(&mut self, now: Duration) -> Vec<Kept> {
-        let mut out = Vec::new();
+        let mut out = self.release();
         out.extend(
             self.repeated
                 .take()
@@ -409,8 +454,8 @@ impl Renderer {
     }
 
     /// Say that something is up and what it waits for, unless that was the last
-    /// thing said about it.
-    fn up_lines(&mut self, out: &mut Vec<Kept>) {
+    /// thing said about it. What is said about `hold` is held back.
+    fn up_lines(&mut self, hold: Option<NodeId>, out: &mut Vec<Kept>) {
         let quiet = self.options.verbosity == Verbosity::Quiet;
 
         if self.options.live || self.stopping || quiet {
@@ -431,8 +476,23 @@ impl Renderer {
                 let title = self.title(group, Some(&node.task));
                 let line = self.watch_line(watch, None, start, title, usize::MAX);
 
-                if self.up.get(&node.id) != Some(&line) {
-                    self.up.insert(node.id, line.clone());
+                if self.up.get(&node.id) == Some(&line) {
+                    continue;
+                }
+
+                self.up.insert(node.id, line.clone());
+
+                if hold == Some(node.id) {
+                    // It takes its place among the lines now, so this ends a row
+                    // of warnings.
+                    let counted = self.repeated.take().and_then(|r| r.counted());
+                    out.extend(counted.map(Kept::from));
+
+                    self.held = Some(Held {
+                        node: node.id,
+                        lines: vec![line],
+                    });
+                } else {
                     out.push(line.into());
                 }
             }
@@ -467,8 +527,10 @@ impl Renderer {
     /// It is told without what a task already failed with, so there are no lines
     /// if that is all of it.
     pub(crate) fn error(&mut self, failure: &Failure) -> Vec<Kept> {
+        let held = self.held.take();
         let out = self.error_lines(failure);
-        self.end_row(out)
+        let out = self.end_row(out);
+        self.after_held(held, out)
     }
 
     fn error_lines(&mut self, failure: &Failure) -> Vec<Kept> {
@@ -508,15 +570,23 @@ impl Renderer {
     /// What can be done about an error which was shown already, other than what
     /// was said when a task failed with it.
     pub(crate) fn hints(&mut self, hints: &[String]) -> Vec<Kept> {
+        let held = self.held.take();
         let mut out = self.take_last();
         let is_new = |hint: &&String| !self.failures.iter().any(|f| f.hints.contains(hint));
         out.extend(hints.iter().filter(is_new).map(|h| hint_line(h).into()));
-        self.end_row(out)
+        let out = self.end_row(out);
+        self.after_held(held, out)
     }
 
     /// The lines of what has been running for long, for plain output. This is to
     /// be asked for every now and then, such as once each second.
     pub(crate) fn remind(&mut self, now: Duration) -> Vec<Kept> {
+        let mut out = self.release();
+        out.extend(self.reminders_due(now));
+        out
+    }
+
+    fn reminders_due(&mut self, now: Duration) -> Vec<Kept> {
         let mut out = Vec::new();
 
         if self.options.live {
@@ -1463,7 +1533,7 @@ fn trigger(node: &Node) -> Option<&str> {
 }
 
 /// What a watch does while nothing is built, and the same in fewer words. Is empty
-/// if it isn't known to build anything.
+/// if there is nothing to say about that.
 fn waits_for(watch: &Watch) -> (Styled<'static>, Styled<'static>) {
     let is_serving = !watch.addresses.is_empty();
 
@@ -1472,7 +1542,7 @@ fn waits_for(watch: &Watch) -> (Styled<'static>, Styled<'static>) {
             (Role::Plain, "serving the last good build"),
             (Role::Plain, "old build"),
         )
-    } else if watch.waiting || watch.builds.ended() > 0 {
+    } else if watch.is_waiting() {
         ((Role::Dim, "waiting for changes"), (Role::Dim, "waiting"))
     } else {
         ((Role::Dim, ""), (Role::Dim, ""))

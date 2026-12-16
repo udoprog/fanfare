@@ -812,6 +812,30 @@ fn asking_for_something_typed() {
 }
 
 #[test]
+fn what_is_up_is_said_before_a_question() {
+    let (fake, user) = Fake::attended();
+    let fake = fake.env("SHIP_PLAIN", "1");
+    user.act([Act::Type("y")]);
+
+    let code = fake.run(app(), |scope, _| {
+        scope.watch("serve").run(|watch| {
+            watch.serving("http://127.0.0.1:8080");
+            assert!(watch.confirm("stop?", "pass `--yes`").ask()?);
+            Ok::<_, Error>(())
+        })
+    });
+
+    assert_eq!(code, ExitCode::SUCCESS);
+
+    assert_text(
+        &user.seen()[0],
+        "
+●        ship serve · http://127.0.0.1:8080
+?    ask stop? [y/N] ",
+    );
+}
+
+#[test]
 fn a_refused_answer_says_what_is_wanted() {
     let body = |scope: &Scope, user: &User| {
         let group = scope.group("deploy", 2);

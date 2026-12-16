@@ -125,6 +125,8 @@ pub(crate) struct Watch {
     pub(crate) addresses: Vec<String>,
     /// Whether it said that it waits for changes.
     pub(crate) waiting: bool,
+    /// Whether a build was started because of something.
+    pub(crate) rebuilt: bool,
     pub(crate) builds: Tally,
     /// Whether the last build failed, not counting those which were skipped or
     /// cancelled.
@@ -134,6 +136,12 @@ pub(crate) struct Watch {
 impl Watch {
     pub(crate) fn is_up(&self) -> bool {
         self.waiting || !self.addresses.is_empty()
+    }
+
+    /// Whether it is known to wait for changes. Saying where it can be reached
+    /// is not enough, since it may only serve what it built once.
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.waiting || self.rebuilt
     }
 
     fn end_build(&mut self, outcome: &Outcome) {
@@ -479,7 +487,8 @@ impl State {
                 name,
                 trigger,
             } => {
-                if self.node(watch).is_some_and(|n| n.watch().is_some()) {
+                if let Some(Kind::Watch(state)) = self.node_mut(watch).map(|n| &mut n.kind) {
+                    state.rebuilt |= trigger.is_some();
                     self.start_step(id, watch, name, Kind::Build { trigger }, now);
                 }
             }

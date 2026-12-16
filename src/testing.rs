@@ -1766,14 +1766,15 @@ impl<'a> DescribedNode<'a> {
 
         let indent = &format!("{indent}  ");
 
-        if self.is_up() {
-            match self.addresses()[..] {
-                [] => writeln!(f, "{indent}waiting for changes")?,
-                ref addresses => {
-                    for address in addresses {
-                        entry(f, indent, "serving", address)?;
-                    }
-                }
+        if let Kind::Watch(watch) = &self.data.kind
+            && watch.is_up()
+        {
+            for address in &watch.addresses {
+                entry(f, indent, "serving", address)?;
+            }
+
+            if watch.is_waiting() {
+                writeln!(f, "{indent}waiting for changes")?;
             }
         }
 
@@ -2728,6 +2729,7 @@ outside of any task
 group serve (of 1)
   task serve: ok
     serving: http://127.0.0.1:8080
+    waiting for changes
     warning: the backend is down
     step build: ok
       result: 48 pages
@@ -2738,6 +2740,34 @@ group serve (of 1)
       error: no theme
     step build: skipped, not used
       trigger: a.md changed
+";
+
+        assert_eq!(described.to_string(), expected);
+    }
+
+    #[test]
+    fn a_watch_only_waits_if_it_said_so() {
+        let (_, described) = record(|scope| {
+            let watch = scope.watch("serve");
+            watch.build("build").ok();
+            watch.serving("here");
+            watch.ok();
+
+            let watch = scope.watch("both");
+            watch.serving("here");
+            watch.waiting();
+            watch.ok();
+        });
+
+        let expected = "\
+group serve (of 1)
+  task serve: ok
+    serving: here
+    step build: ok
+group both (of 1)
+  task both: ok
+    serving: here
+    waiting for changes
 ";
 
         assert_eq!(described.to_string(), expected);

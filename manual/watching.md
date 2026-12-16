@@ -15,6 +15,7 @@ fn serve(scope: &Scope, changes: &Receiver<String>) -> io::Result<()> {
     scope.watch("serve").run(|watch| {
         watch.build("build").run(build)?;
         watch.serving("http://127.0.0.1:8080");
+        watch.waiting();
         let interrupt = watch.interrupt();
 
         while !interrupt.is_set() {
@@ -70,8 +71,11 @@ Hint: run `quill themes` to list them
 * The steps in a build are only shown while it runs, or if they fail. With
   `--verbose` all of them are.
 
-Call `serving` once for each address, as soon as it can be reached. A command which
-builds but doesn't serve calls `waiting` instead.
+Call `serving` once for each address, as soon as it can be reached, and `waiting`
+once it looks for changes. A command which builds but doesn't serve only calls
+`waiting`, and one which serves what it built once only calls `serving`. The last
+line of that one has the address, and nothing about waiting. A `rebuild` says that
+it waits for changes too.
 
 ## The end
 

@@ -38,6 +38,7 @@ use crate::report::AnyError;
 ///     scope.watch("serve").run(|watch| {
 ///         watch.build("build").run(build)?;
 ///         watch.serving("http://127.0.0.1:8080");
+///         watch.waiting();
 ///
 ///         for path in changes {
 ///             let again = watch.rebuild("build", format_args!("{path} changed"));
@@ -80,7 +81,8 @@ impl Watch {
 
     /// Say where it can be reached from now on.
     ///
-    /// Call this once for each address, if there are several.
+    /// Call this once for each address, if there are several. It says nothing
+    /// about waiting for changes, which [`Watch::waiting`] does.
     ///
     /// # Examples
     ///
@@ -102,8 +104,9 @@ impl Watch {
 
     /// Say that from now on it waits for changes whenever nothing is built.
     ///
-    /// This is for a command without an address, which [`Watch::serving`] is
-    /// for. It returns right away.
+    /// A command which serves and builds again calls this as well as
+    /// [`Watch::serving`]. Starting a build with [`Watch::rebuild`] says the
+    /// same. It returns right away.
     ///
     /// # Examples
     ///

@@ -154,6 +154,14 @@ impl Presenter {
         false
     }
 
+    /// Show what is held back, since something else is about to be written.
+    fn release(&self) {
+        // Only plain output holds anything back.
+        if !self.is_live {
+            self.change(|state, _| state.renderer.release());
+        }
+    }
+
     /// Change the state, and show the lines which stay because of it.
     fn change(&self, f: impl FnOnce(&mut State, Duration) -> Vec<Kept>) {
         let now = (self.clock)();
@@ -263,6 +271,7 @@ impl Sink for Presenter {
 
     fn ask(&self, asking: Asking<'_>, is_dropped: &dyn Fn() -> bool) -> Result<String, Error> {
         let is_over = || self.interrupt.is_set() || is_dropped() || self.lock().finished;
+        self.release();
 
         self.desk.ask(&self.terminal, &asking, &is_over, &|| {
             self.lock().renderer.question(asking.node)
@@ -277,6 +286,7 @@ impl Sink for Presenter {
             let is_over = || has_ended() || self.lock().finished;
             let start = || self.lock().renderer.question(asking.node);
             let terminal = &self.terminal;
+            self.release();
             self.desk
                 .ask_async(terminal, &asking, host, is_over, start)
                 .await

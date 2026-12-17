@@ -7,7 +7,7 @@ Here it is called `ship`.
 | Flag | What it does |
 |---|---|
 | `--quiet`, `-q` | Only show what is wrong, and results. |
-| `--verbose`, `-v` | Show every step, and the [programs](feedback.md#programs) which are run and what they print even if they succeed. |
+| `--verbose`, `-v` | Show every step, the [programs](feedback.md#programs) which are run and what they print even if they succeed, and long [diffs](results.md#diffs) in full. |
 | `--debug` | The same, programs which only look something up, and the debug logs of the application. |
 | `--trace` | The same, and its trace logs. |
 | `--color <WHEN>` | Use colour: `auto`, `always` or `never`. |

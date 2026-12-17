@@ -171,6 +171,10 @@ services/cache.toml · new file
    2 + replicas = 1
 ```
 
+Of a long diff only the first 40 lines under its path are shown there, followed by
+how many more there are, so that one large file doesn't bury the rest. Whoever runs
+the application sees all of it with [`--verbose`](settings.md).
+
 Anywhere else it is a patch which `git apply` takes:
 
 ```text

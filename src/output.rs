@@ -3,8 +3,9 @@
 //!
 //! An application says what they hold. [`Printed::layout`] decides what that
 //! looks like, which depends on whether stdout is a terminal: there a table is
-//! made to fit and a diff is made to be read. Anywhere else nothing is cut off,
-//! and a diff is a patch which `git apply` takes. Data is never changed.
+//! made to fit and a diff is made to be read, of which only the start is shown if
+//! it is long. Anywhere else nothing is cut off, and a diff is a patch which
+//! `git apply` takes. Data is never changed.
 
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -12,10 +13,15 @@ use std::ops::Range;
 use similar::{Algorithm, DiffTag};
 
 use crate::line::{Line, Role, format_bytes};
+use crate::settings::Verbosity;
 use crate::terminal::Stdout;
 
 /// How many lines around a change are part of a diff.
 const CONTEXT: usize = 3;
+
+/// How many lines of a diff are shown in a terminal, under the one naming the
+/// file, unless more is asked for.
+const DIFF_LINES: usize = 40;
 
 /// The columns a line number takes up at least.
 const NUMBER_WIDTH: usize = 4;
@@ -38,11 +44,11 @@ pub(crate) enum Printed {
 impl Printed {
     /// What to write to stdout, where `columns` is how wide lines can be if it
     /// is a terminal, and `None` if it isn't.
-    pub(crate) fn layout(self, columns: Option<usize>) -> Stdout {
+    pub(crate) fn layout(self, columns: Option<usize>, verbosity: Verbosity) -> Stdout {
         let lines = match (self, columns) {
             (Printed::List(list), _) => list.layout(),
             (Printed::Table(table), columns) => table.layout(columns),
-            (Printed::Diff(diff), Some(_)) => diff.layout(),
+            (Printed::Diff(diff), Some(_)) => diff.layout(verbosity >= Verbosity::Verbose),
             (Printed::Diff(diff), None) => diff.patch(),
             (Printed::Data(data), _) => return Stdout::Bytes(data.bytes),
         };
@@ -763,6 +769,9 @@ from_integers!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
 
 /// How a file changed, which is what the command was run for.
 ///
+/// In a terminal only the start of a long diff is shown, unless the application is
+/// run with `--verbose`.
+///
 /// If stdout isn't a terminal this is a patch which `git apply` and `patch` take.
 /// It does not say whether a file is executable. The path is relative to where
 /// the patch is applied, with a `/` between its parts.
@@ -854,8 +863,8 @@ impl Diff {
         hunks(&split_lines(&self.old), &split_lines(&self.new))
     }
 
-    /// For somebody to read.
-    fn layout(&self) -> Vec<Line> {
+    /// For somebody to read, who is shown all of it if `is_whole`.
+    fn layout(&self, is_whole: bool) -> Vec<Line> {
         let hunks = self.hunks();
 
         if hunks.is_empty() && self.old == self.new {
@@ -871,10 +880,13 @@ impl Diff {
         }
 
         let mut out = vec![header];
+        let gap = line(Role::Dim, format!("{:>NUMBER_WIDTH$}", "…"));
+        // The rows which are further down than a cut diff goes.
+        let mut more = 0usize;
 
         for (index, hunk) in hunks.iter().enumerate() {
             if index > 0 {
-                out.push(line(Role::Dim, format!("{:>NUMBER_WIDTH$}", "…")));
+                out.push(gap.clone());
             }
 
             for row in &hunk.rows {
@@ -887,6 +899,11 @@ impl Diff {
                 let sign = row.kind.sign();
                 let text = visible(text, row.kind);
 
+                // NB: The header is in `out` but not one of the lines counted.
+                if out.len() > DIFF_LINES {
+                    more = more.saturating_add(1);
+                }
+
                 out.push(line(
                     row.kind.role(),
                     format!("{number:>NUMBER_WIDTH$} {sign} {text}"),
@@ -897,6 +914,19 @@ impl Diff {
                     out.push(line(Role::Dim, note));
                 }
             }
+        }
+
+        // NB: A single row takes no more room than saying that it is left out.
+        if !is_whole && more > 1 {
+            out.truncate(DIFF_LINES.saturating_add(1));
+
+            // What is said next stands for the gap too.
+            if out.last() == Some(&gap) {
+                out.pop();
+            }
+
+            let text = format!("{:>NUMBER_WIDTH$} {more} more lines", "…");
+            out.push(line(Role::Dim, text));
         }
 
         out
@@ -1137,7 +1167,16 @@ mod tests {
     use crate::settings::Accent;
 
     fn render(printed: &Printed, columns: Option<usize>, accent: Option<Accent>) -> String {
-        let Stdout::Lines(lines) = printed.clone().layout(columns) else {
+        render_at(printed, columns, accent, Verbosity::Normal)
+    }
+
+    fn render_at(
+        printed: &Printed,
+        columns: Option<usize>,
+        accent: Option<Accent>,
+        verbosity: Verbosity,
+    ) -> String {
+        let Stdout::Lines(lines) = printed.clone().layout(columns, verbosity) else {
             panic!("expected lines");
         };
 
@@ -1379,6 +1418,72 @@ services/web.toml
   20 + d
 "
         );
+    }
+
+    fn numbered(lines: Range<usize>) -> String {
+        lines.map(|n| format!("{n}\n")).collect()
+    }
+
+    fn created(lines: usize) -> Printed {
+        Printed::Diff(Diff::created("a", numbered(0..lines)))
+    }
+
+    #[test]
+    fn long_diffs_are_cut_in_a_terminal() {
+        let whole = render_at(&created(100), Some(80), None, Verbosity::Verbose);
+        assert_eq!(whole.lines().count(), 101);
+        assert!(whole.ends_with(" 100 + 99\n"));
+
+        for verbosity in [Verbosity::Debug, Verbosity::Trace] {
+            assert_eq!(render_at(&created(100), Some(80), None, verbosity), whole);
+        }
+
+        let start = whole.split_inclusive('\n').take(41).collect::<String>();
+        let expected = format!("{start}   … 60 more lines\n");
+
+        for verbosity in [Verbosity::Quiet, Verbosity::Normal] {
+            let cut = render_at(&created(100), Some(80), None, verbosity);
+            assert_eq!(cut, expected);
+        }
+
+        assert!(render(&created(42), Some(80), None).ends_with("  40 + 39\n   … 2 more lines\n"));
+
+        // One line more than is shown takes no more room than saying so.
+        for lines in [40, 41] {
+            let diff = render(&created(lines), Some(80), None);
+            assert_eq!(diff.lines().count(), lines + 1);
+            assert!(!diff.contains('…'));
+        }
+
+        let patch = render(&created(100), None, None);
+        assert!(patch.ends_with("+98\n+99\n"));
+        assert_eq!(
+            patch.lines().filter(|line| line.starts_with('+')).count(),
+            101
+        );
+    }
+
+    #[test]
+    fn gaps_of_long_diffs() {
+        // The first hunk is `added` lines and three around them, so that the gap
+        // after it is line `added + 4`.
+        let diff = |added| {
+            let old = numbered(0..20);
+            let new = format!("{}{old}end\n", "new\n".repeat(added));
+            render(&Printed::Diff(Diff::changed("a", old, new)), Some(80), None)
+        };
+
+        // The gap counts towards what is shown, but not what is left out.
+        let cut = diff(35);
+        assert_eq!(cut.lines().count(), 42);
+        assert!(cut.contains("   …\n"));
+        assert!(cut.ends_with("\n   … 3 more lines\n"));
+
+        // A gap which would be last is left to the line which follows.
+        let cut = diff(36);
+        assert_eq!(cut.lines().count(), 41);
+        assert!(!cut.contains("   …\n"));
+        assert!(cut.ends_with("   … 4 more lines\n"));
     }
 
     #[test]

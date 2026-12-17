@@ -135,7 +135,7 @@ pub enum Stream {
 /// |---|---|
 /// | `--trace` | debug and trace logs of the application |
 /// | `--debug` | debug logs of the application, and programs which only look something up |
-/// | `--verbose` | every step, and the programs which are run and what they print even if they succeed |
+/// | `--verbose` | every step, the programs which are run and what they print even if they succeed, and long diffs in full |
 /// | `--quiet` | only what is wrong, and results |
 /// | otherwise | what is worth knowing |
 ///

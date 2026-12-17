@@ -16,7 +16,7 @@ use crate::parallel::Interrupt;
 use crate::prompt::{Asking, Desk, Stage};
 use crate::render::{self, Renderer};
 use crate::report::{Errors, Report};
-use crate::settings::{Settings, Stream};
+use crate::settings::{Settings, Stream, Verbosity};
 use crate::terminal::{self, Kept, Size, Stdout, Terminal};
 
 /// How wide results are at most if a terminal doesn't say how wide it is.
@@ -134,7 +134,8 @@ impl Presenter {
         };
 
         for (_, printed) in printed {
-            self.terminal.print(printed.layout(columns));
+            let printed = printed.layout(columns, self.settings.verbosity);
+            self.terminal.print(printed);
         }
 
         let Err(error) = self.terminal.finish() else {
@@ -225,8 +226,8 @@ impl Presenter {
 
 impl State {
     /// The results of the tasks which are over, as they are written for
-    /// `columns`, see [`Printed::layout`].
-    fn take_ended(&mut self, columns: Option<usize>) -> Vec<Stdout> {
+    /// `columns` and `verbosity`, see [`Printed::layout`].
+    fn take_ended(&mut self, columns: Option<usize>, verbosity: Verbosity) -> Vec<Stdout> {
         let is_over = |task: &Option<NodeId>| task.is_some_and(|t| self.renderer.is_done(t));
 
         if !self.printed.iter().any(|(task, _)| is_over(task)) {
@@ -239,7 +240,9 @@ impl State {
 
         self.printed = held;
         let ended = ended.into_iter();
-        ended.map(|(_, printed)| printed.layout(columns)).collect()
+        ended
+            .map(|(_, printed)| printed.layout(columns, verbosity))
+            .collect()
     }
 
     /// The lines for an error outside of any task.
@@ -269,6 +272,8 @@ impl Sink for Presenter {
         let columns = matches!(change, Change::Ended { .. } | Change::GroupEnded { .. })
             .then(|| self.columns());
 
+        let verbosity = self.settings.verbosity;
+
         self.change(|state, now| {
             if let Change::Printed { node, printed } = &change {
                 let task = node.and_then(|node| state.renderer.task_of(node));
@@ -276,7 +281,7 @@ impl Sink for Presenter {
             }
 
             let mut kept = state.renderer.apply(change, now);
-            let results = columns.map(|columns| state.take_ended(columns));
+            let results = columns.map(|columns| state.take_ended(columns, verbosity));
             let results = results.unwrap_or_default();
 
             if !results.is_empty() {

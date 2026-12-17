@@ -160,4 +160,5 @@ apart by colour:
 | muted | grey |
 
 The headings of a table are bold and in capitals. A diff in a terminal has the lines
-which were added in green and those which were removed in red.
+which were added in green and those which were removed in red. A long one is cut
+after 40 lines, unless [`--verbose`](settings.md) is given.
